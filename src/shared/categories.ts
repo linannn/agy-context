@@ -1,0 +1,243 @@
+import type { BilledCategory, CategoryBreakdownMap, ContextCategory, ContextReserve } from './types.ts';
+
+export interface PartsPart {
+  key: string;
+  color: string;
+  value: number;
+  raw?: number;
+  label?: string;
+  group?: string;
+}
+
+export const CATS: readonly { key: ContextCategory; color: string }[] = [
+  { key: 'system', color: 'var(--color-indigo-500)' },
+  { key: 'checkpoint', color: 'var(--color-amber-500)' },
+  { key: 'user', color: 'var(--color-green-500)' },
+  { key: 'inject', color: 'var(--color-purple-500)' },
+  { key: 'skill', color: 'var(--color-orange-500)' },
+  { key: 'assistant', color: 'var(--color-blue-500)' },
+  { key: 'tool', color: 'var(--color-teal-500)' },
+];
+
+export const CAT_COLOR: Record<ContextCategory, string> = {
+  system: 'var(--color-indigo-500)',
+  checkpoint: 'var(--color-amber-500)',
+  user: 'var(--color-green-500)',
+  inject: 'var(--color-purple-500)',
+  skill: 'var(--color-orange-500)',
+  assistant: 'var(--color-blue-500)',
+  tool: 'var(--color-teal-500)',
+};
+
+export const MESSAGE_CATS: readonly ContextCategory[] = [
+  'checkpoint',
+  'user',
+  'inject',
+  'skill',
+  'assistant',
+  'tool',
+];
+
+export const RING_ORDER: readonly BilledCategory[] = [
+  'system',
+  'checkpoint',
+  'user',
+  'inject',
+  'skill',
+  'toolCalls',
+  'thinking',
+  'answers',
+];
+
+export const RING_COLOR: Record<BilledCategory, string> = {
+  system: 'var(--color-indigo-500)',
+  checkpoint: 'var(--color-amber-500)',
+  user: 'var(--color-green-500)',
+  inject: 'var(--color-purple-500)',
+  skill: 'var(--color-orange-500)',
+  toolCalls: 'var(--color-teal-500)',
+  thinking: 'var(--color-violet-500)',
+  answers: 'var(--color-pink-500)',
+};
+
+export const TIMING_COLOR = {
+  llm: 'var(--color-blue-500)',
+  tools: 'var(--color-teal-500)',
+  other: 'var(--color-slate-400)',
+} as const;
+
+export const COMPACT_THRESHOLD_RATIO = 0.8;
+export const COMPACT_HEADROOM_TOKENS = 65_536;
+
+export function emptyBreakdown(): CategoryBreakdownMap {
+  return {
+    system: 0,
+    checkpoint: 0,
+    user: 0,
+    inject: 0,
+    skill: 0,
+    assistant: 0,
+    tool: 0,
+  };
+}
+
+export function partsOf(breakdown: CategoryBreakdownMap): PartsPart[] {
+  return CATS.map((c) => ({
+    key: c.key,
+    color: c.color,
+    value: Math.max(0, breakdown[c.key] || 0),
+  }));
+}
+
+export function reserveGeometry(
+  window: number | undefined,
+  maxOutputTokens: number | undefined,
+): ContextReserve | undefined {
+  if (window === undefined || !Number.isFinite(window) || window <= 0) return undefined;
+  const output = Math.min(
+    maxOutputTokens !== undefined && Number.isFinite(maxOutputTokens) && maxOutputTokens > 0
+      ? maxOutputTokens
+      : 0,
+    window,
+  );
+  const headroom = Math.min(COMPACT_HEADROOM_TOKENS, Math.floor(window * 0.12));
+  const pressureBudget = window - output - headroom;
+  if (pressureBudget <= 0) return undefined;
+  const threshold = Math.min(Math.floor(window * COMPACT_THRESHOLD_RATIO), pressureBudget);
+  return { threshold, headroom, output };
+}
+
+export function anchoredParts(parts: PartsPart[], target: number): PartsPart[] {
+  if (target <= 0) return parts.map((p) => ({ ...p, value: 0 }));
+  const total = parts.reduce((acc, p) => acc + Math.max(0, p.value), 0);
+  if (total <= 0) return parts.map((p) => ({ ...p, value: 0 }));
+  const scale = target / total;
+  let sum = 0;
+  let maxIdx = 0;
+  const scaled = parts.map((p, idx) => {
+    const val = Math.round(Math.max(0, p.value) * scale);
+    sum += val;
+    if (val > (parts[maxIdx]?.value ?? 0) * scale) maxIdx = idx;
+    return { ...p, raw: p.value, value: val };
+  });
+  const diff = target - sum;
+  if (diff !== 0 && scaled[maxIdx]) {
+    scaled[maxIdx].value = Math.max(0, scaled[maxIdx].value + diff);
+  }
+  return scaled;
+}
+
+export function billedParts(input: {
+  current: CategoryBreakdownMap;
+  billedInputTokens: number;
+  outputTokens: number;
+  liveReasoning: number;
+  liveAnswers: number;
+  liveCalls: number;
+  genReasoning: number;
+  genAnswers: number;
+  genCalls: number;
+}): Array<{ key: BilledCategory; color: string; value: number }> {
+  const {
+    current,
+    billedInputTokens,
+    outputTokens,
+    liveReasoning,
+    liveAnswers,
+    liveCalls,
+    genReasoning,
+    genAnswers,
+    genCalls,
+  } = input;
+
+  const promptParts = anchoredParts(partsOf(current), Math.max(0, billedInputTokens));
+  const liveContent = liveReasoning + liveAnswers + liveCalls;
+
+  let promptThinking = 0;
+  let promptAnswers = 0;
+  let promptCalls = 0;
+  let promptToolResults = 0;
+
+  const baseMap: Record<string, number> = {};
+  for (const p of promptParts) {
+    if (p.key === 'assistant') {
+      if (liveContent > 0) {
+        const nonCall = Math.round((p.value * (liveReasoning + liveAnswers)) / liveContent);
+        promptThinking = Math.round((p.value * liveReasoning) / liveContent);
+        promptAnswers = Math.max(0, nonCall - promptThinking);
+        promptCalls = Math.max(0, p.value - nonCall);
+      } else {
+        promptAnswers = p.value;
+      }
+      continue;
+    }
+    if (p.key === 'tool') {
+      promptToolResults = p.value;
+      continue;
+    }
+    baseMap[p.key] = p.value;
+  }
+
+  const outTotal = Math.max(0, outputTokens);
+  const outThinking = Math.min(Math.max(0, genReasoning), outTotal);
+  const nonThinking = Math.max(0, outTotal - outThinking);
+  const genNonThinking = Math.max(0, genAnswers) + Math.max(0, genCalls);
+  let outAnswers = 0;
+  let outCalls = 0;
+  if (genNonThinking > 0) {
+    outAnswers = Math.round((nonThinking * Math.max(0, genAnswers)) / genNonThinking);
+    outCalls = Math.max(0, nonThinking - outAnswers);
+  } else if (outThinking > 0) {
+    outAnswers = nonThinking;
+  } else {
+    outAnswers = nonThinking;
+  }
+
+  const values: Record<BilledCategory, number> = {
+    system: baseMap.system || 0,
+    checkpoint: baseMap.checkpoint || 0,
+    user: baseMap.user || 0,
+    inject: baseMap.inject || 0,
+    skill: baseMap.skill || 0,
+    toolCalls: promptToolResults + promptCalls + outCalls,
+    thinking: promptThinking + outThinking,
+    answers: promptAnswers + outAnswers,
+  };
+
+  return RING_ORDER.map((key) => ({
+    key,
+    color: RING_COLOR[key],
+    value: values[key],
+  }));
+}
+
+const NAME_PALETTE = [
+  'var(--color-blue-500)',
+  'var(--color-green-500)',
+  'var(--color-purple-500)',
+  'var(--color-orange-500)',
+  'var(--color-teal-500)',
+  'var(--color-pink-500)',
+  'var(--color-indigo-500)',
+  'var(--color-amber-500)',
+] as const;
+
+export function nameColor(name: string): string {
+  let h = 5381;
+  for (let i = 0; i < name.length; i++) {
+    h = ((h << 5) + h + name.charCodeAt(i)) >>> 0;
+  }
+  return NAME_PALETTE[h % NAME_PALETTE.length];
+}
+
+export function pressureColorOf(pct: number): string {
+  if (pct >= 90) return 'var(--color-red-500)';
+  if (pct >= 70) return 'var(--color-amber-500)';
+  return 'var(--color-green-500)';
+}
+
+export function memberHueOf(index: number, isRoot: boolean): string {
+  if (isRoot) return 'var(--lc-brand)';
+  const deg = Math.round((index * 137.508) % 360);
+  return `hsl(${deg} 58% 52%)`;
+}

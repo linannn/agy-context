@@ -1,0 +1,53 @@
+{
+  "name": "agy-context",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "linannn <https://github.com/linannn>",
+  "homepage": "https://github.com/linannn/agy-context#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/linannn/agy-context.git"
+  },
+  "bugs": {
+    "url": "https://github.com/linannn/agy-context/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "description": "Live context window observatory, ECharts evolution timeline, treemap hotspots, workspace Rules inspector, multi-agent fleet & cross-session insights for Google Antigravity.",
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "sidecar",
+    "context-window",
+    "token-usage",
+    "observability",
+    "echarts",
+    "treemap",
+    "multi-agent"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "sync": "node scripts/sync-plugin.mjs",
+    "install-plugin": "node scripts/build.mjs && node scripts/sync-plugin.mjs",
+    "deploy": "node scripts/build.mjs && node scripts/sync-plugin.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "validate": "agy plugin validate --strict .",
+    "check": "npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "echarts": "^6.1.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^18.3.20",
+    "@types/react-dom": "^18.3.5",
+    "esbuild": "^0.25.2",
+    "typescript": "^5.8.3"
+  }
+}

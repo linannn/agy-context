@@ -1,0 +1,648 @@
+export type ContextCategory =
+  | 'system'
+  | 'checkpoint'
+  | 'user'
+  | 'inject'
+  | 'skill'
+  | 'assistant'
+  | 'tool';
+
+export type BilledCategory =
+  | 'system'
+  | 'checkpoint'
+  | 'user'
+  | 'inject'
+  | 'skill'
+  | 'toolCalls'
+  | 'thinking'
+  | 'answers';
+
+export type AssistantKind = 'thinking' | 'tool' | 'answer';
+
+export type CategoryBreakdownMap = Record<ContextCategory, number>;
+
+export interface ContextReserve {
+  threshold: number;
+  headroom: number;
+  output: number;
+}
+
+export type RuleScope = 'global' | 'plugin' | 'workspace';
+
+export interface LocalConfigRule {
+  path: string;
+  label: string;
+  bytes: number;
+  estTokens: number;
+  scope: RuleScope;
+  uri: string | null;
+}
+
+export interface LocalConfigRef {
+  ruleCount: number;
+  rulesEstTokens: number;
+  skillCount: number;
+  skillsEstTokens: number;
+  rules: LocalConfigRule[];
+  workspaceRoots?: string[];
+}
+
+export interface RuleDetailResponse {
+  found: boolean;
+  path: string;
+  label: string;
+  scope: RuleScope;
+  uri: string | null;
+  bytes: number;
+  estTokens: number;
+  content: string;
+  truncatedDisplay: boolean;
+}
+
+export interface SurfaceNode {
+  seq: number;
+  lineIndex: number;
+  type: string;
+  cat: ContextCategory;
+  status: string;
+  time: number;
+  createdAt: string;
+  turn: number;
+  inActiveWindow: boolean;
+  gone?: number;
+  pending?: boolean;
+  tokens: number;
+  estTokens: number;
+  chars: number;
+  label: string;
+  preview: string;
+  tool?: string;
+  skill?: string;
+  mcpServer?: string;
+  form?: string;
+  calls?: string[];
+  callCount?: number;
+  assistantKind?: AssistantKind;
+  reasoningTokens?: number;
+  answerTokens?: number;
+  callTokens?: number;
+  hasThinking?: boolean;
+  hasError?: boolean;
+  mediaCount?: number;
+  model?: string;
+  promptTokens?: number;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+}
+
+export interface BriefChip {
+  seq: number;
+  cat: ContextCategory;
+  label: string;
+  tool?: string;
+  err?: boolean;
+  tokens: number;
+}
+
+export interface StepBrief {
+  opener?: { seq: number; text: string; tokens: number };
+  inputs: BriefChip[];
+  response?: { seq: number; text: string; calls: string[]; tokens: number; err?: boolean };
+}
+
+export interface RequestRecord {
+  seq: number;
+  turn: number;
+  step: number;
+  globalStep: number;
+  time: number;
+  createdAt: string;
+  model: string;
+  shortModel: string;
+  system: number;
+  checkpoint: number;
+  user: number;
+  inject: number;
+  skill: number;
+  assistant: number;
+  tool: number;
+  total: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  cacheHitRate: number;
+  deltaTokens: number;
+  modelSwitched: boolean;
+  prevModel: string;
+  prevShortModel: string;
+  sameModelDeltaTokens: number | null;
+  coldPrefillTokens: number;
+  switchColdPrefillTokens: number;
+  isPostCheckpoint: boolean;
+  inActiveWindow: boolean;
+  activeMs: number;
+  llmMs: number;
+  toolBusyMs: number;
+  overheadMs: number;
+  tps: number;
+  hasError: boolean;
+  stepCount?: number;
+  brief: StepBrief;
+}
+
+export type ContextEventKind =
+  | 'compaction'
+  | 'inject'
+  | 'skill'
+  | 'model'
+  | 'agent'
+  | 'error'
+  | 'spike';
+
+export interface ContextEventRecord {
+  id: string;
+  seq: number;
+  time: number;
+  createdAt: string;
+  turn: number;
+  step: number;
+  kind: ContextEventKind;
+  label: string;
+  detail?: string;
+  tokensDelta?: number;
+  beforeTokens?: number;
+  afterTokens?: number;
+  coldPrefill?: number;
+  agentId?: string;
+  inActiveWindow: boolean;
+}
+
+export type MilestoneKind =
+  | 'compaction'
+  | 'model'
+  | 'skill'
+  | 'spawn'
+  | 'error'
+  | 'longest'
+  | 'growth'
+  | 'inject';
+
+export interface MilestoneRecord {
+  id: string;
+  seq: number;
+  turn: number;
+  kind: MilestoneKind;
+  anchor: 'boundary' | 'bar';
+  label: string;
+  detail: string;
+  value?: number;
+}
+
+export type FileOpKind = 'read' | 'write' | 'search' | 'image';
+
+export interface FileOpRecord {
+  seq: number;
+  turn: number;
+  step: number;
+  time: number;
+  kind: FileOpKind;
+  tool: string;
+  path: string;
+  name: string;
+  uri: string | null;
+  added: number;
+  removed: number;
+  readRange?: string;
+  detail?: string;
+  err: boolean;
+  tokens: number;
+  inActiveWindow: boolean;
+}
+
+export type CommandStatus = 'completed' | 'failed' | 'running' | 'killed';
+
+export interface CommandRecord {
+  seq: number;
+  turn: number;
+  step: number;
+  time: number;
+  tool: string;
+  cmd: string;
+  firstLine: string;
+  program: string;
+  summary?: string;
+  cwd?: string;
+  status: CommandStatus;
+  exitCode?: number;
+  durationMs: number;
+  background: boolean;
+  bypassSandbox: boolean;
+  lineCount: number;
+  tokens: number;
+  chars: number;
+  truncated: boolean;
+  hasStderr: boolean;
+  inActiveWindow: boolean;
+}
+
+export interface TimingSpan {
+  kind: 'llm' | 'tools' | 'other';
+  startMs: number;
+  durMs: number;
+  seq: number;
+  label: string;
+}
+
+export interface TimingStatsData {
+  activeMs: number;
+  llmMs: number;
+  toolBusyMs: number;
+  overheadMs: number;
+  idleCarvedMs: number;
+  wallMs: number;
+  outputTokens: number;
+  tps: number;
+  llmCalls: number;
+  toolCalls: number;
+  spans: TimingSpan[];
+}
+
+export interface ModelAggregate {
+  model: string;
+  shortName: string;
+  turns: number;
+  activeTurns: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  totalPromptTokens: number;
+  cacheHitRate: number;
+  activeInputTokens: number;
+  activeCacheReadTokens: number;
+  activeCacheHitRate: number;
+  latestPromptTokens: number;
+  latestCacheHitRate: number;
+  outputTokens: number;
+  switchInCount: number;
+  switchColdPrefillTokens: number;
+}
+
+export interface TallyItem {
+  name: string;
+  count: number;
+  tokens: number;
+  errors?: number;
+  lastTime?: number;
+  path?: string;
+  mcpServer?: string;
+}
+
+export interface CheckpointRecord {
+  stepIndex: number;
+  createdAt: string;
+  time: number;
+  beforeTokens: number;
+  summaryTokens: number;
+  afterTokens: number;
+  savedTokens: number;
+  preview: string;
+  isActive: boolean;
+}
+
+export interface SubagentRef {
+  stepIndex: number;
+  role: string;
+  typeName: string;
+  model: string;
+  conversationId: string;
+  tokens: number;
+  status: string;
+  time: number;
+}
+
+export interface SessionCounts {
+  turns: number;
+  steps: number;
+  totalSteps: number;
+  activeSteps: number;
+  humanInputs: number;
+  answers: number;
+  skills: number;
+  toolCalls: number;
+  commands: number;
+  events: number;
+  injects: number;
+  compactions: number;
+  modelSwitches: number;
+  errors: number;
+  fileReads: number;
+  fileWrites: number;
+  fileSearches: number;
+  fileImages: number;
+}
+
+export interface RecentConversationItem {
+  id: string;
+  title: string;
+  mtime: number;
+  size: number;
+  running?: boolean;
+  project?: string;
+}
+
+export interface SessionSummary {
+  model: string;
+  shortModel: string;
+  contextWindow: number;
+  maxOutputTokens: number;
+  windowSource: 'mapped' | 'default';
+  currentPromptTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  sessionInputTokens: number;
+  sessionCacheReadTokens: number;
+  sessionTotalPromptTokens: number;
+  sessionCacheHitRate: number;
+  activeInputTokens: number;
+  activeCacheReadTokens: number;
+  activeCacheHitRate: number;
+  latestCacheHitRate: number;
+  latestOutputTokens: number;
+  totalOutputTokens: number;
+  totalBilledTokens: number;
+  isMultiModel: boolean;
+  modelSwitches: number;
+  activeModelSwitches: number;
+  switchColdPrefillTokens: number;
+  activeSwitchColdPrefillTokens: number;
+  hasPendingTail: boolean;
+  pendingTailEstTokens: number;
+  firstTimestamp: string;
+  lastTimestamp: string;
+  generatedReasoning: number;
+  generatedAnswerTokens: number;
+  generatedCallTokens: number;
+  liveReasoning: number;
+  liveAnswerTokens: number;
+  liveCallTokens: number;
+  running: boolean;
+  project?: string;
+  hasFleet: boolean;
+  subagentCount: number;
+}
+
+export interface SessionSnapshot {
+  conversationId: string;
+  found: boolean;
+  unchanged?: boolean;
+  title: string;
+  etag: string;
+  sourceFile: string;
+  updatedAt: string;
+  summary: SessionSummary;
+  counts: SessionCounts;
+  current: CategoryBreakdownMap;
+  models: ModelAggregate[];
+  requests: RequestRecord[];
+  nodes: SurfaceNode[];
+  events: ContextEventRecord[];
+  milestones: MilestoneRecord[];
+  fileOps: FileOpRecord[];
+  commands: CommandRecord[];
+  timing: TimingStatsData;
+  checkpoints: CheckpointRecord[];
+  toolTally: TallyItem[];
+  commandTally: TallyItem[];
+  skillTally: TallyItem[];
+  mcpTally: TallyItem[];
+  subagents: SubagentRef[];
+  localConfigRef: LocalConfigRef | null;
+  recentConversations: RecentConversationItem[];
+}
+
+export interface StepDetailResponse {
+  found: boolean;
+  conversationId: string;
+  stepIndex: number;
+  sourceFile: string;
+  step: {
+    step_index?: number;
+    type?: string;
+    status?: string;
+    created_at?: string;
+    model?: string;
+    content?: string;
+    thinking?: string;
+    error?: string;
+    tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+    media?: Array<{ mime_type?: string; uri?: string; name?: string; [k: string]: unknown }>;
+    input_tokens?: number;
+    cache_read_tokens?: number;
+    output_tokens?: number;
+  };
+  matchedTool: {
+    name: string;
+    label: string;
+    args: Record<string, unknown>;
+  } | null;
+  truncatedDisplay: boolean;
+}
+
+export interface StepDeltaCategory {
+  addedCount: number;
+  removedCount: number;
+  addedTokens: number;
+  removedTokens: number;
+  netTokens: number;
+}
+
+export interface StepDeltaResponse {
+  seq: number;
+  baseSeq: number | null;
+  byCat: Record<ContextCategory, StepDeltaCategory>;
+  addedSeqs: number[];
+  removedSeqs: number[];
+  netTokens: number;
+}
+
+// ---------- Fleet (Multi-Agent) ----------
+
+export type FleetAgentStatus = 'running' | 'waiting' | 'idle' | 'done' | 'failed' | 'killed';
+
+export interface FleetAgent {
+  id: string;
+  parentId: string | null;
+  name: string;
+  role: string;
+  model: string;
+  shortModel: string;
+  status: FleetAgentStatus;
+  duty: string;
+  hue: string;
+  isSelf: boolean;
+  isRoot: boolean;
+  promptTokens: number;
+  contextWindow: number;
+  occupancyPct: number;
+  totalBilledTokens: number;
+  outputTokens: number;
+  turns: number;
+  steps: number;
+  activeMs: number;
+  breakdown: CategoryBreakdownMap;
+  createdAt: number;
+  updatedAt: number;
+  lastReply?: string;
+  errorText?: string;
+  hasTranscript: boolean;
+}
+
+export type FleetEventKind = 'delegation' | 'message' | 'report' | 'board';
+
+export interface FleetEvent {
+  id: string;
+  seq: number;
+  time: number;
+  kind: FleetEventKind;
+  fromId: string;
+  fromName: string;
+  toId: string;
+  toName: string;
+  preview: string;
+  text: string;
+  status?: string;
+  convId?: string;
+  stepIndex?: number;
+  mentions?: string[];
+}
+
+export interface FleetTask {
+  id: string;
+  subject: string;
+  ownerId: string;
+  ownerName: string;
+  status: 'in_progress' | 'pending' | 'done' | 'failed';
+  kind: 'subagent' | 'workstream' | 'step';
+  description?: string;
+  reply?: string;
+  createdAt?: number;
+  blockedBy?: string[];
+}
+
+export interface FleetSnapshot {
+  rootId: string;
+  currentId: string;
+  source: 'swarm' | 'subagents' | 'hybrid' | 'none';
+  swarmTitle?: string;
+  agents: FleetAgent[];
+  events: FleetEvent[];
+  tasks: FleetTask[];
+  stats: {
+    agents: number;
+    running: number;
+    tasks: number;
+    messages: number;
+  };
+}
+
+// ---------- Cross-Session Insights ----------
+
+export type InsightsPreset = 'today' | '7d' | '30d' | 'all' | 'custom';
+
+export interface InsightsDailyPoint {
+  day: string; // YYYY-MM-DD
+  billedTokens: number;
+  turns: number;
+  sessions: number;
+  toolCalls: number;
+}
+
+export interface InsightsSessionCard {
+  id: string;
+  title: string;
+  project: string;
+  createdAt: number;
+  updatedAt: number;
+  running: boolean;
+  archived: boolean;
+  isCurrent: boolean;
+  model: string;
+  shortModel: string;
+  turns: number;
+  steps: number;
+  billedTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  currentPromptTokens: number;
+  contextWindow: number;
+  occupancyPct: number;
+  cacheHitRate: number;
+  compactions: number;
+  activeMs: number;
+  toolCalls: number;
+  breakdown: CategoryBreakdownMap;
+  lastUser: string;
+  days: string[];
+  skillNames: string[];
+  toolNames: string[];
+  cmdNames: string[];
+}
+
+export interface InsightsTallyRow {
+  name: string;
+  count: number;
+  sessions: number;
+  tokens?: number;
+  description?: string;
+  path?: string;
+}
+
+export interface InsightsSnapshot {
+  range: {
+    preset: InsightsPreset;
+    from: string;
+    to: string;
+  };
+  backfill: {
+    total: number;
+    indexed: number;
+    running: boolean;
+    lastUpdated: number;
+  };
+  kpis: {
+    sessions: number;
+    activeSessions: number;
+    archivedSessions: number;
+    billedTokens: number;
+    totalTurns: number;
+    cacheHitRate: number;
+    toolCalls: number;
+    toolBusyMs: number;
+    activeMs: number;
+    llmCalls: number;
+    compactions: number;
+  };
+  daily7: InsightsDailyPoint[];
+  heatmap56: InsightsDailyPoint[];
+  tokenBreakdown: Array<{ key: BilledCategory; value: number }>;
+  timing: Omit<TimingStatsData, 'spans'>;
+  projects: InsightsTallyRow[];
+  skills: InsightsTallyRow[];
+  tools: InsightsTallyRow[];
+  commands: InsightsTallyRow[];
+  sessions: InsightsSessionCard[];
+}
+
+// ---------- Settings ----------
+
+export interface InspectorSettings {
+  locale: 'zh' | 'en';
+  defaultGranularity: 'step' | 'turn';
+  defaultTimelineMode: 'total' | 'delta';
+  defaultDeltaBase: 'step' | 'turn';
+  defaultDurationCurve: boolean;
+  overviewAutoSteps: 0 | 60 | 100 | 200;
+  windowOverride: 'auto' | '200000' | '500000' | '1000000' | '2000000';
+  defaultFileSort: 'count' | 'lines' | 'latest' | 'path' | 'name';
+}

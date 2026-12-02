@@ -1,0 +1,187 @@
+import { realpathSync, statSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import type { FileOpKind, FileOpRecord } from '../shared/types.ts';
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
+function linesOf(text: unknown): number {
+  if (typeof text !== 'string' || !text) return 0;
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n') n++;
+  }
+  return text.endsWith('\n') ? n : n + 1;
+}
+
+export function canonicalExistingFileUri(target: string): string | null {
+  if (!target || typeof target !== 'string' || target.length > 4096 || !isAbsolute(target)) return null;
+  if (/[\0\\]/.test(target)) return null;
+  if (target.split('/').some((seg) => seg === '.' || seg === '..')) return null;
+  try {
+    const real = realpathSync(target);
+    return statSync(real).isFile() ? pathToFileURL(real).href : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveMaybeRelative(p: string, cwd?: string): string {
+  if (!p) return '';
+  if (isAbsolute(p)) return p;
+  return cwd && isAbsolute(cwd) ? join(cwd, p) : p;
+}
+
+export function extractFileOps(input: {
+  seq: number;
+  turn: number;
+  step: number;
+  time: number;
+  toolName: string;
+  args: Record<string, unknown>;
+  err: boolean;
+  tokens: number;
+  inActiveWindow: boolean;
+}): FileOpRecord[] {
+  const { seq, turn, step, time, toolName, args, err, tokens, inActiveWindow } = input;
+  const out: FileOpRecord[] = [];
+
+  const pushOp = (
+    path: string,
+    kind: FileOpKind,
+    opts: { added?: number; removed?: number; readRange?: string; detail?: string; tok?: number } = {},
+  ) => {
+    const clean = path.trim();
+    if (!clean) return;
+    const effKind: FileOpKind = kind === 'read' && IMAGE_EXT_RE.test(clean) ? 'image' : kind;
+    out.push({
+      seq,
+      turn,
+      step,
+      time,
+      kind: effKind,
+      tool: toolName,
+      path: clean,
+      name: basename(clean) || clean,
+      uri: canonicalExistingFileUri(clean),
+      added: opts.added || 0,
+      removed: opts.removed || 0,
+      readRange: opts.readRange,
+      detail: opts.detail,
+      err,
+      tokens: opts.tok ?? tokens,
+      inActiveWindow,
+    });
+  };
+
+  if (toolName === 'read_file' || toolName === 'view_file') {
+    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || '');
+    const start = Number(args.StartLine);
+    const end = Number(args.EndLine);
+    const readRange =
+      Number.isFinite(start) && start > 0
+        ? Number.isFinite(end) && end >= start
+          ? `L${start}-L${end}`
+          : `L${start}+`
+        : undefined;
+    pushOp(fPath, 'read', { readRange });
+    return out;
+  }
+
+  if (toolName === 'edit_file') {
+    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || '');
+    const added = linesOf(args.Replacement);
+    const removed = linesOf(args.Target);
+    pushOp(fPath, 'write', { added, removed });
+    return out;
+  }
+
+  if (toolName === 'write_file') {
+    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || '');
+    const added = linesOf(args.Content);
+    pushOp(fPath, 'write', { added, removed: 0 });
+    return out;
+  }
+
+  if (toolName === 'mcp_agy-fast_fast_apply_edits' && Array.isArray(args.edits)) {
+    const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+    const edits = args.edits as Array<{
+      path?: string;
+      create?: string;
+      hunks?: Array<{ target?: string; replacement?: string }>;
+    }>;
+    const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
+    for (const e of edits) {
+      if (!e?.path) continue;
+      const fullPath = resolveMaybeRelative(e.path, cwd);
+      let added = 0;
+      let removed = 0;
+      if (typeof e.create === 'string') {
+        added += linesOf(e.create);
+      } else if (Array.isArray(e.hunks)) {
+        for (const h of e.hunks) {
+          added += linesOf(h?.replacement);
+          removed += linesOf(h?.target);
+        }
+      }
+      pushOp(fullPath, 'write', { added, removed, tok: perTok });
+    }
+    return out;
+  }
+
+  if (toolName === 'mcp_agy-fast_fast_quick_outline' && Array.isArray(args.paths)) {
+    const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+    const paths = args.paths as string[];
+    const perTok = paths.length > 0 ? Math.round(tokens / paths.length) : tokens;
+    for (const p of paths) {
+      if (typeof p === 'string') pushOp(resolveMaybeRelative(p, cwd), 'read', { detail: 'outline', tok: perTok });
+    }
+    return out;
+  }
+
+  if (toolName === 'mcp_agy-fast_fast_read_slices') {
+    const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+    const items: Array<{ path: string; detail?: string }> = [];
+    if (Array.isArray(args.outlines)) {
+      for (const p of args.outlines) {
+        if (typeof p === 'string') items.push({ path: resolveMaybeRelative(p, cwd), detail: 'outline' });
+      }
+    }
+    if (Array.isArray(args.slices)) {
+      for (const s of args.slices as Array<{ path?: string; ranges?: number[][] }>) {
+        if (typeof s?.path === 'string') {
+          const rangeStr = Array.isArray(s.ranges)
+            ? s.ranges.map((r) => (Array.isArray(r) && r.length >= 2 ? `L${r[0]}-L${r[1]}` : '')).filter(Boolean).join(',')
+            : undefined;
+          items.push({ path: resolveMaybeRelative(s.path, cwd), detail: rangeStr });
+        }
+      }
+    }
+    const perTok = items.length > 0 ? Math.round(tokens / items.length) : tokens;
+    for (const it of items) {
+      pushOp(it.path, 'read', { readRange: it.detail, tok: perTok });
+    }
+    return out;
+  }
+
+  if (toolName === 'mcp_agy-fast_fast_batch_search' && Array.isArray(args.queries)) {
+    const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
+    const queries = args.queries as Array<{ type?: string; pattern?: string; path?: string }>;
+    const perTok = queries.length > 0 ? Math.round(tokens / queries.length) : tokens;
+    for (const q of queries) {
+      if (!q?.pattern || q.type === 'git') continue;
+      const target = q.path ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
+      pushOp(target, 'search', { detail: `${q.type || 'search'}: ${q.pattern}`, tok: perTok });
+    }
+    return out;
+  }
+
+  if (toolName === 'grep_search' || toolName === 'find_by_name' || toolName === 'code_search' || toolName === 'list_dir') {
+    const target = String(args.SearchPath || args.DirectoryPath || args.Path || args.Query || args.Pattern || '');
+    const detail = String(args.Query || args.Pattern || '');
+    pushOp(target, 'search', { detail: detail && detail !== target ? detail : undefined });
+    return out;
+  }
+
+  return out;
+}

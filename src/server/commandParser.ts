@@ -1,0 +1,281 @@
+import type { CommandRecord, CommandStatus } from '../shared/types.ts';
+
+const BASH_WRAPPERS = new Set([
+  'env',
+  'sudo',
+  'doas',
+  'command',
+  'exec',
+  'time',
+  'nohup',
+  'nice',
+  'stdbuf',
+  'timeout',
+  'caffeinate',
+  'noglob',
+  'nocorrect',
+  'xargs',
+]);
+
+const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string']),
+  sudo: new Set(['-u', '--user', '-g', '--group', '-p', '--prompt', '-C', '-D', '-h', '-r', '-t', '-U']),
+  timeout: new Set(['-s', '--signal', '-k', '--kill-after']),
+  nice: new Set(['-n', '--adjustment']),
+  time: new Set(['-f', '--format', '-o', '--output']),
+};
+
+const SHELL_KEYWORDS = new Set([
+  'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done',
+  'case', 'esac', 'in', 'function', 'select', 'export', 'local', 'declare', 'readonly', 'set', 'unset',
+]);
+
+export function firstLineOf(cmd: string): string {
+  const trimmed = cmd.trim();
+  const nl = trimmed.indexOf('\n');
+  return (nl < 0 ? trimmed : trimmed.slice(0, nl)).trim();
+}
+
+export function lineCountOf(text: string): number {
+  if (!text) return 0;
+  let n = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '\n') n++;
+  }
+  return text.endsWith('\n') ? Math.max(1, n - 1) : n;
+}
+
+/**
+ * Extract the primary executable program name from a shell command string,
+ * skipping `cd ... &&`, leading env assignments (`FOO=1`), and wrapper binaries.
+ */
+export function extractProgram(cmd: string): string {
+  let rest = cmd.trim();
+  if (!rest) return 'shell';
+
+  // Skip leading comments / blank lines
+  const lines = rest.split('\n');
+  let active = '';
+  for (const l of lines) {
+    const t = l.trim();
+    if (!t || t.startsWith('#')) continue;
+    active = t;
+    break;
+  }
+  rest = active || rest;
+
+  // Strip leading `cd <dir> && ` or `cd <dir>; `
+  for (let guard = 0; guard < 4; guard++) {
+    const cdMatch = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
+    if (!cdMatch) break;
+    rest = rest.slice(cdMatch[0].length).trim();
+  }
+
+  // Strip leading `export X=Y && `
+  for (let guard = 0; guard < 4; guard++) {
+    const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
+    if (!expMatch) break;
+    rest = rest.slice(expMatch[0].length).trim();
+  }
+
+  // Tokenize first pipeline segment
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < rest.length && tokens.length < 16) {
+    while (i < rest.length && /\s/.test(rest[i])) i++;
+    if (i >= rest.length) break;
+    if (rest[i] === '|' || rest[i] === ';' || rest[i] === '&' || rest[i] === '#') break;
+    let tok = '';
+    while (i < rest.length && !/[\s|;&]/.test(rest[i])) {
+      const ch = rest[i];
+      if (ch === '"' || ch === "'") {
+        const end = rest.indexOf(ch, i + 1);
+        if (end === -1) {
+          tok += rest.slice(i + 1);
+          i = rest.length;
+        } else {
+          tok += rest.slice(i + 1, end);
+          i = end + 1;
+        }
+      } else {
+        tok += ch;
+        i++;
+      }
+    }
+    if (tok) tokens.push(tok);
+  }
+
+  let idx = 0;
+  // Skip env assignments FOO=bar
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
+
+  // Skip wrappers like env, sudo, timeout, time, nohup
+  for (let guard = 0; guard < 5 && idx < tokens.length; guard++) {
+    const raw = tokens[idx];
+    const base = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+    if (!BASH_WRAPPERS.has(base)) break;
+    idx++;
+    const valFlags = WRAPPER_VALUE_FLAGS[base];
+    while (idx < tokens.length) {
+      const cur = tokens[idx];
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cur)) {
+        idx++;
+        continue;
+      }
+      if (cur === '--') {
+        idx++;
+        break;
+      }
+      if (cur.startsWith('-')) {
+        idx++;
+        if (valFlags?.has(cur) && idx < tokens.length) idx++;
+        continue;
+      }
+      if (base === 'timeout' && /^\d+[smhd]?$/.test(cur)) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+  }
+
+  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
+
+  const head = tokens[idx] || tokens[0] || 'shell';
+  let name = head.includes('/') ? head.slice(head.lastIndexOf('/') + 1) : head;
+  name = name.replace(/^[({]+|[)}]+$/g, '');
+  if (!name || SHELL_KEYWORDS.has(name)) return 'shell';
+  return name.slice(0, 36);
+}
+
+/**
+ * Parse Created At / Completed At timestamps emitted by Antigravity tool outputs.
+ */
+export function parseToolTimingFromOutput(output: string): { startMs: number; endMs: number; durationMs: number } | null {
+  if (!output) return null;
+  const head = output.slice(0, 320);
+  const cMatch = /Created At:\s*([^\r\n]+)/.exec(head);
+  const eMatch = /Completed At:\s*([^\r\n]+)/.exec(head);
+  if (!cMatch || !eMatch) return null;
+  const startMs = Date.parse(cMatch[1].trim());
+  const endMs = Date.parse(eMatch[1].trim());
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  return { startMs, endMs, durationMs: Math.max(0, endMs - startMs) };
+}
+
+export function extractCommandRecords(input: {
+  seq: number;
+  turn: number;
+  step: number;
+  time: number;
+  toolName: string;
+  args: Record<string, unknown>;
+  output: string;
+  error: string;
+  status: string;
+  tokens: number;
+  chars: number;
+  inActiveWindow: boolean;
+}): CommandRecord[] {
+  const {
+    seq,
+    turn,
+    step,
+    time,
+    toolName,
+    args,
+    output,
+    error,
+    status,
+    tokens,
+    chars,
+    inActiveWindow,
+  } = input;
+
+  const timing = parseToolTimingFromOutput(output);
+  const durationMs = timing ? timing.durationMs : 0;
+
+  if (toolName === 'run_command') {
+    const cmd = String(args.CommandLine || args.command || '').trim();
+    if (!cmd) return [];
+    const summary = typeof args.toolSummary === 'string' ? args.toolSummary.trim() : undefined;
+    const background =
+      args.IsDaemon === true ||
+      /running as a background task/i.test(output);
+    const bypassSandbox = args.BypassSandbox === true;
+    const exitMatch = /Command exited with code (\d+)/.exec(output) || /exit status (\d+)/i.exec(error || output);
+    const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+    const isErr = status === 'ERROR' || Boolean(error) || (exitCode !== undefined && exitCode !== 0);
+    const killed = /killed by signal|terminated/i.test(output + error);
+    const cmdStatus: CommandStatus = killed
+      ? 'killed'
+      : isErr
+        ? 'failed'
+        : background && exitCode === undefined && status !== 'DONE'
+          ? 'running'
+          : 'completed';
+
+    return [
+      {
+        seq,
+        turn,
+        step,
+        time,
+        tool: toolName,
+        cmd,
+        firstLine: firstLineOf(cmd),
+        program: extractProgram(cmd),
+        summary,
+        cwd: typeof args.Cwd === 'string' ? args.Cwd : undefined,
+        status: cmdStatus,
+        exitCode: cmdStatus === 'completed' && exitCode === undefined ? 0 : exitCode,
+        durationMs,
+        background,
+        bypassSandbox,
+        lineCount: lineCountOf(cmd),
+        tokens,
+        chars,
+        truncated: /truncated/i.test(output),
+        hasStderr: /stderr|error:/i.test(output) || Boolean(error),
+        inActiveWindow,
+      },
+    ];
+  }
+
+  if (toolName === 'mcp_agy-fast_fast_run_checks' && Array.isArray(args.commands)) {
+    const list = args.commands as Array<{ command?: string; name?: string; cwd?: string }>;
+    const perTok = list.length > 0 ? Math.round(tokens / list.length) : tokens;
+    const out: CommandRecord[] = [];
+    for (const item of list) {
+      const cmd = typeof item?.command === 'string' ? item.command.trim() : '';
+      if (!cmd) continue;
+      const isErr = status === 'ERROR' || Boolean(error);
+      out.push({
+        seq,
+        turn,
+        step,
+        time,
+        tool: 'fast_run_checks',
+        cmd,
+        firstLine: firstLineOf(cmd),
+        program: extractProgram(cmd),
+        summary: typeof item.name === 'string' ? item.name : undefined,
+        cwd: typeof item.cwd === 'string' ? item.cwd : typeof args.cwd === 'string' ? args.cwd : undefined,
+        status: isErr ? 'failed' : 'completed',
+        exitCode: isErr ? 1 : 0,
+        durationMs,
+        background: false,
+        bypassSandbox: false,
+        lineCount: lineCountOf(cmd),
+        tokens: perTok,
+        chars: Math.round(chars / Math.max(1, list.length)),
+        truncated: /truncated/i.test(output),
+        hasStderr: isErr,
+        inActiveWindow,
+      });
+    }
+    return out;
+  }
+
+  return [];
+}

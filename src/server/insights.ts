@@ -1,0 +1,553 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type {
+  BilledCategory,
+  CategoryBreakdownMap,
+  InsightsDailyPoint,
+  InsightsPreset,
+  InsightsSessionCard,
+  InsightsSnapshot,
+  InsightsTallyRow,
+} from '../shared/types.ts';
+import { billedParts, RING_ORDER } from '../shared/categories.ts';
+import { toLocalDateKey } from '../shared/format.ts';
+import { getAllCachedConvMeta } from './conversationService.ts';
+import {
+  analyzeConversation,
+  getLocalSkillCatalog,
+  listRecentConversations,
+  peekConversationPromptSnippet,
+} from './transcript.ts';
+
+interface IndexedDayData {
+  billedTokens: number;
+  turns: number;
+  toolCalls: number;
+}
+
+interface IndexedSessionSummary {
+  id: string;
+  mtime: number;
+  size: number;
+  createdAt: number;
+  updatedAt: number;
+  model: string;
+  shortModel: string;
+  turns: number;
+  steps: number;
+  billedTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  currentPromptTokens: number;
+  contextWindow: number;
+  cacheHitRate: number;
+  compactions: number;
+  activeMs: number;
+  llmMs: number;
+  toolBusyMs: number;
+  overheadMs: number;
+  idleCarvedMs: number;
+  wallMs: number;
+  llmCalls: number;
+  toolCalls: number;
+  breakdown: CategoryBreakdownMap;
+  billedSlices: Record<BilledCategory, number>;
+  lastUser: string;
+  firstSnippet: string;
+  daily: Record<string, IndexedDayData>;
+  skills: Record<string, number>;
+  tools: Record<string, number>;
+  cmds: Record<string, number>;
+}
+
+interface DiskCachePayload {
+  version: 1;
+  sessions: Record<string, IndexedSessionSummary>;
+}
+
+const MAX_CORPUS_SESSIONS = 250;
+const SLICE_BATCH = 2;
+
+const indexMap = new Map<string, IndexedSessionSummary>();
+const backfillState = {
+  total: 0,
+  indexed: 0,
+  running: false,
+  lastUpdated: 0,
+  loadedDisk: false,
+};
+
+function cacheFilePath(): string {
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(tmpdir(), 'agy-context');
+  return join(dir, 'insights-cache.v1.json');
+}
+
+function loadDiskCacheOnce(): void {
+  if (backfillState.loadedDisk) return;
+  backfillState.loadedDisk = true;
+  const p = cacheFilePath();
+  try {
+    if (!existsSync(p)) return;
+    const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
+    if (parsed?.version === 1 && parsed.sessions && typeof parsed.sessions === 'object') {
+      for (const [id, entry] of Object.entries(parsed.sessions)) {
+        if (entry && typeof entry.mtime === 'number') indexMap.set(id, entry);
+      }
+    }
+  } catch {
+    // ignore corrupted cache
+  }
+}
+
+function saveDiskCache(): void {
+  const p = cacheFilePath();
+  try {
+    mkdirSync(dirname(p), { recursive: true });
+    const sessions: Record<string, IndexedSessionSummary> = {};
+    const entries = [...indexMap.entries()]
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, MAX_CORPUS_SESSIONS);
+    for (const [k, v] of entries) sessions[k] = v;
+    writeFileSync(p, JSON.stringify({ version: 1, sessions }), 'utf-8');
+  } catch {
+    // ignore cache write failure
+  }
+}
+
+function indexSingleSession(appData: string, id: string, mtime: number, size: number): IndexedSessionSummary | null {
+  const existing = indexMap.get(id);
+  if (existing && existing.mtime === mtime && existing.size === size) {
+    return existing;
+  }
+
+  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
+  if (!snap) return null;
+
+  const daily: Record<string, IndexedDayData> = {};
+  for (const r of snap.requests) {
+    const day = toLocalDateKey(r.time || mtime);
+    const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
+    cur.billedTokens += r.total + r.outputTokens;
+    cur.turns += 1;
+    daily[day] = cur;
+  }
+  for (const n of snap.nodes) {
+    if (n.type !== 'GENERIC') continue;
+    const day = toLocalDateKey(n.time || mtime);
+    const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
+    cur.toolCalls += 1;
+    daily[day] = cur;
+  }
+  if (Object.keys(daily).length === 0) {
+    daily[toLocalDateKey(mtime)] = { billedTokens: 0, turns: 0, toolCalls: 0 };
+  }
+
+  const skills: Record<string, number> = {};
+  for (const s of snap.skillTally) skills[s.name] = s.count;
+  const tools: Record<string, number> = {};
+  for (const t of snap.toolTally) tools[t.name] = t.count;
+  const cmds: Record<string, number> = {};
+  for (const c of snap.commandTally) cmds[c.name] = c.count;
+
+  const slicesArr = billedParts({
+    current: snap.current,
+    billedInputTokens: snap.summary.sessionTotalPromptTokens,
+    outputTokens: snap.summary.totalOutputTokens,
+    liveReasoning: snap.summary.liveReasoning,
+    liveAnswers: snap.summary.liveAnswerTokens,
+    liveCalls: snap.summary.liveCallTokens,
+    genReasoning: snap.summary.generatedReasoning,
+    genAnswers: snap.summary.generatedAnswerTokens,
+    genCalls: snap.summary.generatedCallTokens,
+  });
+  const billedSlices = {} as Record<BilledCategory, number>;
+  for (const s of slicesArr) billedSlices[s.key] = s.value;
+
+  const lastUserNode = [...snap.nodes].reverse().find((n) => n.cat === 'user' && n.preview);
+  const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
+  const updatedMs = snap.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : mtime;
+
+  const summary: IndexedSessionSummary = {
+    id,
+    mtime,
+    size,
+    createdAt: Number.isFinite(createdMs) && createdMs > 0 ? createdMs : mtime,
+    updatedAt: Number.isFinite(updatedMs) && updatedMs > 0 ? updatedMs : mtime,
+    model: snap.summary.model,
+    shortModel: snap.summary.shortModel,
+    turns: snap.counts.turns,
+    steps: snap.counts.steps,
+    billedTokens: snap.summary.totalBilledTokens,
+    inputTokens: snap.summary.sessionInputTokens,
+    cacheReadTokens: snap.summary.sessionCacheReadTokens,
+    outputTokens: snap.summary.totalOutputTokens,
+    currentPromptTokens: snap.summary.currentPromptTokens,
+    contextWindow: snap.summary.contextWindow,
+    cacheHitRate: snap.summary.sessionCacheHitRate,
+    compactions: snap.counts.compactions,
+    activeMs: snap.timing.activeMs,
+    llmMs: snap.timing.llmMs,
+    toolBusyMs: snap.timing.toolBusyMs,
+    overheadMs: snap.timing.overheadMs,
+    idleCarvedMs: snap.timing.idleCarvedMs,
+    wallMs: snap.timing.wallMs,
+    llmCalls: snap.timing.llmCalls,
+    toolCalls: snap.counts.toolCalls,
+    breakdown: snap.current,
+    billedSlices,
+    lastUser: lastUserNode?.preview || '',
+    firstSnippet: peekConversationPromptSnippet(appData, id),
+    daily,
+    skills,
+    tools,
+    cmds,
+  };
+  indexMap.set(id, summary);
+  return summary;
+}
+
+export function triggerInsightsBackfill(appDataDirs: readonly string[], force = false): void {
+  loadDiskCacheOnce();
+  if (backfillState.running) return;
+  const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
+  backfillState.total = discovered.length;
+
+  const stale = discovered.filter((d) => {
+    if (force) return true;
+    const hit = indexMap.get(d.id);
+    return !hit || hit.mtime !== d.mtime || hit.size !== d.size;
+  });
+
+  if (stale.length === 0) {
+    backfillState.indexed = discovered.length;
+    backfillState.lastUpdated = Date.now();
+    return;
+  }
+
+  backfillState.running = true;
+  let cursor = 0;
+
+  const step = () => {
+    const end = Math.min(cursor + SLICE_BATCH, stale.length);
+    for (let i = cursor; i < end; i++) {
+      const item = stale[i];
+      indexSingleSession(item.appData, item.id, item.mtime, item.size);
+    }
+    cursor = end;
+    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+    backfillState.lastUpdated = Date.now();
+
+    if (cursor < stale.length) {
+      setTimeout(step, 30);
+    } else {
+      backfillState.running = false;
+      saveDiskCache();
+    }
+  };
+
+  setTimeout(step, 30);
+}
+
+function dateDaysAgo(daysAgo: number): string {
+  const d = new Date();
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - daysAgo);
+  return toLocalDateKey(d.getTime());
+}
+
+function resolveRange(preset: InsightsPreset, customFrom?: string, customTo?: string): { from: string; to: string } {
+  const today = dateDaysAgo(0);
+  if (preset === 'today') return { from: today, to: today };
+  if (preset === '7d') return { from: dateDaysAgo(6), to: today };
+  if (preset === '30d') return { from: dateDaysAgo(29), to: today };
+  if (preset === 'custom' && customFrom && customTo) {
+    return customFrom <= customTo ? { from: customFrom, to: customTo } : { from: customTo, to: customFrom };
+  }
+  return { from: '2000-01-01', to: today };
+}
+
+export function buildInsightsSnapshot(
+  appDataDirs: readonly string[],
+  opts: {
+    preset?: InsightsPreset;
+    from?: string;
+    to?: string;
+    currentConvId?: string;
+    forceRefresh?: boolean;
+  } = {},
+): InsightsSnapshot {
+  loadDiskCacheOnce();
+  const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
+  backfillState.total = discovered.length;
+
+  // Synchronously index top 12 newest unindexed sessions so first render is never empty
+  let quickIndexed = 0;
+  for (const item of discovered) {
+    const hit = indexMap.get(item.id);
+    if (!hit || hit.mtime !== item.mtime || hit.size !== item.size) {
+      if (quickIndexed < 12) {
+        indexSingleSession(item.appData, item.id, item.mtime, item.size);
+        quickIndexed++;
+      }
+    }
+  }
+  if (quickIndexed > 0) saveDiskCache();
+  triggerInsightsBackfill(appDataDirs, opts.forceRefresh === true);
+
+  const preset: InsightsPreset = opts.preset || '7d';
+  const { from, to } = resolveRange(preset, opts.from, opts.to);
+  const convMetaMap = getAllCachedConvMeta();
+  const skillCatalog = getLocalSkillCatalog();
+
+  const discoveredIds = new Set(discovered.map((d) => d.id));
+  const inRange: IndexedSessionSummary[] = [];
+
+  for (const [id, s] of indexMap.entries()) {
+    if (!discoveredIds.has(id)) continue;
+    const days = Object.keys(s.daily);
+    const hasOverlap =
+      preset === 'all' || days.some((d) => d >= from && d <= to) || (toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to);
+    if (hasOverlap) inRange.push(s);
+  }
+
+  // Build 56-day heatmap (aligned to 8 full weeks ending today) & 7-day chart
+  const dayAgg = new Map<string, { billedTokens: number; turns: number; sessions: Set<string>; toolCalls: number }>();
+  for (const [id, s] of indexMap.entries()) {
+    if (!discoveredIds.has(id)) continue;
+    for (const [day, d] of Object.entries(s.daily)) {
+      let bucket = dayAgg.get(day);
+      if (!bucket) {
+        bucket = { billedTokens: 0, turns: 0, sessions: new Set(), toolCalls: 0 };
+        dayAgg.set(day, bucket);
+      }
+      bucket.billedTokens += d.billedTokens;
+      bucket.turns += d.turns;
+      bucket.toolCalls += d.toolCalls;
+      bucket.sessions.add(id);
+    }
+  }
+
+  const daily7: InsightsDailyPoint[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const day = dateDaysAgo(i);
+    const b = dayAgg.get(day);
+    daily7.push({
+      day,
+      billedTokens: b?.billedTokens || 0,
+      turns: b?.turns || 0,
+      sessions: b?.sessions.size || 0,
+      toolCalls: b?.toolCalls || 0,
+    });
+  }
+
+  const heatmap56: InsightsDailyPoint[] = [];
+  for (let i = 55; i >= 0; i--) {
+    const day = dateDaysAgo(i);
+    const b = dayAgg.get(day);
+    heatmap56.push({
+      day,
+      billedTokens: b?.billedTokens || 0,
+      turns: b?.turns || 0,
+      sessions: b?.sessions.size || 0,
+      toolCalls: b?.toolCalls || 0,
+    });
+  }
+
+  // Aggregate KPIs, Token Donut, Timing Donut, Projects, Skills, Tools, Commands
+  let billedTokens = 0;
+  let totalTurns = 0;
+  let totalInput = 0;
+  let totalCacheRead = 0;
+  let totalOutput = 0;
+  let toolCalls = 0;
+  let toolBusyMs = 0;
+  let activeMs = 0;
+  let llmMs = 0;
+  let overheadMs = 0;
+  let idleCarvedMs = 0;
+  let wallMs = 0;
+  let llmCalls = 0;
+  let compactions = 0;
+  let activeSessions = 0;
+  let archivedSessions = 0;
+
+  const sliceTotals: Record<BilledCategory, number> = {
+    system: 0,
+    checkpoint: 0,
+    user: 0,
+    inject: 0,
+    skill: 0,
+    toolCalls: 0,
+    thinking: 0,
+    answers: 0,
+  };
+
+  const projMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
+  const skillMap = new Map<string, { name: string; count: number; sessions: number }>();
+  const toolMap = new Map<string, { name: string; count: number; sessions: number }>();
+  const cmdMap = new Map<string, { name: string; count: number; sessions: number }>();
+
+  const sessions: InsightsSessionCard[] = [];
+
+  for (const s of inRange) {
+    const meta = convMetaMap.get(s.id);
+    const running = meta?.runState === 'RUN_STATE_RUNNING';
+    const archived = meta?.archived === true;
+    const project = meta?.projectId || 'default-workspace';
+    const title = meta?.title || s.firstSnippet.slice(0, 80) || s.id.slice(0, 8);
+
+    if (archived) archivedSessions++;
+    else activeSessions++;
+
+    billedTokens += s.billedTokens;
+    totalTurns += s.turns;
+    totalInput += s.inputTokens;
+    totalCacheRead += s.cacheReadTokens;
+    totalOutput += s.outputTokens;
+    toolCalls += s.toolCalls;
+    toolBusyMs += s.toolBusyMs;
+    activeMs += s.activeMs;
+    llmMs += s.llmMs;
+    overheadMs += s.overheadMs;
+    idleCarvedMs += s.idleCarvedMs;
+    wallMs += s.wallMs;
+    llmCalls += s.llmCalls;
+    compactions += s.compactions;
+
+    for (const key of RING_ORDER) {
+      sliceTotals[key] += s.billedSlices[key] || 0;
+    }
+
+    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0 };
+    pEntry.count += 1;
+    pEntry.sessions += 1;
+    pEntry.tokens += s.billedTokens;
+    projMap.set(project, pEntry);
+
+    for (const [name, cnt] of Object.entries(s.skills)) {
+      const e = skillMap.get(name) || { name, count: 0, sessions: 0 };
+      e.count += cnt;
+      e.sessions += 1;
+      skillMap.set(name, e);
+    }
+    for (const [name, cnt] of Object.entries(s.tools)) {
+      const e = toolMap.get(name) || { name, count: 0, sessions: 0 };
+      e.count += cnt;
+      e.sessions += 1;
+      toolMap.set(name, e);
+    }
+    for (const [name, cnt] of Object.entries(s.cmds)) {
+      const e = cmdMap.get(name) || { name, count: 0, sessions: 0 };
+      e.count += cnt;
+      e.sessions += 1;
+      cmdMap.set(name, e);
+    }
+
+    sessions.push({
+      id: s.id,
+      title,
+      project,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+      running,
+      archived,
+      isCurrent: s.id === opts.currentConvId,
+      model: s.model,
+      shortModel: s.shortModel,
+      turns: s.turns,
+      steps: s.steps,
+      billedTokens: s.billedTokens,
+      inputTokens: s.inputTokens,
+      cacheReadTokens: s.cacheReadTokens,
+      outputTokens: s.outputTokens,
+      currentPromptTokens: s.currentPromptTokens,
+      contextWindow: s.contextWindow,
+      occupancyPct: s.contextWindow > 0 ? Math.min(100, (s.currentPromptTokens / s.contextWindow) * 100) : 0,
+      cacheHitRate: s.cacheHitRate,
+      compactions: s.compactions,
+      activeMs: s.activeMs,
+      toolCalls: s.toolCalls,
+      breakdown: s.breakdown,
+      lastUser: s.lastUser || s.firstSnippet,
+      days: Object.keys(s.daily),
+      skillNames: Object.keys(s.skills),
+      toolNames: Object.keys(s.tools),
+      cmdNames: Object.keys(s.cmds),
+    });
+  }
+
+  sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const totalPrompt = totalInput + totalCacheRead;
+  const cacheHitRate = totalPrompt > 0 ? totalCacheRead / totalPrompt : 0;
+  const tps = llmMs > 0 && totalOutput > 0 ? Math.round((totalOutput / (llmMs / 1000)) * 10) / 10 : 0;
+
+  const projects: InsightsTallyRow[] = [...projMap.values()]
+    .sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions)
+    .slice(0, 30);
+
+  const skills: InsightsTallyRow[] = [...skillMap.values()]
+    .sort((a, b) => b.count - a.count || b.sessions - a.sessions)
+    .slice(0, 40)
+    .map((sk) => {
+      const cat = skillCatalog.get(sk.name);
+      return {
+        ...sk,
+        description: cat?.description,
+        path: cat?.path,
+      };
+    });
+
+  const tools: InsightsTallyRow[] = [...toolMap.values()]
+    .sort((a, b) => b.count - a.count || b.sessions - a.sessions)
+    .slice(0, 40);
+
+  const commands: InsightsTallyRow[] = [...cmdMap.values()]
+    .sort((a, b) => b.count - a.count || b.sessions - a.sessions)
+    .slice(0, 40);
+
+  return {
+    range: { preset, from, to },
+    backfill: {
+      total: backfillState.total,
+      indexed: Math.min(backfillState.total, indexMap.size),
+      running: backfillState.running,
+      lastUpdated: backfillState.lastUpdated,
+    },
+    kpis: {
+      sessions: sessions.length,
+      activeSessions,
+      archivedSessions,
+      billedTokens,
+      totalTurns,
+      cacheHitRate,
+      toolCalls,
+      toolBusyMs,
+      activeMs,
+      llmCalls,
+      compactions,
+    },
+    daily7,
+    heatmap56,
+    tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
+    timing: {
+      activeMs,
+      llmMs,
+      toolBusyMs,
+      overheadMs,
+      idleCarvedMs,
+      wallMs,
+      outputTokens: totalOutput,
+      tps,
+      llmCalls,
+      toolCalls,
+    },
+    projects,
+    skills,
+    tools,
+    commands,
+    sessions,
+  };
+}

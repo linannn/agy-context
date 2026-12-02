@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-context",
+  "displayName": "Agy Context",
+  "version": "1.0.0",
+  "description": "Live context window observatory for Google Antigravity: 200-cell token grid, ECharts evolution timeline, treemap hotspots, workspace Rules inspector, multi-agent fleet & cross-session insights.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Agy Context to inspect my current session token usage and cache hit rate",
+    "Show which tool calls and workspace rules consume the most context in this conversation",
+    "Check my cross-session token usage and multi-agent fleet activity"
+  ],
+  "author": {
+    "name": "linannn",
+    "url": "https://github.com/linannn"
+  },
+  "homepage": "https://github.com/linannn/agy-context",
+  "repository": "https://github.com/linannn/agy-context",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "context",
+    "context-window",
+    "token-usage",
+    "observability",
+    "sidecar",
+    "echarts",
+    "treemap",
+    "multi-agent",
+    "swarm"
+  ]
+}

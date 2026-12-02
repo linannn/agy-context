@@ -1,0 +1,4 @@
+node_modules/
+sidecars/context_panel/dist/
+.DS_Store
+*.log

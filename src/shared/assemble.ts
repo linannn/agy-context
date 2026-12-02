@@ -1,0 +1,208 @@
+import type { CategoryBreakdownMap, ContextCategory, RequestRecord, StepDeltaCategory, StepDeltaResponse, SurfaceNode } from './types.ts';
+import { CAT_COLOR, emptyBreakdown } from './categories.ts';
+
+export interface AssembledView {
+  live: boolean;
+  seq: number | null;
+  systemTokens: number;
+  nodes: SurfaceNode[];
+  breakdown: CategoryBreakdownMap;
+  total: number;
+}
+
+/**
+ * Reconstruct the exact context window state at a given request `seq` (or live when `seq === null`).
+ * Nodes with `gone !== undefined && gone <= seq` were compacted away before `seq`.
+ */
+export function assembleAt(
+  nodes: readonly SurfaceNode[],
+  requests: readonly RequestRecord[],
+  current: CategoryBreakdownMap,
+  seq: number | null,
+): AssembledView {
+  if (seq === null) {
+    const activeNodes = nodes.filter((n) => n.inActiveWindow);
+    const total = Object.values(current).reduce((acc, v) => acc + v, 0);
+    return {
+      live: true,
+      seq: null,
+      systemTokens: current.system,
+      nodes: activeNodes,
+      breakdown: { ...current },
+      total,
+    };
+  }
+
+  const req = requests.find((r) => r.seq === seq) || null;
+  const visible = nodes.filter((n) => {
+    if (n.seq > seq) return false;
+    if (n.gone !== undefined && n.gone <= seq) return false;
+    return true;
+  });
+
+  if (req) {
+    const breakdown: CategoryBreakdownMap = {
+      system: req.system,
+      checkpoint: req.checkpoint,
+      user: req.user,
+      inject: req.inject,
+      skill: req.skill,
+      assistant: req.assistant,
+      tool: req.tool,
+    };
+    return {
+      live: false,
+      seq,
+      systemTokens: req.system,
+      nodes: visible,
+      breakdown,
+      total: req.total,
+    };
+  }
+
+  const breakdown = emptyBreakdown();
+  breakdown.system = current.system;
+  for (const n of visible) {
+    if (!n.pending) breakdown[n.cat] += n.tokens;
+  }
+  const total = Object.values(breakdown).reduce((acc, v) => acc + v, 0);
+  return {
+    live: false,
+    seq,
+    systemTokens: breakdown.system,
+    nodes: visible,
+    breakdown,
+    total,
+  };
+}
+
+export function computeStepDelta(
+  nodes: readonly SurfaceNode[],
+  requests: readonly RequestRecord[],
+  current: CategoryBreakdownMap,
+  seq: number | null,
+  baseSeq: number | null,
+): StepDeltaResponse {
+  const after = assembleAt(nodes, requests, current, seq);
+  const before = baseSeq === null ? null : assembleAt(nodes, requests, current, baseSeq);
+
+  const byCat = {} as Record<ContextCategory, StepDeltaCategory>;
+  const cats: ContextCategory[] = ['system', 'checkpoint', 'user', 'inject', 'skill', 'assistant', 'tool'];
+  for (const c of cats) {
+    byCat[c] = { addedCount: 0, removedCount: 0, addedTokens: 0, removedTokens: 0, netTokens: 0 };
+  }
+
+  const beforeMap = new Map<number, SurfaceNode>();
+  if (before) {
+    for (const n of before.nodes) beforeMap.set(n.seq, n);
+  }
+  const afterMap = new Map<number, SurfaceNode>();
+  for (const n of after.nodes) afterMap.set(n.seq, n);
+
+  const addedSeqs: number[] = [];
+  const removedSeqs: number[] = [];
+
+  for (const n of after.nodes) {
+    const prev = beforeMap.get(n.seq);
+    if (!prev) {
+      addedSeqs.push(n.seq);
+      const tok = n.tokens || n.estTokens;
+      byCat[n.cat].addedCount += 1;
+      byCat[n.cat].addedTokens += tok;
+    }
+  }
+  if (before) {
+    for (const n of before.nodes) {
+      if (!afterMap.has(n.seq)) {
+        removedSeqs.push(n.seq);
+        const tok = n.tokens || n.estTokens;
+        byCat[n.cat].removedCount += 1;
+        byCat[n.cat].removedTokens += tok;
+      }
+    }
+  }
+
+  const sysDiff = after.breakdown.system - (before ? before.breakdown.system : 0);
+  if (sysDiff > 0) {
+    byCat.system.addedTokens = sysDiff;
+    if (!before && after.breakdown.system > 0) byCat.system.addedCount = 1;
+  } else if (sysDiff < 0) {
+    byCat.system.removedTokens = -sysDiff;
+  }
+
+  for (const c of cats) {
+    byCat[c].netTokens = after.breakdown[c] - (before ? before.breakdown[c] : 0);
+  }
+
+  return {
+    seq: seq ?? (requests.length ? requests[requests.length - 1].seq : -1),
+    baseSeq,
+    byCat,
+    addedSeqs,
+    removedSeqs,
+    netTokens: after.total - (before ? before.total : 0),
+  };
+}
+
+export interface DnaItem {
+  key: string;
+  cat: ContextCategory;
+  tokens: number;
+  time?: number;
+  label: string;
+  node?: SurfaceNode;
+}
+
+export interface TimelineBand {
+  key: string;
+  cat: ContextCategory;
+  tokens: number;
+  off: number;
+  color: string;
+  label: string;
+  node?: SurfaceNode;
+}
+
+export function dnaOf(view: AssembledView): DnaItem[] {
+  const items: DnaItem[] = [];
+  if (view.systemTokens > 0) {
+    items.push({
+      key: 'sys',
+      cat: 'system',
+      tokens: view.systemTokens,
+      label: 'System & Tools Baseline',
+    });
+  }
+  for (const n of view.nodes) {
+    const tok = n.pending ? n.estTokens : n.tokens;
+    if (tok <= 0 && n.type !== 'CHECKPOINT') continue;
+    items.push({
+      key: `n${n.seq}`,
+      cat: n.cat,
+      tokens: Math.max(0, tok),
+      time: n.time,
+      label: n.skill ? `skill:${n.skill}` : n.tool || n.label,
+      node: n,
+    });
+  }
+  return items;
+}
+
+export function timelineBandsOf(view: AssembledView): TimelineBand[] {
+  const bands: TimelineBand[] = [];
+  let off = 0;
+  for (const it of dnaOf(view)) {
+    if (it.tokens <= 0) continue;
+    bands.push({
+      key: it.key,
+      cat: it.cat,
+      tokens: it.tokens,
+      off,
+      color: CAT_COLOR[it.cat],
+      label: it.label,
+      node: it.node,
+    });
+    off += it.tokens;
+  }
+  return bands;
+}

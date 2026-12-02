@@ -1,0 +1,45 @@
+import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const target = process.env.AGY_PLUGIN_TARGET || join(homedir(), '.gemini', 'config', 'plugins', 'agy-context');
+
+const required = [
+  'plugin.json',
+  'assets/logo.svg',
+  'sidecars/context_panel/sidecar.json',
+  'sidecars/context_panel/package.json',
+  'sidecars/context_panel/index.html',
+  'sidecars/context_panel/main.mjs',
+  'sidecars/context_panel/app.js',
+  'sidecars/context_panel/styles.css',
+];
+
+for (const rel of required) {
+  if (!existsSync(resolve(root, rel))) {
+    console.error(`[sync-plugin] Missing required build artifact: ${rel}. Run "npm run build" first.`);
+    process.exit(1);
+  }
+}
+
+mkdirSync(join(target, 'assets'), { recursive: true });
+mkdirSync(join(target, 'sidecars', 'context_panel'), { recursive: true });
+
+// Remove legacy files / obsolete dist folder from target if present
+for (const legacy of ['dist', 'parser.mjs', 'parser.test.mjs']) {
+  const lp = join(target, 'sidecars', 'context_panel', legacy);
+  if (existsSync(lp)) rmSync(lp, { recursive: true, force: true });
+}
+
+for (const rel of required) {
+  cpSync(resolve(root, rel), join(target, rel));
+}
+for (const doc of ['README.md', 'README.zh-CN.md', 'LICENSE']) {
+  if (existsSync(resolve(root, doc))) {
+    cpSync(resolve(root, doc), join(target, doc));
+  }
+}
+
+console.log(`[agy-context] Synced plugin bundle -> ${target}`);
