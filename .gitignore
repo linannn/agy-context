@@ -1,4 +1,5 @@
 node_modules/
+.pnpm-store/
 sidecars/context_panel/dist/
 .DS_Store
 *.log

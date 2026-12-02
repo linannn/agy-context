@@ -76,8 +76,8 @@ agy plugin install .
 如需从源码重新构建并同步安装到 `~/.gemini/config/plugins/agy-context`：
 
 ```bash
-npm install
-npm run install-plugin
+pnpm install
+pnpm run install-plugin
 ```
 
 ---
@@ -108,10 +108,10 @@ npm run install-plugin
 > 插件运行时依赖 **Node.js >= 20**（与 Antigravity 内置运行时一致）；源码开发直接运行 `.ts` 单元测试需 **Node.js >= 22.18**（或 Node 24）。
 
 ```bash
-npm install
-npm run check           # TypeScript 类型检查 + 隔离单元测试 + esbuild 构建
-npm run validate        # 执行 `agy plugin validate --strict .`
-npm run install-plugin  # 构建并同步安装到 ~/.gemini/config/plugins/agy-context
+pnpm install
+pnpm run check           # TypeScript 类型检查 + 隔离单元测试 + esbuild 构建
+pnpm run validate        # 执行 `agy plugin validate --strict .`
+pnpm run install-plugin  # 构建并同步安装到 ~/.gemini/config/plugins/agy-context
 ```
 
 ---

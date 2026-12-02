@@ -76,8 +76,8 @@ agy plugin install .
 Or build from source and sync directly into `~/.gemini/config/plugins/agy-context`:
 
 ```bash
-npm install
-npm run install-plugin
+pnpm install
+pnpm run install-plugin
 ```
 
 ---
@@ -108,10 +108,10 @@ npm run install-plugin
 > Runtime requires **Node.js >= 20** (matches Antigravity's bundled Node runtime). Running TypeScript tests directly with `node --test` requires **Node.js >= 22.18** (or Node 24).
 
 ```bash
-npm install
-npm run check           # TypeScript typecheck + isolated unit tests + esbuild bundle
-npm run validate        # Runs `agy plugin validate --strict .`
-npm run install-plugin  # Builds and syncs bundle to ~/.gemini/config/plugins/agy-context
+pnpm install
+pnpm run check           # TypeScript typecheck + isolated unit tests + esbuild bundle
+pnpm run validate        # Runs `agy plugin validate --strict .`
+pnpm run install-plugin  # Builds and syncs bundle to ~/.gemini/config/plugins/agy-context
 ```
 
 ---

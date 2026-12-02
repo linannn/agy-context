@@ -19,7 +19,7 @@ const required = [
 
 for (const rel of required) {
   if (!existsSync(resolve(root, rel))) {
-    console.error(`[sync-plugin] Missing required build artifact: ${rel}. Run "npm run build" first.`);
+    console.error(`[sync-plugin] Missing required build artifact: ${rel}. Run "pnpm run build" first.`);
     process.exit(1);
   }
 }
