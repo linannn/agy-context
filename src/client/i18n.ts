@@ -53,6 +53,8 @@ const DICT = {
     'stats.more': '+{n} 更多',
 
     'tokens.title': 'Token 消耗统计',
+    'tokens.sources': 'Token 来源分布',
+    'tokens.billing': '计费构成',
     'tokens.cacheHit': 'Cache 命中 {pct}',
     'tokens.billed': '累计计费',
     'tokens.multiModel': '多模型开销对比',
@@ -258,6 +260,8 @@ const DICT = {
     'stats.more': '+{n} more',
 
     'tokens.title': 'Token Stats',
+    'tokens.sources': 'Token Sources',
+    'tokens.billing': 'Billing Split',
     'tokens.cacheHit': 'Cache {pct}',
     'tokens.billed': 'Billed',
     'tokens.multiModel': 'Multi-Model Breakdown',

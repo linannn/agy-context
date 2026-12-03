@@ -269,42 +269,44 @@ export function HotspotsTab(props: {
               </div>
             )
           ) : (
-            <div className="ci-hs-groups">
-              {toolGroups.length === 0 ? (
-                <div className="ci-card-sub">活跃窗口内暂无工具调用</div>
-              ) : (
-                toolGroups.map((g) => {
-                  const val = g.tokens > 0 ? g.tokens : g.estTokens;
-                  const w = Math.max(2, (val / maxGrpVal) * 100);
-                  const share = (val / totalToolTokens) * 100;
-                  return (
-                    <button
-                      key={g.name}
-                      type="button"
-                      className="ci-hs-group-row"
-                      onClick={() => onFilterTool(g.name.replace(/^skill:/, ''))}
-                    >
-                      <div className="ci-hs-group-head">
-                        <span className="mono">
-                          {g.name} ({g.count} 次{g.errors ? ` · ${g.errors} 错` : ''})
-                        </span>
-                        <span title={`${fmtNum(val)} tokens`}>
-                          {g.tokens > 0 ? fmtCompact(g.tokens) : `~${fmtCompact(g.estTokens)}`} ({fmtPct(share)})
-                        </span>
-                      </div>
-                      <div className="ci-hs-bar-bg">
-                        <div
-                          className="ci-hs-bar-fill"
-                          style={{
-                            width: `${w.toFixed(1)}%`,
-                            background: g.name.startsWith('skill:') ? 'var(--cat-skill)' : 'var(--cat-tool)',
-                          }}
-                        />
-                      </div>
-                    </button>
-                  );
-                })
-              )}
+            <div className="ci-hs-list-box">
+              <div className="ci-hs-groups">
+                {toolGroups.length === 0 ? (
+                  <div className="ci-card-sub">活跃窗口内暂无工具调用</div>
+                ) : (
+                  toolGroups.map((g) => {
+                    const val = g.tokens > 0 ? g.tokens : g.estTokens;
+                    const w = Math.max(2, (val / maxGrpVal) * 100);
+                    const share = (val / totalToolTokens) * 100;
+                    return (
+                      <button
+                        key={g.name}
+                        type="button"
+                        className="ci-hs-group-row"
+                        onClick={() => onFilterTool(g.name.replace(/^skill:/, ''))}
+                      >
+                        <div className="ci-hs-group-head">
+                          <span className="mono">
+                            {g.name} ({g.count} 次{g.errors ? ` · ${g.errors} 错` : ''})
+                          </span>
+                          <span title={`${fmtNum(val)} tokens`}>
+                            {g.tokens > 0 ? fmtCompact(g.tokens) : `~${fmtCompact(g.estTokens)}`} ({fmtPct(share)})
+                          </span>
+                        </div>
+                        <div className="ci-hs-bar-bg">
+                          <div
+                            className="ci-hs-bar-fill"
+                            style={{
+                              width: `${w.toFixed(1)}%`,
+                              background: g.name.startsWith('skill:') ? 'var(--cat-skill)' : 'var(--cat-tool)',
+                            }}
+                          />
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
           )
         ) : null}

@@ -65,7 +65,9 @@
   text-align: left;
   gap: 2px;
   min-width: 0;
+  transition: border-color 0.15s ease;
 }
+.lc-ov-kpi:hover { border-color: var(--lc-border-4); }
 .lc-ov-kpi-label { font-size: 11px; font-weight: 500; color: var(--lc-fg-2); }
 .lc-ov-kpi-val { font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.2; }
 .lc-ov-kpi-sub {
@@ -78,37 +80,74 @@
   max-width: 100%;
 }
 
-/* Unified Trend + Heatmap Card */
+/* Unified Trend + Dynamic Calendar Heatmap Card (locked height prevents layout jump on toggle) */
 .lc-ov-chart-ctl {
   margin-left: auto;
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 .lc-ov-chart-ctl .lc-gran { margin-left: 0; }
+.lc-ov-chart-body {
+  height: 204px;
+  display: flex;
+  flex-direction: column;
+}
 .lc-trend-echart {
   width: 100%;
-  height: 192px;
+  height: 204px;
 }
 
-/* 8-Week Activity Heatmap + Floating Tooltip */
-.lc-heat-wrap { position: relative; }
-.lc-heat { display: flex; gap: 6px; align-items: center; justify-content: center; padding: 4px 0; }
-.lc-heat-cols { display: flex; gap: 3px; }
-.lc-heat-col { position: relative; display: flex; flex-direction: column; gap: 3px; padding-top: 16px; }
-.lc-heat-mon { position: absolute; top: 0; left: 0; font-size: 9.5px; color: var(--lc-fg-2); white-space: nowrap; }
+/* Dynamic Calendar Heatmap (26..52 weeks, horizontally scrollable, bottom month axis) */
+.lc-heat-wrap {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.lc-heat-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+.lc-heat-inner {
+  margin: 0 auto;
+  padding: 2px 10px 4px 2px;
+}
+.lc-heat-cols { display: flex; gap: 4px; }
+.lc-heat-col {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 18px;
+}
+.lc-heat-mon {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--lc-fg-2);
+  white-space: nowrap;
+}
 .lc-heat-cell {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border: 0;
-  border-radius: 4px;
+  border-radius: 3.5px;
   padding: 0;
   cursor: pointer;
+  flex: none;
 }
 .lc-heat-cell:hover { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--color-blue-500) 75%, transparent); }
 .lc-heat-on { box-shadow: 0 0 0 2px var(--color-blue-500); }
-.lc-heat-out { opacity: 0.35; cursor: default; }
+.lc-heat-out { opacity: 0.38; cursor: default; }
 .lc-heat-out:hover { opacity: 0.72; }
 .lc-heat-0 { background: color-mix(in srgb, var(--lc-fg-2) 15%, transparent); }
 .lc-heat-1 { background: color-mix(in srgb, var(--color-blue-500) 28%, transparent); }
@@ -135,18 +174,27 @@
 .lc-heat-tip-title { font-weight: 600; margin-bottom: 1px; }
 .lc-heat-tip-note { font-size: 10px; color: var(--lc-fg-2); margin-top: 2px; }
 .lc-heat-foot {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 6px;
-  padding-top: 5px;
+  padding-top: 6px;
   border-top: var(--lc-line-dashed);
+}
+.lc-heat-foot-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .lc-heat-meta {
   font-size: 10px;
   color: var(--lc-fg-2);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .lc-heat-legend { flex: none; display: flex; align-items: center; gap: 3px; font-size: 9.5px; color: var(--lc-fg-2); }
 .lc-heat-legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
@@ -155,24 +203,26 @@
 .lc-io-strip {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-bottom: 9px;
-  margin-bottom: 9px;
-  border-bottom: var(--lc-line-dashed);
+  gap: 7px;
 }
 .lc-io-bar {
   display: flex;
   width: 100%;
-  height: 8px;
+  height: 9px;
   border-radius: 999px;
   overflow: hidden;
   background: color-mix(in srgb, var(--color-neutral-500) 18%, transparent);
 }
-.lc-io-bar > span { height: 100%; }
+.lc-io-bar > span {
+  height: 100%;
+  transition: opacity 0.14s ease, filter 0.14s ease;
+}
+.lc-io-bar > span.dim { opacity: 0.28; }
+.lc-io-bar > span.on { filter: brightness(1.08); }
 .lc-io-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 12px;
+  gap: 4px 10px;
   font-size: 11px;
   color: var(--lc-fg-2);
   font-variant-numeric: tabular-nums;
@@ -181,16 +231,19 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  padding: 2px 5px;
+  margin: -2px -5px;
+  border-radius: 4px;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
 }
+.lc-io-item.on {
+  background: var(--lc-hover);
+  color: var(--lc-fg);
+}
+.lc-io-item.dim { opacity: 0.45; }
 .lc-io-item i { width: 7px; height: 7px; border-radius: 2px; flex: none; }
 .lc-io-item b { color: var(--lc-fg); font-weight: 600; }
 .lc-io-item em { font-style: normal; color: var(--lc-fg-3); font-size: 10px; }
-.lc-donut-subhead {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--lc-fg-2);
-  margin-bottom: 6px;
-}
 
 /* Interactive Donut Drilldown Panel */
 .lc-drill-panel {
@@ -254,11 +307,15 @@
 
 /* Auto-sizing 4-up Tally Tiles (no wasted bottom space when rows are few) */
 .lc-ov-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.lc-ov-stats-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .lc-ov-tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: start; }
 .lc-ov-tile { display: flex; flex-direction: column; max-height: 264px; overflow: hidden; }
-.lc-ov-tile-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+.lc-ov-tile-body { flex: 0 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 2px; }
 .lc-ov-tally {
   position: relative;
+  flex: none;
+  box-sizing: border-box;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -276,7 +333,7 @@
 .lc-ov-tally-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .lc-ov-tally-name { flex: 1 1 auto; min-width: 0; font-family: var(--lc-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lc-ov-tally-n { flex: none; font-size: 11px; font-variant-numeric: tabular-nums; }
-.lc-ov-tally-bar { position: absolute; left: 6px; bottom: 1px; height: 2px; border-radius: 1px; opacity: 0.45; pointer-events: none; }
+.lc-ov-tally-bar { position: absolute; left: 6px; bottom: 1px; max-width: calc(100% - 12px); height: 2px; border-radius: 1px; opacity: 0.45; pointer-events: none; }
 
 /* Stable-Header Session Card Grid */
 .lc-ov-list-head {
@@ -343,7 +400,7 @@
   gap: 7px;
   min-height: 152px;
   padding: 10px 11px;
-  border-radius: 10px;
+  border-radius: 9px;
   border: 1px solid var(--lc-border-2);
   background: var(--lc-layer-1);
   box-shadow: var(--lc-shadow-tile);

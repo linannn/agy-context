@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
@@ -18,6 +19,7 @@ import { getAllCachedConvMeta } from './conversationService.ts';
 import {
   analyzeConversation,
   getLocalSkillCatalog,
+  invalidateConversationDirCache,
   listRecentConversations,
   peekConversationPromptSnippet,
   peekConversationWorkspaceRoot,
@@ -126,8 +128,19 @@ function loadDiskCacheOnce(): void {
   }
 }
 
-function saveDiskCache(): void {
+let diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let diskWriteInFlight = false;
+let diskWritePending = false;
+
+function flushDiskCache(): void {
+  if (diskWriteInFlight) {
+    diskWritePending = true;
+    return;
+  }
+  diskWriteInFlight = true;
+  diskWritePending = false;
   const p = cacheFilePath();
+  const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
   try {
     mkdirSync(dirname(p), { recursive: true });
     const sessions: Record<string, IndexedSessionSummary> = {};
@@ -135,10 +148,28 @@ function saveDiskCache(): void {
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
       .slice(0, MAX_CORPUS_SESSIONS);
     for (const [k, v] of entries) sessions[k] = v;
-    writeFileSync(p, JSON.stringify({ version: 3, sessions }), 'utf-8');
+    const payload = JSON.stringify({ version: 3, sessions });
+    void writeFile(tmp, payload, 'utf-8')
+      .then(() => rename(tmp, p))
+      .catch(() => {
+        void unlink(tmp).catch(() => {});
+      })
+      .finally(() => {
+        diskWriteInFlight = false;
+        if (diskWritePending) flushDiskCache();
+      });
   } catch {
-    // ignore cache write failure
+    diskWriteInFlight = false;
   }
+}
+
+function saveDiskCache(): void {
+  if (diskSaveTimer) return;
+  diskSaveTimer = setTimeout(() => {
+    diskSaveTimer = null;
+    flushDiskCache();
+  }, 50);
+  diskSaveTimer.unref?.();
 }
 
 function indexSingleSession(appData: string, id: string, mtime: number, size: number): IndexedSessionSummary | null {
@@ -311,14 +342,16 @@ export function triggerInsightsBackfill(appDataDirs: readonly string[], force = 
     backfillState.lastUpdated = Date.now();
 
     if (cursor < stale.length) {
-      setTimeout(step, 30);
+      const next = setTimeout(step, 30);
+      next.unref?.();
     } else {
       backfillState.running = false;
       saveDiskCache();
     }
   };
 
-  setTimeout(step, 30);
+  const first = setTimeout(step, 30);
+  first.unref?.();
 }
 
 function dateDaysAgo(daysAgo: number): string {
@@ -350,15 +383,17 @@ export function buildInsightsSnapshot(
   } = {},
 ): InsightsSnapshot {
   loadDiskCacheOnce();
+  if (opts.forceRefresh) invalidateConversationDirCache();
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
 
-  // Synchronously index top 12 newest unindexed sessions so first render is never empty
+  // Synchronously index only up to 4 newest unindexed sessions so first render stays snappy;
+  // background backfill fills the rest in 30ms slices.
   let quickIndexed = 0;
   for (const item of discovered) {
     const hit = indexMap.get(item.id);
     if (!hit || hit.mtime !== item.mtime || hit.size !== item.size) {
-      if (quickIndexed < 12) {
+      if (quickIndexed < 4) {
         indexSingleSession(item.appData, item.id, item.mtime, item.size);
         quickIndexed++;
       }
@@ -542,6 +577,45 @@ export function buildInsightsSnapshot(
       sessions: b?.sessions.size || 0,
       toolCalls: b?.toolCalls || 0,
     });
+  }
+
+  // Dynamic Monday-aligned calendar heatmap: earliest active week to today, clamped to [26, 52] weeks
+  const todayStr = dateDaysAgo(0);
+  const todayMondayStr = weekStartOf(todayStr);
+  const minStartDate = new Date(`${todayMondayStr}T00:00:00`);
+  minStartDate.setDate(minStartDate.getDate() - 25 * 7);
+  const minStartStr = toLocalDateKey(minStartDate.getTime());
+  const maxStartDate = new Date(`${todayMondayStr}T00:00:00`);
+  maxStartDate.setDate(maxStartDate.getDate() - 51 * 7);
+  const maxStartStr = toLocalDateKey(maxStartDate.getTime());
+
+  let earliestActiveDay = '';
+  for (const [day, b] of dayAgg.entries()) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day > todayStr) continue;
+    if (b.billedTokens <= 0 && b.sessions.size <= 0) continue;
+    if (!earliestActiveDay || day < earliestActiveDay) earliestActiveDay = day;
+  }
+  let heatmapStartStr = minStartStr;
+  if (earliestActiveDay) {
+    const earliestMonday = weekStartOf(earliestActiveDay);
+    if (earliestMonday < maxStartStr) heatmapStartStr = maxStartStr;
+    else if (earliestMonday < minStartStr) heatmapStartStr = earliestMonday;
+  }
+
+  const heatmap: InsightsDailyPoint[] = [];
+  const hmCur = new Date(`${heatmapStartStr}T00:00:00`);
+  for (let guard = 0; guard < 371; guard++) {
+    const day = toLocalDateKey(hmCur.getTime());
+    if (day > todayStr) break;
+    const b = dayAgg.get(day);
+    heatmap.push({
+      day,
+      billedTokens: b?.billedTokens || 0,
+      turns: b?.turns || 0,
+      sessions: b?.sessions.size || 0,
+      toolCalls: b?.toolCalls || 0,
+    });
+    hmCur.setDate(hmCur.getDate() + 1);
   }
 
   // Aggregate KPIs, Token Donut, Timing Donut, Projects, Skills, Tools, Commands
@@ -788,6 +862,7 @@ export function buildInsightsSnapshot(
     trend,
     trendUnit,
     heatmap56,
+    heatmap,
     tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
     timing: {
       activeMs,

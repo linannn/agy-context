@@ -186,21 +186,42 @@ export function isKnownTopLevelConversation(id: string): boolean {
   return topLevelIds.has(id);
 }
 
-export async function listChildConversations(parentId: string): Promise<ConvMeta[]> {
+const CHILD_LIST_TTL_MS = 4_000;
+const childListCache = new Map<string, { fetchedAt: number; items: ConvMeta[] }>();
+
+export async function listChildConversations(parentId: string, force = false): Promise<ConvMeta[]> {
   if (!parentId || !ID_RE.test(parentId)) return [];
+  const now = Date.now();
+  const cached = childListCache.get(parentId);
+  if (!force && cached && now - cached.fetchedAt < CHILD_LIST_TTL_MS) {
+    return cached.items;
+  }
   const res = await callConversationService('ListConversations', {
     parentConversationId: parentId,
     pageSize: 100,
     includeArchived: true,
   });
-  const convs = Array.isArray(res?.conversations) ? res.conversations : [];
+  if (!res || !Array.isArray(res.conversations)) {
+    // Do not poison cache with empty list on transient RPC error/timeout
+    return cached?.items || [];
+  }
   const out: ConvMeta[] = [];
-  for (const item of convs) {
+  for (const item of res.conversations) {
     const parsed = parseMeta(item);
     if (parsed) {
-      metaCache.set(parsed.id, parsed);
-      out.push(parsed);
+      const prev = metaCache.get(parsed.id);
+      const merged: ConvMeta = {
+        ...parsed,
+        title: parsed.title || prev?.title || '',
+      };
+      metaCache.set(parsed.id, merged);
+      out.push(merged);
     }
+  }
+  childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
+  if (childListCache.size > 60) {
+    const first = childListCache.keys().next().value;
+    if (first !== undefined) childListCache.delete(first);
   }
   return out;
 }

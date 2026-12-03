@@ -19,7 +19,7 @@
   gap: 10px 18px;
   padding: 13px 15px 12px;
   border: 1px solid var(--lc-pulse-line);
-  border-radius: 13px;
+  border-radius: 10px;
   overflow: hidden;
   background:
     radial-gradient(circle at 8% 0%, color-mix(in srgb, var(--lc-pulse-violet) 15%, transparent), transparent 44%),
@@ -74,6 +74,16 @@
 .lc-pulse-stat-msg b { color: var(--lc-pulse-violet); }
 
 /* Agent Network Graph */
+.lc-fleet-card-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.lc-fold-toggle-btn {
+  padding: 1px 8px;
+  font-size: 10.5px;
+}
 .lc-agents-stage {
   position: relative;
   overflow: auto;
@@ -84,12 +94,12 @@
 .lc-agents-svg { position: absolute; inset: 0; pointer-events: none; }
 .lc-agent-card {
   position: absolute;
-  height: 122px;
-  padding: 7px 9px;
+  height: 128px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
   gap: 2px;
-  border-radius: 10px;
+  border-radius: 9px;
   border: var(--lc-line-fine);
   border-top: 2.5px solid var(--lc-member-hue, var(--lc-brand));
   background:
@@ -107,11 +117,59 @@
     linear-gradient(125deg, color-mix(in srgb, var(--lc-brand) 14%, transparent), transparent 60%),
     var(--lc-subpanel-bg);
 }
+.lc-agent-card-stale {
+  opacity: 0.74;
+}
+.lc-agent-card-stale:hover,
+.lc-agent-card-stale.lc-agent-card-pinned {
+  opacity: 1;
+}
+.lc-agent-card-folded {
+  border: 1px dashed var(--lc-border-4);
+  border-top: 1px dashed var(--lc-border-4);
+  background: color-mix(in srgb, var(--lc-layer-2) 72%, var(--lc-layer-1));
+  justify-content: space-between;
+}
+.lc-folded-title {
+  margin-top: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--lc-fg);
+}
+.lc-folded-sub {
+  font-size: 10.5px;
+  color: var(--lc-fg-2);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+.lc-folded-cta {
+  margin-top: auto;
+  padding-top: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--lc-brand);
+}
+.lc-agent-time {
+  flex: none;
+  font-size: 9.5px;
+  color: var(--lc-fg-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.lc-role-pill.folded {
+  background: var(--lc-control-track);
+  color: var(--lc-fg-2);
+}
 .lc-agent-card:hover {
   transform: translateY(-1px);
   box-shadow: var(--lc-shadow-hover);
   border-color: var(--lc-border-4);
   border-top-color: var(--lc-member-hue, var(--lc-brand));
+}
+.lc-agent-card.lc-agent-card-folded:hover {
+  border-color: var(--lc-brand);
+  border-top-color: var(--lc-brand);
+  background: color-mix(in srgb, var(--lc-brand) 7%, var(--lc-layer-1));
 }
 .lc-agent-card-pinned {
   box-shadow: 0 0 0 2px var(--lc-member-hue, var(--lc-brand));
@@ -346,9 +404,53 @@
 .lc-task-foot {
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-width: 0;
   margin-top: 1px;
+}
+.lc-task-owner {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--lc-fg-2);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lc-task-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.lc-fleet-fold-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--lc-border-4);
+  background: var(--lc-layer-2);
+  font-size: 11px;
+  color: var(--lc-fg-2);
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.lc-fleet-fold-bar:hover {
+  border-color: var(--lc-brand);
+  background: color-mix(in srgb, var(--lc-brand) 7%, var(--lc-layer-1));
+  color: var(--lc-fg);
+}
+.lc-fleet-fold-cta {
+  flex: none;
+  font-weight: 600;
+  color: var(--lc-brand);
+  white-space: nowrap;
 }
 
 /* Chronological Interaction Timeline */
@@ -382,17 +484,18 @@
   margin-top: 3px;
   background: var(--lc-border-2);
 }
-.lc-ft-row:last-child .lc-ft-line { display: none; }
+.lc-ft-row:last-of-type .lc-ft-line { display: none; }
 .lc-ft-card {
   flex: 1 1 auto;
   min-width: 0;
   margin-bottom: 8px;
   border: var(--lc-line-fine);
+  border-left: 2.5px solid var(--lc-ch-a, var(--lc-brand));
   border-radius: 8px;
   background: var(--lc-subpanel-bg);
   overflow: hidden;
 }
-.lc-ft-row:last-child .lc-ft-card { margin-bottom: 0; }
+.lc-ft-row:last-of-type .lc-ft-card { margin-bottom: 0; }
 .lc-ft-head {
   width: 100%;
   border: 0;
@@ -401,6 +504,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   text-align: left;
   font-size: 11px;
 }
@@ -411,27 +515,72 @@
   font-size: 10px;
   color: var(--lc-brand);
   font-weight: 500;
+  white-space: nowrap;
 }
 .lc-ft-kind {
   flex: none;
   font-size: 10px;
   font-weight: 600;
-  padding: 0 5px;
+  padding: 1px 6px;
   border-radius: 4px;
+  white-space: nowrap;
   background: color-mix(in srgb, var(--lc-ch-a, var(--lc-brand)) 15%, transparent);
   color: var(--lc-ch-a, var(--lc-brand));
+}
+.lc-ft-kind.kind-delegation {
+  background: color-mix(in srgb, var(--lc-pulse-violet) 15%, transparent);
+  color: var(--lc-pulse-violet);
 }
 .lc-ft-kind.kind-report {
   background: color-mix(in srgb, var(--lc-success) 15%, transparent);
   color: var(--lc-success);
 }
 .lc-ft-route {
+  flex: 1 1 auto;
   min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.lc-ft-party {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-weight: 500;
+}
+.lc-ft-party.root {
+  flex: none;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--lc-pulse-violet) 14%, transparent);
+  color: var(--lc-pulse-violet);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.lc-ft-party.sub {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--lc-fg);
+}
+.lc-ft-party.sub > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--lc-fg-2);
-  font-weight: 500;
+}
+.lc-ft-party-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+.lc-ft-arrow {
+  flex: none;
+  color: var(--lc-fg-3);
+  font-size: 10.5px;
 }
 .lc-ft-content {
   padding: 0 9px 7px;
@@ -465,4 +614,7 @@
 }
 @container pulse (max-width: 440px) {
   .lc-pulse-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lc-ft-head { flex-wrap: wrap; row-gap: 4px; }
+  .lc-ft-kind { margin-right: auto; }
+  .lc-ft-route { order: 3; flex: 1 0 100%; }
 }

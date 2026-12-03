@@ -11,9 +11,9 @@ export interface PartsPart {
 
 export const CATS: readonly { key: ContextCategory; color: string }[] = [
   { key: 'system', color: 'var(--color-indigo-500)' },
-  { key: 'checkpoint', color: 'var(--color-amber-500)' },
+  { key: 'checkpoint', color: 'var(--color-purple-500)' },
   { key: 'user', color: 'var(--color-green-500)' },
-  { key: 'inject', color: 'var(--color-purple-500)' },
+  { key: 'inject', color: 'var(--color-slate-500)' },
   { key: 'skill', color: 'var(--color-orange-500)' },
   { key: 'assistant', color: 'var(--color-blue-500)' },
   { key: 'tool', color: 'var(--color-teal-500)' },
@@ -21,9 +21,9 @@ export const CATS: readonly { key: ContextCategory; color: string }[] = [
 
 export const CAT_COLOR: Record<ContextCategory, string> = {
   system: 'var(--color-indigo-500)',
-  checkpoint: 'var(--color-amber-500)',
+  checkpoint: 'var(--color-purple-500)',
   user: 'var(--color-green-500)',
-  inject: 'var(--color-purple-500)',
+  inject: 'var(--color-slate-500)',
   skill: 'var(--color-orange-500)',
   assistant: 'var(--color-blue-500)',
   tool: 'var(--color-teal-500)',
@@ -51,12 +51,12 @@ export const RING_ORDER: readonly BilledCategory[] = [
 
 export const RING_COLOR: Record<BilledCategory, string> = {
   system: 'var(--color-indigo-500)',
-  checkpoint: 'var(--color-amber-500)',
+  checkpoint: 'var(--color-purple-500)',
   user: 'var(--color-green-500)',
-  inject: 'var(--color-purple-500)',
+  inject: 'var(--color-slate-500)',
   skill: 'var(--color-orange-500)',
   toolCalls: 'var(--color-teal-500)',
-  thinking: 'var(--color-violet-500)',
+  thinking: 'var(--color-blue-500)',
   answers: 'var(--color-pink-500)',
 };
 
@@ -105,6 +105,19 @@ export function reserveGeometry(
   if (pressureBudget <= 0) return undefined;
   const threshold = Math.min(Math.floor(window * COMPACT_THRESHOLD_RATIO), pressureBudget);
   return { threshold, headroom, output };
+}
+
+/**
+ * Default pre-compaction context budget when no real checkpoint has been observed for a model yet.
+ * Antigravity auto-compacts 1M-class models around ~500k tokens (empirical ~515k).
+ */
+export function defaultCompactionThreshold(
+  window: number | undefined,
+  maxOutputTokens?: number,
+): number {
+  if (window === undefined || !Number.isFinite(window) || window <= 0) return 500_000;
+  if (window >= 800_000) return 500_000;
+  return reserveGeometry(window, maxOutputTokens)?.threshold ?? Math.floor(window * COMPACT_THRESHOLD_RATIO);
 }
 
 export function anchoredParts(parts: PartsPart[], target: number): PartsPart[] {

@@ -2,6 +2,7 @@ import type {
   FleetSnapshot,
   InsightsPreset,
   InsightsSnapshot,
+  RecentConversationItem,
   RuleDetailResponse,
   SessionSnapshot,
   StepDeltaResponse,
@@ -112,9 +113,29 @@ export function fetchStepDelta(
   return apiGet<StepDeltaResponse>(`/api/session/delta?${q.toString()}`, signal);
 }
 
-export function fetchFleet(conversationId: string, signal?: AbortSignal): Promise<FleetSnapshot> {
+export function fetchRecent(
+  refresh = false,
+  signal?: AbortSignal,
+): Promise<{ recentConversations: RecentConversationItem[] }> {
+  const q = new URLSearchParams();
+  if (refresh) q.set('refresh', '1');
+  const qs = q.toString();
+  return apiGet<{ recentConversations: RecentConversationItem[] }>(
+    qs ? `/api/recent?${qs}` : '/api/recent',
+    signal,
+  );
+}
+
+export function fetchFleet(
+  conversationId: string,
+  etag?: string,
+  refresh = false,
+  signal?: AbortSignal,
+): Promise<FleetSnapshot> {
   const q = new URLSearchParams();
   if (conversationId) q.set('conversationId', conversationId);
+  if (etag) q.set('etag', etag);
+  if (refresh) q.set('refresh', '1');
   return apiGet<FleetSnapshot>(`/api/fleet?${q.toString()}`, signal);
 }
 

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BilledCategory,
   InsightsDailyPoint,
@@ -14,6 +14,23 @@ import { InsightsTrendChart } from './InsightsTrendChart.tsx';
 import { Card, Donut, IconClock, IconPie, IconRefresh, SearchBox, SliceList } from './Primitives.tsx';
 
 const PAGE_SIZE = 12;
+
+const RING_SHORT_ZH: Record<BilledCategory, string> = {
+  system: '系统底座',
+  checkpoint: '压缩摘要',
+  user: '用户消息',
+  inject: '系统注入',
+  skill: 'Skill',
+  toolCalls: '工具调用',
+  thinking: '推理思考',
+  answers: '文本回复',
+};
+
+const TIMING_SHORT_ZH = {
+  llm: '模型推理',
+  tools: '工具执行',
+  other: '调度开销',
+} as const;
 
 export function InsightsView(props: {
   data: InsightsSnapshot | null;
@@ -31,6 +48,7 @@ export function InsightsView(props: {
   const [chartTab, setChartTab] = useState<'trend' | 'heatmap'>('trend');
   const [heatMetric, setHeatMetric] = useState<'tokens' | 'sessions'>('tokens');
   const heatBoxRef = useRef<HTMLDivElement | null>(null);
+  const heatScrollRef = useRef<HTMLDivElement | null>(null);
   const [hoverHeat, setHoverHeat] = useState<{
     day: InsightsDailyPoint;
     inRange: boolean;
@@ -49,6 +67,7 @@ export function InsightsView(props: {
 
   const [tokenHover, setTokenHover] = useState<string | null>(null);
   const [tokenDrill, setTokenDrill] = useState<BilledCategory | null>(null);
+  const [ioHover, setIoHover] = useState<string | null>(null);
   const [timeHover, setTimeHover] = useState<string | null>(null);
   const [timeDrill, setTimeDrill] = useState<'llm' | 'tools' | 'other' | null>(null);
 
@@ -86,31 +105,79 @@ export function InsightsView(props: {
   const safePage = Math.min(page, totalPages);
   const pageSessions = filteredSessions.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
-  // Organize 56 days into 8 columns x 7 rows
-  const heatCols = useMemo(() => {
+  const heatmapDays = useMemo(() => {
     if (!data) return [];
-    const cols: Array<{ monthLabel: string; days: typeof data.heatmap56 }> = [];
-    for (let w = 0; w < 8; w++) {
-      const slice = data.heatmap56.slice(w * 7, w * 7 + 7);
-      const first = slice[0]?.day || '';
-      const prevFirst = w > 0 ? data.heatmap56[(w - 1) * 7]?.day || '' : '';
-      const mon = first.slice(5, 7);
-      const prevMon = prevFirst.slice(5, 7);
-      cols.push({
-        monthLabel: w === 0 || mon !== prevMon ? first.slice(5, 10) : '',
-        days: slice,
-      });
-    }
-    return cols;
+    return data.heatmap && data.heatmap.length > 0 ? data.heatmap : data.heatmap56 || [];
   }, [data]);
 
+  // Organize dynamic Monday-aligned history (16..52 weeks) into weekly columns with bottom month labels
+  const heatCols = useMemo(() => {
+    if (heatmapDays.length === 0) return [];
+    const cols: Array<{ monthLabel: string; days: InsightsDailyPoint[] }> = [];
+    let lastLabeledCol = -10;
+    for (let i = 0; i < heatmapDays.length; i += 7) {
+      const wIdx = Math.floor(i / 7);
+      const slice = heatmapDays.slice(i, i + 7);
+      const firstOfMonth = slice.find((d) => d.day.endsWith('-01'));
+      let monthLabel = '';
+      if (firstOfMonth) {
+        if (wIdx - lastLabeledCol >= 3) {
+          monthLabel = `${Number(firstOfMonth.day.slice(5, 7))}月`;
+          lastLabeledCol = wIdx;
+        }
+      } else if (wIdx === 0 && slice[0]) {
+        const nextSlice = heatmapDays.slice(7, 21);
+        const monthChangeSoon = nextSlice.some((d) => d.day.endsWith('-01'));
+        if (!monthChangeSoon) {
+          monthLabel = `${Number(slice[0].day.slice(5, 7))}月`;
+          lastLabeledCol = wIdx;
+        }
+      }
+      cols.push({ monthLabel, days: slice });
+    }
+    return cols;
+  }, [heatmapDays]);
+
+  const activeHeatDays = useMemo(
+    () => heatmapDays.filter((d) => d.billedTokens > 0 || d.sessions > 0).length,
+    [heatmapDays],
+  );
+
   const maxHeat = useMemo(() => {
-    if (!data) return 0;
+    if (heatmapDays.length === 0) return 0;
     return Math.max(
       0,
-      ...data.heatmap56.map((d) => (heatMetric === 'tokens' ? d.billedTokens : d.sessions)),
+      ...heatmapDays.map((d) => (heatMetric === 'tokens' ? d.billedTokens : d.sessions)),
     );
-  }, [data, heatMetric]);
+  }, [heatmapDays, heatMetric]);
+
+  // Scroll calendar heatmap to the newest (rightmost) weeks on open/span change and stay pinned across resize
+  useEffect(() => {
+    if (chartTab !== 'heatmap') return;
+    const sc = heatScrollRef.current;
+    if (!sc) return;
+    let pinnedRight = true;
+    const pinToRight = () => {
+      sc.scrollLeft = sc.scrollWidth;
+    };
+    const raf = requestAnimationFrame(pinToRight);
+    const onScroll = () => {
+      pinnedRight = sc.scrollWidth - (sc.scrollLeft + sc.clientWidth) <= 12;
+    };
+    sc.addEventListener('scroll', onScroll, { passive: true });
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (pinnedRight) pinToRight();
+          })
+        : null;
+    ro?.observe(sc);
+    return () => {
+      cancelAnimationFrame(raf);
+      sc.removeEventListener('scroll', onScroll);
+      ro?.disconnect();
+    };
+  }, [chartTab, heatCols.length]);
 
   const heatLevel = (val: number): number => {
     if (val <= 0 || maxHeat <= 0) return 0;
@@ -143,35 +210,25 @@ export function InsightsView(props: {
   const trendPoints = data.trend && data.trend.length > 0 ? data.trend : data.daily7;
   const trendUnit = data.trendUnit || 'day';
 
-  const trendTitle =
-    chartTab === 'heatmap'
-      ? '8 周活跃热力图'
-      : preset === 'today'
-        ? '今日分时消耗趋势'
-        : preset === '7d'
-          ? '近 7 日消耗趋势'
-          : preset === '30d'
-            ? '近 30 日消耗趋势'
-            : trendUnit === 'week'
-              ? '历史消耗趋势 (按周)'
-              : '历史消耗趋势 (按日)';
+  const trendTitle = chartTab === 'heatmap' ? '活跃热力图' : '消耗趋势';
 
   const sortedTokenSlices = [...data.tokenBreakdown]
     .filter((b) => b.value > 0)
     .sort((a, b) => b.value - a.value);
   const tokenTotal = sortedTokenSlices.reduce((a, b) => a + b.value, 0);
 
-  const ioTotal = Math.max(1, (k.inputTokens || 0) + (k.cacheReadTokens || 0) + (k.outputTokens || 0));
+  const ioRawTotal = (k.inputTokens || 0) + (k.cacheReadTokens || 0) + (k.outputTokens || 0);
+  const ioTotal = Math.max(1, ioRawTotal);
   const ioParts = [
-    { key: 'input', label: '新输入', value: k.inputTokens || 0, color: 'var(--color-blue-500)' },
-    { key: 'cache', label: 'Cache 读取', value: k.cacheReadTokens || 0, color: 'var(--color-green-500)' },
-    { key: 'output', label: '输出', value: k.outputTokens || 0, color: 'var(--color-amber-500)' },
+    { key: 'input', label: '输入', detail: '新输入（未命中 Cache）', value: k.inputTokens || 0, color: 'var(--color-blue-500)' },
+    { key: 'cache', label: 'Cache', detail: 'Cache 命中读取', value: k.cacheReadTokens || 0, color: 'var(--color-green-500)' },
+    { key: 'output', label: '输出', detail: '模型生成输出', value: k.outputTokens || 0, color: 'var(--color-amber-500)' },
   ];
 
   const sortedTimingSlices = [
-    { key: 'llm', label: t('timing.llm'), color: TIMING_COLOR.llm, value: data.timing.llmMs },
-    { key: 'tools', label: t('timing.tools'), color: TIMING_COLOR.tools, value: data.timing.toolBusyMs },
-    { key: 'other', label: t('timing.other'), color: TIMING_COLOR.other, value: data.timing.overheadMs },
+    { key: 'llm' as const, label: t('timing.llm'), shortLabel: locale === 'zh' ? TIMING_SHORT_ZH.llm : 'Model', color: TIMING_COLOR.llm, value: data.timing.llmMs },
+    { key: 'tools' as const, label: t('timing.tools'), shortLabel: locale === 'zh' ? TIMING_SHORT_ZH.tools : 'Tools', color: TIMING_COLOR.tools, value: data.timing.toolBusyMs },
+    { key: 'other' as const, label: t('timing.other'), shortLabel: locale === 'zh' ? TIMING_SHORT_ZH.other : 'Overhead', color: TIMING_COLOR.other, value: data.timing.overheadMs },
   ]
     .filter((s) => s.value > 0)
     .sort((a, b) => b.value - a.value);
@@ -250,7 +307,17 @@ export function InsightsView(props: {
           </div>
           <div className="lc-ov-kpi">
             <span className="lc-ov-kpi-label">{t('insights.cacheHit')}</span>
-            <span className="lc-ov-kpi-val" style={{ color: 'var(--lc-success)' }}>
+            <span
+              className="lc-ov-kpi-val"
+              style={{
+                color:
+                  k.cacheHitRate >= 0.6
+                    ? 'var(--lc-success)'
+                    : k.cacheHitRate >= 0.3
+                      ? 'var(--lc-fg)'
+                      : 'var(--lc-warn)',
+              }}
+            >
               {fmtPct(k.cacheHitRate * 100)}
             </span>
             <span className="lc-ov-kpi-sub">{fmtNum(k.llmCalls)} 次请求</span>
@@ -272,29 +339,11 @@ export function InsightsView(props: {
           </div>
         </div>
 
-        {/* Unified Trend (ECharts Dual-Axis) & 8-Week Heatmap Card */}
+        {/* Unified Trend (ECharts Dual-Axis) & Dynamic Calendar Heatmap Card (fixed 204px body, zero height jump) */}
         <Card
           title={trendTitle}
           right={
             <div className="lc-ov-chart-ctl">
-              {chartTab === 'heatmap' ? (
-                <div className="lc-gran">
-                  <button
-                    type="button"
-                    className={`lc-gran-btn ${heatMetric === 'tokens' ? 'lc-gran-on' : ''}`}
-                    onClick={() => setHeatMetric('tokens')}
-                  >
-                    Tokens
-                  </button>
-                  <button
-                    type="button"
-                    className={`lc-gran-btn ${heatMetric === 'sessions' ? 'lc-gran-on' : ''}`}
-                    onClick={() => setHeatMetric('sessions')}
-                  >
-                    会话数
-                  </button>
-                </div>
-              ) : null}
               <div className="lc-gran">
                 <button
                   type="button"
@@ -311,140 +360,138 @@ export function InsightsView(props: {
                     setHoverHeat(null);
                   }}
                 >
-                  8 周热力图
+                  热力图
                 </button>
               </div>
             </div>
           }
         >
-          {chartTab === 'trend' ? (
-            <InsightsTrendChart
-              points={trendPoints}
-              unit={trendUnit}
-              selectedDay={selectedDay}
-              onSelectDay={(day) => {
-                setSelectedDay((prev) => (prev === day ? null : day));
-                setPage(1);
-              }}
-            />
-          ) : (
-            <div ref={heatBoxRef} className="lc-heat-wrap" onMouseLeave={() => setHoverHeat(null)}>
-              <div className="lc-heat">
-                <div className="lc-heat-cols">
-                  {heatCols.map((col, wIdx) => (
-                    <div key={wIdx} className="lc-heat-col">
-                      {col.monthLabel ? <span className="lc-heat-mon">{col.monthLabel}</span> : null}
-                      {col.days.map((d) => {
-                        const v = heatMetric === 'tokens' ? d.billedTokens : d.sessions;
-                        const lv = heatLevel(v);
-                        const on = selectedDay === d.day;
-                        const inRange =
-                          preset === 'all' || (d.day >= data.range.from && d.day <= data.range.to);
-                        const showTip = (ev: React.MouseEvent<HTMLButtonElement>) => {
-                          const box = heatBoxRef.current?.getBoundingClientRect();
-                          const cell = ev.currentTarget.getBoundingClientRect();
-                          if (!box) return;
-                          const tipW = Math.min(216, Math.max(120, box.width - 16));
-                          const centerX = cell.left - box.left + cell.width / 2;
-                          const left = Math.max(8, Math.min(centerX - tipW / 2, box.width - tipW - 8));
-                          const topY = cell.top - box.top;
-                          const below = topY < 76;
-                          setHoverHeat({
-                            day: d,
-                            inRange,
-                            left,
-                            top: below ? cell.bottom - box.top + 6 : topY - 6,
-                            below,
-                          });
-                        };
-                        return (
-                          <button
-                            key={d.day}
-                            type="button"
-                            className={`lc-heat-cell lc-heat-${lv} ${on ? 'lc-heat-on' : ''} ${inRange ? '' : 'lc-heat-out'}`}
-                            onMouseEnter={showTip}
-                            onClick={() => {
-                              if (!inRange) return;
-                              setSelectedDay(on ? null : d.day);
-                              setPage(1);
-                            }}
-                          />
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {hoverHeat ? (
+          <div className="lc-ov-chart-body">
+            {chartTab === 'trend' ? (
+              <InsightsTrendChart
+                points={trendPoints}
+                unit={trendUnit}
+                selectedDay={selectedDay}
+                onSelectDay={(day) => {
+                  setSelectedDay((prev) => (prev === day ? null : day));
+                  setPage(1);
+                }}
+              />
+            ) : (
+              <div ref={heatBoxRef} className="lc-heat-wrap" onMouseLeave={() => setHoverHeat(null)}>
                 <div
-                  className={`lc-heat-tip ${hoverHeat.below ? 'below' : ''}`}
-                  style={{ left: hoverHeat.left, top: hoverHeat.top }}
+                  ref={heatScrollRef}
+                  className="lc-heat-scroll"
+                  onScroll={() => setHoverHeat(null)}
                 >
-                  <div className="lc-heat-tip-title">{hoverHeat.day.day}</div>
-                  <div>
-                    消耗 <b>{fmtCompact(hoverHeat.day.billedTokens)}</b> · {hoverHeat.day.sessions} 会话 ·{' '}
-                    {hoverHeat.day.turns} 次请求
+                  <div className="lc-heat-inner">
+                    <div className="lc-heat-cols">
+                      {heatCols.map((col, wIdx) => (
+                        <div key={wIdx} className="lc-heat-col">
+                          {col.days.map((d) => {
+                            const v = heatMetric === 'tokens' ? d.billedTokens : d.sessions;
+                            const lv = heatLevel(v);
+                            const on = selectedDay === d.day;
+                            const inRange =
+                              preset === 'all' || (d.day >= data.range.from && d.day <= data.range.to);
+                            const showTip = (ev: React.MouseEvent<HTMLButtonElement>) => {
+                              const box = heatBoxRef.current?.getBoundingClientRect();
+                              const cell = ev.currentTarget.getBoundingClientRect();
+                              if (!box) return;
+                              const tipW = Math.min(216, Math.max(120, box.width - 16));
+                              const centerX = cell.left - box.left + cell.width / 2;
+                              const left = Math.max(8, Math.min(centerX - tipW / 2, box.width - tipW - 8));
+                              const topY = cell.top - box.top;
+                              const below = topY < 66;
+                              setHoverHeat({
+                                day: d,
+                                inRange,
+                                left,
+                                top: below ? cell.bottom - box.top + 6 : topY - 6,
+                                below,
+                              });
+                            };
+                            return (
+                              <button
+                                key={d.day}
+                                type="button"
+                                className={`lc-heat-cell lc-heat-${lv} ${on ? 'lc-heat-on' : ''} ${inRange ? '' : 'lc-heat-out'}`}
+                                onMouseEnter={showTip}
+                                onClick={() => {
+                                  if (!inRange) return;
+                                  setSelectedDay(on ? null : d.day);
+                                  setPage(1);
+                                }}
+                              />
+                            );
+                          })}
+                          <span className="lc-heat-mon">{col.monthLabel}</span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                  {!hoverHeat.inRange ? (
-                    <div className="lc-heat-tip-note">不在当前时间范围内（切至「全部」可筛选）</div>
-                  ) : null}
                 </div>
-              ) : null}
 
-              <div className="lc-heat-foot">
-                <span className="lc-heat-meta">
-                  色深 = 单日{heatMetric === 'tokens' ? '消耗' : '会话数'}
-                  {maxHeat > 0 ? `（峰值 ${heatMetric === 'tokens' ? fmtCompact(maxHeat) : maxHeat}）` : ''}
-                </span>
-                <div className="lc-heat-legend">
-                  <span>少</span>
-                  {[0, 1, 2, 3, 4].map((lv) => (
-                    <i key={lv} className={`lc-heat-${lv}`} />
-                  ))}
-                  <span>多</span>
+                {hoverHeat ? (
+                  <div
+                    className={`lc-heat-tip ${hoverHeat.below ? 'below' : ''}`}
+                    style={{ left: hoverHeat.left, top: hoverHeat.top }}
+                  >
+                    <div className="lc-heat-tip-title">{hoverHeat.day.day}</div>
+                    <div>
+                      消耗 <b>{fmtCompact(hoverHeat.day.billedTokens)}</b> · {hoverHeat.day.sessions} 会话 ·{' '}
+                      {hoverHeat.day.turns} 次请求
+                    </div>
+                    {!hoverHeat.inRange ? (
+                      <div className="lc-heat-tip-note">不在当前时间范围内（切至「全部」可筛选）</div>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="lc-heat-foot">
+                  <div className="lc-heat-foot-left">
+                    <div className="lc-gran">
+                      <button
+                        type="button"
+                        className={`lc-gran-btn ${heatMetric === 'tokens' ? 'lc-gran-on' : ''}`}
+                        onClick={() => setHeatMetric('tokens')}
+                      >
+                        Tokens
+                      </button>
+                      <button
+                        type="button"
+                        className={`lc-gran-btn ${heatMetric === 'sessions' ? 'lc-gran-on' : ''}`}
+                        onClick={() => setHeatMetric('sessions')}
+                      >
+                        会话数
+                      </button>
+                    </div>
+                    <span className="lc-heat-meta">
+                      活跃 {activeHeatDays} 天
+                      {maxHeat > 0 ? ` · 峰值 ${heatMetric === 'tokens' ? fmtCompact(maxHeat) : maxHeat}` : ''}
+                    </span>
+                  </div>
+                  <div className="lc-heat-legend">
+                    <span>少</span>
+                    {[0, 1, 2, 3, 4].map((lv) => (
+                      <i key={lv} className={`lc-heat-${lv}`} />
+                    ))}
+                    <span>多</span>
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </Card>
       </div>
 
-      {/* Band 2: Token Breakdown (I/O bar + clickable drilldown) & Timing Stats (clickable drilldown) */}
+      {/* Band 2: Balanced 2-Column Stats — Left: Token Sources Donut | Right: Billing Split + Timing Stats */}
       <div className="lc-ov-stats">
         <Card
-          title={t('tokens.title')}
+          title={t('tokens.sources')}
           icon={<IconPie />}
           right={<span className="lc-card-sub">点击分类下钻明细</span>}
         >
-          <div className="lc-io-strip">
-            <div className="lc-io-bar" role="img" aria-label="输入与输出 Token 计费构成">
-              {ioParts
-                .filter((p) => p.value > 0)
-                .map((p) => (
-                  <span
-                    key={p.key}
-                    style={{
-                      width: `${Math.max(1, (p.value / ioTotal) * 100).toFixed(2)}%`,
-                      background: p.color,
-                    }}
-                    title={`${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / ioTotal) * 100)})`}
-                  />
-                ))}
-            </div>
-            <div className="lc-io-legend">
-              {ioParts.map((p) => (
-                <span key={p.key} className="lc-io-item" title={`${p.label}: ${fmtNum(p.value)} tokens`}>
-                  <i style={{ background: p.color }} />
-                  <span>{p.label}</span>
-                  <b>{fmtCompact(p.value)}</b>
-                  <em>{fmtPct((p.value / ioTotal) * 100, 1)}</em>
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div className="lc-donut-subhead">按内容来源分布</div>
           <div className="lc-donut-row">
             <Donut
               slices={sortedTokenSlices.map((b) => ({
@@ -452,8 +499,10 @@ export function InsightsView(props: {
                 color: RING_COLOR[b.key],
                 value: b.value,
                 label: ringLabelOf(locale, b.key),
+                shortLabel: locale === 'zh' ? RING_SHORT_ZH[b.key] : ringLabelOf(locale, b.key),
+                formatted: fmtCompact(b.value),
               }))}
-              size={92}
+              size={104}
               centerBold={fmtCompact(tokenTotal)}
               centerSub={t('tokens.billed')}
               hoverKey={tokenHover}
@@ -585,37 +634,89 @@ export function InsightsView(props: {
           ) : null}
         </Card>
 
-        <Card
-          title={t('time.title')}
-          icon={<IconClock />}
-          right={<span className="lc-card-sub">点击分类下钻明细</span>}
-        >
-          <div className="lc-donut-row">
-            <Donut
-              slices={sortedTimingSlices}
-              size={92}
-              centerBold={fmtDuration(data.timing.activeMs)}
-              centerSub={t('time.active')}
-              hoverKey={timeHover}
-              onHoverKey={setTimeHover}
-              activeKey={timeDrill}
-              onSelectKey={(kSel) => {
-                const tk = kSel as 'llm' | 'tools' | 'other';
-                setTimeDrill((prev) => (prev === tk ? null : tk));
-              }}
-            />
-            <SliceList
-              items={sortedTimingSlices.map((s) => ({ ...s, formatted: fmtDuration(s.value) }))}
-              total={data.timing.activeMs}
-              hoverKey={timeHover}
-              onHoverKey={setTimeHover}
-              activeKey={timeDrill}
-              onSelectKey={(kSel) => {
-                const tk = kSel as 'llm' | 'tools' | 'other';
-                setTimeDrill((prev) => (prev === tk ? null : tk));
-              }}
-            />
-          </div>
+        <div className="lc-ov-stats-col">
+          <Card
+            title={t('tokens.billing')}
+            right={<span className="lc-card-sub">合计 {fmtCompact(ioRawTotal)}</span>}
+          >
+            <div className="lc-io-strip">
+              <div
+                className="lc-io-bar"
+                role="img"
+                aria-label="输入与输出 Token 计费构成"
+                onMouseLeave={() => setIoHover(null)}
+              >
+                {ioParts
+                  .filter((p) => p.value > 0)
+                  .map((p) => (
+                    <span
+                      key={p.key}
+                      className={ioHover !== null && ioHover !== p.key ? 'dim' : ioHover === p.key ? 'on' : ''}
+                      style={{
+                        width: `${Math.max(1, (p.value / ioTotal) * 100).toFixed(2)}%`,
+                        background: p.color,
+                      }}
+                      title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / ioTotal) * 100)})`}
+                      onMouseEnter={() => setIoHover(p.key)}
+                    />
+                  ))}
+              </div>
+              <div className="lc-io-legend" onMouseLeave={() => setIoHover(null)}>
+                {ioParts.map((p) => {
+                  const on = ioHover === p.key;
+                  const dim = ioHover !== null && ioHover !== p.key;
+                  return (
+                    <span
+                      key={p.key}
+                      className={`lc-io-item ${on ? 'on' : ''} ${dim ? 'dim' : ''}`}
+                      title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / ioTotal) * 100)})`}
+                      onMouseEnter={() => setIoHover(p.key)}
+                    >
+                      <i style={{ background: p.color }} />
+                      <span>{p.label}</span>
+                      <b>{fmtCompact(p.value)}</b>
+                      <em>{fmtPct((p.value / ioTotal) * 100, 1)}</em>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          </Card>
+
+          <Card
+            title={t('time.title')}
+            icon={<IconClock />}
+            right={<span className="lc-card-sub">点击分类下钻明细</span>}
+          >
+            <div className="lc-donut-row">
+              <Donut
+                slices={sortedTimingSlices.map((s) => ({
+                  ...s,
+                  formatted: fmtDuration(s.value),
+                }))}
+                size={100}
+                centerBold={fmtDuration(data.timing.activeMs)}
+                centerSub={t('time.active')}
+                hoverKey={timeHover}
+                onHoverKey={setTimeHover}
+                activeKey={timeDrill}
+                onSelectKey={(kSel) => {
+                  const tk = kSel as 'llm' | 'tools' | 'other';
+                  setTimeDrill((prev) => (prev === tk ? null : tk));
+                }}
+              />
+              <SliceList
+                items={sortedTimingSlices.map((s) => ({ ...s, formatted: fmtDuration(s.value) }))}
+                total={data.timing.activeMs}
+                hoverKey={timeHover}
+                onHoverKey={setTimeHover}
+                activeKey={timeDrill}
+                onSelectKey={(kSel) => {
+                  const tk = kSel as 'llm' | 'tools' | 'other';
+                  setTimeDrill((prev) => (prev === tk ? null : tk));
+                }}
+              />
+            </div>
 
           {/* Interactive Timing Drilldown Drawer */}
           {timeDrill ? (
@@ -724,7 +825,8 @@ export function InsightsView(props: {
               )}
             </div>
           ) : null}
-        </Card>
+          </Card>
+        </div>
       </div>
 
       {/* Band 3: 4 Auto-Sizing Tally Tiles (shrink cleanly to content, scroll only past max-height) */}
@@ -1034,7 +1136,10 @@ function TallyTile(props: {
                 <span className="lc-ov-tally-dot" style={{ background: col }} />
                 <span className="lc-ov-tally-name">{r.name}</span>
                 <span className="lc-ov-tally-n">{formatRight(r)}</span>
-                <span className="lc-ov-tally-bar" style={{ width: `${pct}%`, background: col }} />
+                <span
+                  className="lc-ov-tally-bar"
+                  style={{ width: `calc((100% - 12px) * ${(pct / 100).toFixed(3)})`, background: col }}
+                />
               </button>
             );
           })

@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sidecarDir = resolve(root, 'sidecars/context_panel');
 
-// Clean legacy dist/ dir inside sidecar folder so assets live top-level like builtin sidecars
+// Clean legacy dist/ dir & obsolete charts.js inside sidecar folder so assets stay tidy
 rmSync(resolve(sidecarDir, 'dist'), { recursive: true, force: true });
+rmSync(resolve(sidecarDir, 'charts.js'), { force: true });
 
 await Promise.all([
   build({

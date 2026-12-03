@@ -20,9 +20,10 @@ import {
   refreshConversationList,
 } from './conversationService.ts';
 import { buildFleetSnapshot } from './fleet.ts';
-import { buildInsightsSnapshot } from './insights.ts';
+import { buildInsightsSnapshot, triggerInsightsBackfill } from './insights.ts';
 import {
   analyzeConversation,
+  invalidateConversationDirCache,
   listRecentConversations,
   loadRuleDetail,
   loadStepDetail,
@@ -39,6 +40,15 @@ const STATIC_ROUTES: Record<string, [string, string]> = {
   '/styles.css': ['styles.css', 'text/css'],
   '/app.js': ['app.js', 'application/javascript'],
 };
+
+const staticAssetCache = new Map<string, string>();
+function readStaticAsset(file: string): string {
+  const hit = staticAssetCache.get(file);
+  if (hit !== undefined) return hit;
+  const content = readFileSync(join(__dirname, file), 'utf-8');
+  staticAssetCache.set(file, content);
+  return content;
+}
 
 const snippetCache = new Map<string, { mtime: number; snippet: string }>();
 
@@ -95,6 +105,7 @@ async function buildRecentList(
   ) {
     return recentListCache.items;
   }
+  if (forceRefresh) invalidateConversationDirCache();
   await ensureConversationList(forceRefresh);
   const topReady = isTopLevelListLoaded();
 
@@ -147,30 +158,38 @@ function jsonError(status: number, message: string) {
 
 const app = new SidecarApp();
 
-app.page('/', () => readFileSync(join(__dirname, 'index.html'), 'utf-8'));
+app.page('/', () => readStaticAsset('index.html'));
 
 for (const [route, [file, contentType]] of Object.entries(STATIC_ROUTES)) {
   app.api(
     route,
-    () => new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType }),
+    () => new Response(readStaticAsset(file), { contentType }),
     'GET',
   );
 }
 
 app.api(
-  '/api/session',
+  '/api/recent',
   async (data: Record<string, unknown>) => {
-    const conv = String(data.conversationId || app.config.conversationId || '').trim();
     const appDataDirs = findAppDataDirs();
     const forceRefresh = data.refresh === '1' || data.refresh === 'true';
     const recentConversations = await buildRecentList(appDataDirs, forceRefresh);
+    return { recentConversations };
+  },
+  'GET',
+);
+
+app.api(
+  '/api/session',
+  (data: Record<string, unknown>) => {
+    const conv = String(data.conversationId || app.config.conversationId || '').trim();
+    const appDataDirs = findAppDataDirs();
 
     if (!conv || !ID_RE.test(conv)) {
       return {
         conversationId: conv || '',
         found: false,
         title: '',
-        recentConversations,
       };
     }
 
@@ -180,7 +199,6 @@ app.api(
         conversationId: conv,
         found: false,
         title: resolveDisplayTitle(null, conv),
-        recentConversations,
       };
     }
 
@@ -194,7 +212,6 @@ app.api(
         conversationId: conv,
         found: false,
         title: resolveDisplayTitle(appData, conv),
-        recentConversations,
       };
     }
 
@@ -223,7 +240,8 @@ app.api(
       Boolean(snap.summary.workspaceRoot),
     );
     const projectId = meta?.projectId || wsRoot || undefined;
-    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}`;
+    const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ''}:${snap.summary.compactionThresholdSamples || 0}`;
+    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}`;
     if (data.etag && data.etag === etag) {
       return {
         conversationId: conv,
@@ -231,7 +249,6 @@ app.api(
         unchanged: true,
         etag,
         title,
-        recentConversations,
       };
     }
 
@@ -248,7 +265,6 @@ app.api(
         ...(parentConversationId ? { parentConversationId } : {}),
         ...(parentTitle ? { parentTitle } : {}),
       },
-      recentConversations,
     };
   },
   'GET',
@@ -318,7 +334,22 @@ app.api(
   async (data: Record<string, unknown>) => {
     const conv = String(data.conversationId || app.config.conversationId || '').trim();
     const appDataDirs = findAppDataDirs();
-    return buildFleetSnapshot(appDataDirs, conv);
+    const force = data.refresh === '1' || data.refresh === 'true';
+    const snap = await buildFleetSnapshot(appDataDirs, conv, { force });
+    if (!force && data.etag && snap.etag && data.etag === snap.etag) {
+      return {
+        rootId: snap.rootId,
+        currentId: snap.currentId,
+        etag: snap.etag,
+        unchanged: true,
+        source: snap.source,
+        agents: [],
+        events: [],
+        tasks: [],
+        stats: snap.stats,
+      };
+    }
+    return snap;
   },
   'GET',
 );
@@ -346,6 +377,20 @@ app.api(
   'GET',
 );
 
-console.log(`[context_panel] starting; appDataDirs=${findAppDataDirs().join(', ') || '(none)'}`);
+const bootDirs = findAppDataDirs();
+console.log(`[context_panel] starting; appDataDirs=${bootDirs.join(', ') || '(none)'}`);
 refreshConversationList();
+// Background warmup so recent list & insights are already hot without competing with initial /api/session paint
+const recentWarmup = setTimeout(() => {
+  void buildRecentList(bootDirs, false).catch(() => {});
+}, 400);
+recentWarmup.unref?.();
+const insightsWarmup = setTimeout(() => {
+  try {
+    triggerInsightsBackfill(bootDirs, false);
+  } catch {
+    // ignore warmup error
+  }
+}, 1500);
+insightsWarmup.unref?.();
 app.run();

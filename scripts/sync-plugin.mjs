@@ -27,8 +27,8 @@ for (const rel of required) {
 mkdirSync(join(target, 'assets'), { recursive: true });
 mkdirSync(join(target, 'sidecars', 'context_panel'), { recursive: true });
 
-// Remove legacy files / obsolete dist folder from target if present
-for (const legacy of ['dist', 'parser.mjs', 'parser.test.mjs']) {
+// Remove legacy files / obsolete dist folder or charts.js from target if present
+for (const legacy of ['dist', 'parser.mjs', 'parser.test.mjs', 'charts.js']) {
   const lp = join(target, 'sidecars', 'context_panel', legacy);
   if (existsSync(lp)) rmSync(lp, { recursive: true, force: true });
 }

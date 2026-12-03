@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ContextCategory,
   LocalConfigRule,
@@ -19,6 +19,9 @@ export type InspectorFilterType = 'all' | 'rules' | ContextCategory | 'error';
 
 export interface InspectorJump {
   seq?: number;
+  deltaSeq?: number;
+  deltaBase?: 'step' | 'turn';
+  sort?: 'order-desc' | 'order-asc' | 'tokens-desc';
   rulePath?: string;
   filter?: InspectorFilterType;
   search?: string;
@@ -113,9 +116,10 @@ async function copyToClipboard(text: string): Promise<boolean> {
 export function InspectorTab(props: {
   snap: SessionSnapshot;
   jump: InspectorJump | null;
+  onConsumeJump?: () => void;
   onToast: (msg: string) => void;
 }) {
-  const { snap, jump, onToast } = props;
+  const { snap, jump, onConsumeJump, onToast } = props;
 
   const [scope, setScope] = useState<'active' | 'all'>('active');
   const [sort, setSort] = useState<'order-desc' | 'order-asc' | 'tokens-desc'>('order-desc');
@@ -129,6 +133,11 @@ export function InspectorTab(props: {
   const [deltaMode, setDeltaMode] = useState(false);
   const [deltaTargetSeq, setDeltaTargetSeq] = useState<number | null>(null);
   const [deltaBaseKind, setDeltaBaseKind] = useState<'step' | 'turn'>('step');
+  const [deltaPickerOpen, setDeltaPickerOpen] = useState(false);
+  const [deltaPickerQuery, setDeltaPickerQuery] = useState('');
+  const [deltaPickerScope, setDeltaPickerScope] = useState<'active' | 'all'>('active');
+  const deltaPickerRef = useRef<HTMLDivElement | null>(null);
+  const lastJumpNonceRef = useRef<number>(0);
 
   const rulesList = snap.localConfigRef?.rules || [];
 
@@ -138,7 +147,28 @@ export function InspectorTab(props: {
     setLimit(PAGE_SIZE);
     setDeltaMode(false);
     setDeltaTargetSeq(null);
+    setDeltaPickerOpen(false);
+    setDeltaPickerQuery('');
+    setDeltaPickerScope('active');
   }, [snap.conversationId]);
+
+  useEffect(() => {
+    if (!deltaPickerOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      if (deltaPickerRef.current && !deltaPickerRef.current.contains(ev.target as Node)) {
+        setDeltaPickerOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setDeltaPickerOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [deltaPickerOpen]);
 
   const loadStep = useCallback(
     async (stepIndex: number, forceOpen = false) => {
@@ -224,9 +254,11 @@ export function InspectorTab(props: {
     [snap.conversationId],
   );
 
-  // Handle cross-tab jump requests
+  // Handle cross-tab jump requests once per jump nonce (avoid re-triggering on live polls or tab revisits)
   useEffect(() => {
-    if (!jump) return;
+    if (!jump || jump.nonce === lastJumpNonceRef.current) return;
+    lastJumpNonceRef.current = jump.nonce;
+    onConsumeJump?.();
     if (jump.rulePath) {
       setFilterType('rules');
       setSearch('');
@@ -240,12 +272,67 @@ export function InspectorTab(props: {
       });
       return;
     }
+    if (jump.deltaSeq !== undefined) {
+      const baseKind = jump.deltaBase || 'step';
+      const reqs = snap.requests;
+      const idx = reqs.findIndex((r) => r.seq === jump.deltaSeq);
+      if (idx >= 0) {
+        let baseSeq: number | null = null;
+        if (baseKind === 'step') {
+          baseSeq = idx > 0 ? reqs[idx - 1].seq : null;
+        } else {
+          for (let i = idx - 1; i >= 0; i--) {
+            if (reqs[i].turn < reqs[idx].turn) {
+              baseSeq = reqs[i].seq;
+              break;
+            }
+          }
+        }
+        const delta = computeStepDelta(snap.nodes, reqs, snap.current, jump.deltaSeq, baseSeq);
+        const addedNodes = snap.nodes.filter((n) => delta.addedSeqs.includes(n.seq));
+        const topAdded = addedNodes.reduce<SurfaceNode | null>(
+          (best, n) => ((n.tokens || n.estTokens) > (best ? best.tokens || best.estTokens : -1) ? n : best),
+          null,
+        );
+        setScope('all');
+        setFilterType('all');
+        setSearch('');
+        setSort(jump.sort || 'tokens-desc');
+        setDeltaBaseKind(baseKind);
+        setDeltaTargetSeq(jump.deltaSeq);
+        setDeltaMode(true);
+        setLimit((prev) => Math.max(prev, snap.nodes.length));
+        const focusSeq = topAdded?.seq ?? jump.deltaSeq;
+        loadStep(focusSeq, true);
+        requestAnimationFrame(() => {
+          document.getElementById(`insp-step-${focusSeq}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        });
+        return;
+      }
+      // Fallback if deltaSeq is not a request step
+      setScope('all');
+      setFilterType('all');
+      setSearch('');
+      setDeltaMode(false);
+      setLimit((prev) => Math.max(prev, snap.nodes.length));
+      loadStep(jump.deltaSeq, true);
+      requestAnimationFrame(() => {
+        document.getElementById(`insp-step-${jump.deltaSeq}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+      return;
+    }
     if (jump.scope) setScope(jump.scope);
+    if (jump.sort) setSort(jump.sort);
     if (jump.filter !== undefined) {
       setFilterType(jump.filter);
-      if (jump.filter === 'rules') setDeltaMode(false);
+      setDeltaMode(false);
+      setLimit(PAGE_SIZE);
     }
-    if (jump.search !== undefined) setSearch(jump.search);
+    if (jump.search !== undefined) {
+      setSearch(jump.search);
+      setDeltaMode(false);
+      setLimit(PAGE_SIZE);
+    }
     if (jump.seq !== undefined) {
       const targetNode = snap.nodes.find((n) => n.seq === jump.seq);
       if (targetNode && !targetNode.inActiveWindow) setScope('all');
@@ -258,7 +345,7 @@ export function InspectorTab(props: {
         document.getElementById(`insp-step-${jump.seq}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
     }
-  }, [jump, snap.nodes, rulesList, loadStep, loadRule]);
+  }, [jump, snap.nodes, snap.requests, snap.current, rulesList, loadStep, loadRule, onConsumeJump]);
 
   const deltaInfo = useMemo(() => {
     if (!deltaMode || snap.requests.length === 0) return null;
@@ -267,26 +354,46 @@ export function InspectorTab(props: {
       deltaTargetSeq !== null ? reqs.findIndex((r) => r.seq === deltaTargetSeq) : reqs.length - 1;
     const idx = targetIdx >= 0 ? targetIdx : reqs.length - 1;
     const target = reqs[idx];
-    let baseSeq: number | null = null;
+    let baseReq: (typeof reqs)[number] | null = null;
     if (deltaBaseKind === 'step') {
-      baseSeq = idx > 0 ? reqs[idx - 1].seq : null;
+      baseReq = idx > 0 ? reqs[idx - 1] : null;
     } else {
       for (let i = idx - 1; i >= 0; i--) {
         if (reqs[i].turn < target.turn) {
-          baseSeq = reqs[i].seq;
+          baseReq = reqs[i];
           break;
         }
       }
     }
+    const baseSeq = baseReq ? baseReq.seq : null;
     const delta = computeStepDelta(snap.nodes, snap.requests, snap.current, target.seq, baseSeq);
     return {
+      targetIdx: idx,
       target,
+      baseReq,
       baseSeq,
       delta,
       addedSet: new Set(delta.addedSeqs),
       removedSet: new Set(delta.removedSeqs),
     };
   }, [deltaMode, deltaTargetSeq, deltaBaseKind, snap.nodes, snap.requests, snap.current]);
+
+  const hasHistoricalReqs = useMemo(
+    () => snap.requests.some((r) => !r.inActiveWindow),
+    [snap.requests],
+  );
+
+  const pickerRequests = useMemo(() => {
+    if (!deltaPickerOpen) return [];
+    const q = deltaPickerQuery.trim().toLowerCase().replace(/^#/, '');
+    const list = [...snap.requests].reverse();
+    return list.filter((r) => {
+      if (deltaPickerScope === 'active' && hasHistoricalReqs && !r.inActiveWindow) return false;
+      if (!q) return true;
+      const hay = `${r.globalStep} turn ${r.turn} ${r.shortModel} ${r.model}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [deltaPickerOpen, deltaPickerQuery, deltaPickerScope, hasHistoricalReqs, snap.requests]);
 
   const matchingRules = useMemo<LocalConfigRule[]>(() => {
     if (deltaMode) return [];
@@ -358,47 +465,47 @@ export function InspectorTab(props: {
             ) : null}
           </label>
 
-          {!deltaMode && filterType !== 'rules' ? (
-            <span className="ci-select-wrap">
-              <select
-                aria-label="检视范围"
-                value={scope}
-                onChange={(e) => {
-                  setScope(e.target.value as 'active' | 'all');
-                  setLimit(PAGE_SIZE);
-                }}
-              >
-                <option value="active">范围: 活跃窗口</option>
-                <option value="all">范围: 完整历史</option>
-              </select>
-            </span>
-          ) : null}
+          <span className={`ci-select-wrap ${deltaMode || filterType === 'rules' ? 'disabled' : ''}`}>
+            <select
+              aria-label="检视范围"
+              disabled={deltaMode || filterType === 'rules'}
+              value={scope}
+              onChange={(e) => {
+                setScope(e.target.value as 'active' | 'all');
+                setLimit(PAGE_SIZE);
+              }}
+            >
+              <option value="active">范围: 活跃窗口</option>
+              <option value="all">范围: 完整历史</option>
+            </select>
+          </span>
 
-          {filterType !== 'rules' ? (
-            <span className="ci-select-wrap">
-              <select
-                aria-label="排序方式"
-                value={sort}
-                onChange={(e) => {
-                  setSort(e.target.value as 'order-desc' | 'order-asc' | 'tokens-desc');
-                  setLimit(PAGE_SIZE);
-                }}
-              >
-                <option value="order-desc">最新在前</option>
-                <option value="order-asc">最早在前</option>
-                <option value="tokens-desc">耗 Token 降序</option>
-              </select>
-            </span>
-          ) : null}
+          <span className={`ci-select-wrap ${filterType === 'rules' ? 'disabled' : ''}`}>
+            <select
+              aria-label="排序方式"
+              disabled={filterType === 'rules'}
+              value={sort}
+              onChange={(e) => {
+                setSort(e.target.value as 'order-desc' | 'order-asc' | 'tokens-desc');
+                setLimit(PAGE_SIZE);
+              }}
+            >
+              <option value="order-desc">最新在前</option>
+              <option value="order-asc">最早在前</option>
+              <option value="tokens-desc">耗 Token 降序</option>
+            </select>
+          </span>
 
           <button
             type="button"
             className={`ci-pill ${deltaMode ? 'on' : ''}`}
-            title="对比某一步相对上一步/上一轮的新增与释放内容"
+            disabled={snap.requests.length === 0}
+            title="对比某次模型请求相对上次请求或上轮结束的新增与释放内容"
             onClick={() => {
               setDeltaMode((v) => {
                 const next = !v;
                 if (next && filterType === 'rules') setFilterType('all');
+                if (!next) setDeltaPickerOpen(false);
                 return next;
               });
             }}
@@ -407,43 +514,149 @@ export function InspectorTab(props: {
           </button>
         </div>
 
-        {deltaMode && snap.requests.length > 0 ? (
+        {deltaMode && deltaInfo ? (
           <div className="ci-delta-bar">
-            <span className="ci-select-wrap">
-              <select
-                aria-label="目标请求步"
-                value={String(deltaInfo?.target.seq ?? '')}
-                onChange={(e) => setDeltaTargetSeq(Number(e.target.value))}
+            <div ref={deltaPickerRef} className="ci-stepper">
+              <button
+                type="button"
+                className="ci-step-nav"
+                aria-label="上一次模型请求"
+                title="切换到上一次模型请求"
+                disabled={deltaInfo.targetIdx <= 0}
+                onClick={() => {
+                  const prev = snap.requests[deltaInfo.targetIdx - 1];
+                  if (prev) setDeltaTargetSeq(prev.seq);
+                }}
               >
-                {[...snap.requests].reverse().map((r) => (
-                  <option key={r.seq} value={r.seq}>
-                    请求 #{r.globalStep} (Turn {r.turn} · {fmtCompact(r.total)})
-                  </option>
-                ))}
-              </select>
-            </span>
+                ‹
+              </button>
+              <button
+                type="button"
+                className={`ci-step-pick-btn ${deltaPickerOpen ? 'open' : ''}`}
+                aria-expanded={deltaPickerOpen}
+                title="点击搜索或选择要对比的模型请求步"
+                onClick={() => {
+                  setDeltaPickerOpen((open) => {
+                    const next = !open;
+                    if (next) {
+                      setDeltaPickerQuery('');
+                      setDeltaPickerScope(deltaInfo.target.inActiveWindow ? 'active' : 'all');
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <span>
+                  #{deltaInfo.target.globalStep} · Turn {deltaInfo.target.turn} · {fmtCompact(deltaInfo.target.total)}
+                </span>
+                <span aria-hidden="true">{deltaPickerOpen ? '▴' : '▾'}</span>
+              </button>
+              <button
+                type="button"
+                className="ci-step-nav"
+                aria-label="下一次模型请求"
+                title="切换到下一次模型请求"
+                disabled={deltaInfo.targetIdx >= snap.requests.length - 1}
+                onClick={() => {
+                  const nextReq = snap.requests[deltaInfo.targetIdx + 1];
+                  if (nextReq) setDeltaTargetSeq(nextReq.seq);
+                }}
+              >
+                ›
+              </button>
+
+              {deltaPickerOpen ? (
+                <div className="ci-step-pop" role="dialog" aria-label="选择目标请求步">
+                  <div className="ci-step-pop-head">
+                    <input
+                      type="search"
+                      className="ci-step-pop-input"
+                      placeholder="搜索 #步号、Turn、模型…"
+                      value={deltaPickerQuery}
+                      onChange={(e) => setDeltaPickerQuery(e.target.value)}
+                      autoFocus
+                    />
+                    {hasHistoricalReqs ? (
+                      <div className="ci-seg">
+                        <button
+                          type="button"
+                          className={`ci-seg-btn ${deltaPickerScope === 'active' ? 'on' : ''}`}
+                          onClick={() => setDeltaPickerScope('active')}
+                        >
+                          活跃
+                        </button>
+                        <button
+                          type="button"
+                          className={`ci-seg-btn ${deltaPickerScope === 'all' ? 'on' : ''}`}
+                          onClick={() => setDeltaPickerScope('all')}
+                        >
+                          全部
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="ci-step-pop-list">
+                    {pickerRequests.length === 0 ? (
+                      <div className="ci-step-pop-empty">无匹配的请求步</div>
+                    ) : (
+                      pickerRequests.map((r) => {
+                        const isCur = r.seq === deltaInfo.target.seq;
+                        const isSpike = r.deltaTokens >= 25_000;
+                        return (
+                          <button
+                            key={r.seq}
+                            type="button"
+                            className={`ci-step-pop-row ${isCur ? 'on' : ''}`}
+                            onClick={() => {
+                              setDeltaTargetSeq(r.seq);
+                              setDeltaPickerOpen(false);
+                            }}
+                          >
+                            <span className="ci-step-pop-id">#{r.globalStep}</span>
+                            <span className="ci-step-pop-turn">Turn {r.turn}</span>
+                            {r.isPostCheckpoint ? <span className="ci-ev-tag violet">压缩后</span> : null}
+                            {isSpike ? <span className="ci-ev-tag warn">暴涨</span> : null}
+                            {!r.inActiveWindow ? <span className="ci-ev-hist">历史</span> : null}
+                            <span className="spacer" />
+                            <span className="ci-step-pop-delta">{fmtSigned(r.deltaTokens)}</span>
+                            <span className="ci-step-pop-tot">{fmtCompact(r.total)}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
             <div className="ci-seg">
               <button
                 type="button"
                 className={`ci-seg-btn ${deltaBaseKind === 'step' ? 'on' : ''}`}
+                title="对比紧邻的前一次模型请求，定位单次工具调用新增"
                 onClick={() => setDeltaBaseKind('step')}
               >
-                对比上一步
+                较上次请求
               </button>
               <button
                 type="button"
                 className={`ci-seg-btn ${deltaBaseKind === 'turn' ? 'on' : ''}`}
+                title="对比上一轮用户对话末尾，查看本轮累计增量"
                 onClick={() => setDeltaBaseKind('turn')}
               >
-                对比上一轮
+                较上轮结束
               </button>
             </div>
-            {deltaInfo ? (
-              <span className="ci-card-sub">
-                +{deltaInfo.delta.addedSeqs.length} / -{deltaInfo.delta.removedSeqs.length} 步 · 净变{' '}
-                <strong>{fmtSigned(deltaInfo.delta.netTokens)}</strong>
-              </span>
-            ) : null}
+
+            <span className="ci-card-sub">
+              {deltaInfo.baseReq
+                ? `较 #${deltaInfo.baseReq.globalStep}`
+                : deltaBaseKind === 'turn' && deltaInfo.targetIdx > 0
+                  ? '首轮累计'
+                  : '首次请求'}{' '}
+              · +{deltaInfo.delta.addedSeqs.length} / -{deltaInfo.delta.removedSeqs.length} 步 · 净变{' '}
+              <strong>{fmtSigned(deltaInfo.delta.netTokens)}</strong>
+            </span>
           </div>
         ) : null}
 
@@ -554,72 +767,107 @@ export function InspectorTab(props: {
             {visible.length === 0 && matchingRules.length === 0 ? (
               <div className="ci-empty-inline">没有符合筛选条件的步骤</div>
             ) : (
-              visible.map((n) => {
-                const detail = expanded.get(n.seq);
-                const isAdded = deltaInfo?.addedSet.has(n.seq);
-                const isRemoved = deltaInfo?.removedSet.has(n.seq);
-                const exactTok = n.pending ? n.estTokens : n.tokens || n.estTokens;
-                const tokText = n.pending
-                  ? `~${fmtCompact(n.estTokens)} (待发)`
-                  : n.tokens > 0
-                    ? fmtCompact(n.tokens)
-                    : n.estTokens > 0
-                      ? `~${fmtCompact(n.estTokens)}`
-                      : '0';
-
-                return (
-                  <div
-                    key={n.seq}
-                    id={`insp-step-${n.seq}`}
-                    className={`ci-step-card ${n.inActiveWindow ? '' : 'inactive'} ${isAdded ? 'delta-add' : ''} ${isRemoved ? 'delta-del' : ''}`}
-                  >
-                    <button type="button" className="ci-step-summary" onClick={() => loadStep(n.seq)}>
-                      <div className="ci-step-left">
-                        <div className="ci-step-top">
-                          <span className="ci-step-idx">#{n.seq}</span>
-                          {isAdded ? <span className="ci-delta-badge add">+新增</span> : null}
-                          {isRemoved ? <span className="ci-delta-badge del">-释放</span> : null}
-                          <span className="ci-step-cat" style={{ background: CAT_COLOR_MAP[n.cat] || 'var(--cat-system)' }}>
-                            {n.cat === 'skill' ? 'SKILL' : n.type}
-                          </span>
-                          <span className="ci-step-label">{n.label}</span>
-                          {n.hasError ? (
-                            <span className="ci-bd-tag" style={{ color: 'var(--ci-error)' }}>
-                              ERROR
+              (() => {
+                const isChrono = sort === 'order-desc' || sort === 'order-asc';
+                const renderStepCard = (n: SurfaceNode) => {
+                  const detail = expanded.get(n.seq);
+                  const isAdded = deltaInfo?.addedSet.has(n.seq);
+                  const isRemoved = deltaInfo?.removedSet.has(n.seq);
+                  const exactTok = n.pending ? n.estTokens : n.tokens || n.estTokens;
+                  const tokText = n.pending
+                    ? `~${fmtCompact(n.estTokens)} (待发)`
+                    : n.tokens > 0
+                      ? fmtCompact(n.tokens)
+                      : n.estTokens > 0
+                        ? `~${fmtCompact(n.estTokens)}`
+                        : '0';
+                  const showHistTag = !n.inActiveWindow && (!isChrono || deltaMode);
+                  return (
+                    <div
+                      key={n.seq}
+                      id={`insp-step-${n.seq}`}
+                      className={`ci-step-card ${isAdded ? 'delta-add' : ''} ${isRemoved ? 'delta-del' : ''}`}
+                    >
+                      <button type="button" className="ci-step-summary" onClick={() => loadStep(n.seq)}>
+                        <div className="ci-step-left">
+                          <div className="ci-step-top">
+                            <span className="ci-step-idx">#{n.seq}</span>
+                            {isAdded ? <span className="ci-delta-badge add">+新增</span> : null}
+                            {isRemoved ? <span className="ci-delta-badge del">-释放</span> : null}
+                            <span className="ci-step-cat" style={{ background: CAT_COLOR_MAP[n.cat] || 'var(--cat-system)' }}>
+                              {n.cat === 'skill' ? 'SKILL' : n.type}
                             </span>
-                          ) : null}
+                            <span className="ci-step-label">{n.label}</span>
+                            {showHistTag ? <span className="ci-ev-hist">压缩前</span> : null}
+                            {n.hasError ? <span className="ci-ev-tag err">ERROR</span> : null}
+                          </div>
+                          <div className="ci-step-preview">{n.preview || '—'}</div>
                         </div>
-                        <div className="ci-step-preview">{n.preview || '—'}</div>
-                      </div>
-                      <div className="ci-step-right" title={`${fmtNum(exactTok)} tokens`}>
-                        <div>
-                          <strong>{tokText}</strong>
+                        <div className="ci-step-right" title={`${fmtNum(exactTok)} tokens`}>
+                          <div>
+                            <strong>{tokText}</strong>
+                          </div>
+                          <div>{fmtTime(n.createdAt)}</div>
                         </div>
-                        <div>{fmtTime(n.createdAt)}</div>
-                      </div>
-                    </button>
+                      </button>
 
-                    {detail ? (
-                      <StepDetailPanel
-                        detail={detail}
-                        onToggleMode={() => {
-                          setExpanded((prev) => {
-                            const cur = prev.get(n.seq);
-                            if (!cur) return prev;
-                            const next = new Map(prev);
-                            next.set(n.seq, { ...cur, renderMode: cur.renderMode === 'raw' ? 'md' : 'raw' });
-                            return next;
-                          });
-                        }}
-                        onCopy={async (text) => {
-                          const ok = await copyToClipboard(text);
-                          onToast(ok ? '已复制到剪贴板' : '复制失败');
-                        }}
-                      />
-                    ) : null}
-                  </div>
-                );
-              })
+                      {detail ? (
+                        <StepDetailPanel
+                          detail={detail}
+                          onToggleMode={() => {
+                            setExpanded((prev) => {
+                              const cur = prev.get(n.seq);
+                              if (!cur) return prev;
+                              const next = new Map(prev);
+                              next.set(n.seq, { ...cur, renderMode: cur.renderMode === 'raw' ? 'md' : 'raw' });
+                              return next;
+                            });
+                          }}
+                          onCopy={async (text) => {
+                            const ok = await copyToClipboard(text);
+                            onToast(ok ? '已复制到剪贴板' : '复制失败');
+                          }}
+                        />
+                      ) : null}
+                    </div>
+                  );
+                };
+
+                if (scope === 'all' && !deltaMode && isChrono) {
+                  const activeNodes = visible.filter((n) => n.inActiveWindow);
+                  const archivedNodes = visible.filter((n) => !n.inActiveWindow);
+                  const archiveBlock =
+                    archivedNodes.length > 0 ? (
+                      <div className="ci-archive-group">
+                        <div className="ci-archive-sep sticky" role="separator">
+                          <span>压缩前历史（已归档，不在当前活跃窗口）</span>
+                        </div>
+                        {archivedNodes.map(renderStepCard)}
+                      </div>
+                    ) : null;
+                  if (sort === 'order-desc') {
+                    return (
+                      <>
+                        {activeNodes.map(renderStepCard)}
+                        {archiveBlock}
+                      </>
+                    );
+                  }
+                  return (
+                    <>
+                      {archiveBlock}
+                      {archiveBlock && activeNodes.length > 0 ? (
+                        <div className="ci-archive-sep" role="separator">
+                          <span>以下为当前活跃窗口</span>
+                        </div>
+                      ) : null}
+                      {activeNodes.map(renderStepCard)}
+                    </>
+                  );
+                }
+
+                return visible.map(renderStepCard);
+              })()
             )}
           </div>
 

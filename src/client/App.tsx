@@ -11,11 +11,12 @@ import {
   currentHostConversationId,
   fetchFleet,
   fetchInsights,
+  fetchRecent,
   fetchSession,
 } from './api.ts';
 import { initHostThemeSync } from './settings.ts';
 import { OverviewTab, type OverviewBucketKey } from './components/OverviewTab.tsx';
-import { TimelineTab } from './components/TimelineTab.tsx';
+import { TimelineTab, type TimelineJump } from './components/TimelineTab.tsx';
 import { HotspotsTab } from './components/HotspotsTab.tsx';
 import { InspectorTab, type InspectorJump } from './components/InspectorTab.tsx';
 import { FleetView } from './components/FleetView.tsx';
@@ -23,8 +24,20 @@ import { InsightsView } from './components/InsightsView.tsx';
 
 type ActiveTab = 'overview' | 'timeline' | 'hotspots' | 'inspector' | 'fleet' | 'insights';
 
-const ACTIVE_POLL_MS = 2000;
+const RUNNING_POLL_MS = 3000;
+const IDLE_POLL_MS = 15000;
+const FLEET_RUNNING_POLL_MS = 4000;
+const FLEET_IDLE_POLL_MS = 15000;
 const HIDDEN_POLL_MS = 30000;
+
+function scrollPageToTop(): void {
+  window.scrollTo(0, 0);
+  if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  document.documentElement.scrollTop = 0;
+  if (document.body) document.body.scrollTop = 0;
+  const root = document.getElementById('root');
+  if (root) root.scrollTop = 0;
+}
 
 export function App() {
   const [tab, setTab] = useState<ActiveTab>('overview');
@@ -42,6 +55,8 @@ export function App() {
   const [sessionError, setSessionError] = useState<{ status?: number; message: string } | null>(null);
 
   const [inspectorJump, setInspectorJump] = useState<InspectorJump | null>(null);
+  const [timelineJump, setTimelineJump] = useState<TimelineJump | null>(null);
+  const jumpNonceRef = useRef(0);
 
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [fleetLoading, setFleetLoading] = useState(false);
@@ -52,12 +67,42 @@ export function App() {
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
 
   const etagRef = useRef('');
   const activeConvRef = useRef('');
+  const snapConvRef = useRef('');
+  const tabRef = useRef<ActiveTab>(tab);
+  tabRef.current = tab;
   const pollSeqRef = useRef(0);
+  const runningRef = useRef(false);
+  const fleetRef = useRef<FleetSnapshot | null>(null);
+  const fleetEtagRef = useRef('');
+  const fleetConvRef = useRef('');
+  const fleetRunningRef = useRef(false);
+  const fleetSeqRef = useRef(0);
+  const fleetInFlightRef = useRef(false);
+  const insightsRef = useRef<InsightsSnapshot | null>(null);
+  const insightsSeqRef = useRef(0);
+  const insightsInFlightRef = useRef(false);
+  const warmedInsightsRef = useRef(false);
+  const warmedFleetConvRef = useRef('');
 
   useEffect(() => initHostThemeSync(), []);
+
+  useEffect(() => {
+    const shell = shellRef.current;
+    const hdr = headerRef.current;
+    if (!shell || !hdr) return;
+    const sync = () => {
+      shell.style.setProperty('--ci-header-h', `${Math.ceil(hdr.getBoundingClientRect().height)}px`);
+    };
+    sync();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null;
+    ro?.observe(hdr);
+    return () => ro?.disconnect();
+  }, [initialLoading]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -66,6 +111,15 @@ export function App() {
   }, []);
 
   const targetConv = useCallback(() => manualConv || currentHostConversationId(), [manualConv]);
+
+  const loadRecent = useCallback(async (force = false) => {
+    try {
+      const res = await fetchRecent(force);
+      if (Array.isArray(res.recentConversations)) setRecent(res.recentConversations);
+    } catch {
+      // ignore background recent list errors
+    }
+  }, []);
 
   const pollSession = useCallback(
     async (force = false) => {
@@ -84,6 +138,8 @@ export function App() {
         if (Array.isArray(res.recentConversations)) setRecent(res.recentConversations);
         if (!res.unchanged) {
           etagRef.current = res.etag || '';
+          runningRef.current = Boolean(res.summary?.running);
+          snapConvRef.current = res.conversationId || '';
           setSnap(res);
         }
       } catch (err) {
@@ -99,69 +155,149 @@ export function App() {
     [targetConv],
   );
 
-  // Continuous live polling
+  // Adaptive live polling: 3s while running, 15s while idle, 30s when hidden + immediate refresh on focus
   useEffect(() => {
     let timer = 0;
     let alive = true;
+    let gen = 0;
+    let lastWake = 0;
     const loop = async () => {
+      const myGen = ++gen;
+      window.clearTimeout(timer);
       await pollSession(false);
-      if (!alive) return;
-      const delay = document.hidden ? HIDDEN_POLL_MS : ACTIVE_POLL_MS;
+      if (!alive || myGen !== gen) return;
+      const delay = document.hidden
+        ? HIDDEN_POLL_MS
+        : runningRef.current
+          ? RUNNING_POLL_MS
+          : IDLE_POLL_MS;
+      window.clearTimeout(timer);
       timer = window.setTimeout(loop, delay);
     };
-    loop();
+    void loop();
 
-    const onVis = () => {
-      if (!document.hidden) {
-        window.clearTimeout(timer);
-        loop();
-      }
+    const wakeNow = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastWake < 500) return;
+      lastWake = now;
+      void loop();
     };
-    document.addEventListener('visibilitychange', onVis);
+    document.addEventListener('visibilitychange', wakeNow);
+    window.addEventListener('focus', wakeNow);
     return () => {
       alive = false;
+      gen++;
       window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVis);
+      document.removeEventListener('visibilitychange', wakeNow);
+      window.removeEventListener('focus', wakeNow);
     };
   }, [pollSession]);
 
-  // Fleet polling when Fleet tab is active
-  const loadFleetNow = useCallback(async () => {
-    const conv = targetConv();
-    if (!conv) return;
-    setFleetLoading(true);
-    try {
-      const data = await fetchFleet(conv);
-      setFleet(data);
-    } catch {
-      // keep previous state
-    } finally {
-      setFleetLoading(false);
-    }
-  }, [targetConv]);
+  // Independent non-blocking recent sessions list (does not block initial session paint)
+  useEffect(() => {
+    void loadRecent(false);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadRecent(false);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [loadRecent]);
+
+  // Fleet fetching with ETag + adaptive cadence
+  const loadFleetNow = useCallback(
+    async (force = false, silent = false) => {
+      const conv = targetConv() || snapConvRef.current;
+      if (!conv) return;
+      const seq = ++fleetSeqRef.current;
+      fleetInFlightRef.current = true;
+      if (conv !== fleetConvRef.current || force) {
+        fleetConvRef.current = conv;
+        fleetEtagRef.current = '';
+      }
+      if (!silent) setFleetLoading(true);
+      try {
+        const data = await fetchFleet(conv, fleetEtagRef.current || undefined, force);
+        if (seq !== fleetSeqRef.current || conv !== fleetConvRef.current) return;
+        fleetRunningRef.current = (data.stats?.running || 0) > 0;
+        if (!data.unchanged) {
+          fleetEtagRef.current = data.etag || '';
+          fleetRef.current = data;
+          setFleet(data);
+        }
+      } catch {
+        // keep previous state
+      } finally {
+        if (seq === fleetSeqRef.current) {
+          fleetInFlightRef.current = false;
+          setFleetLoading(false);
+        }
+      }
+    },
+    [targetConv],
+  );
 
   useEffect(() => {
     if (tab !== 'fleet') return;
-    loadFleetNow();
-    const timer = window.setInterval(loadFleetNow, 4000);
-    return () => window.clearInterval(timer);
-  }, [tab, loadFleetNow]);
+    let timer = 0;
+    let alive = true;
+    let gen = 0;
+    let lastWake = 0;
+    const loop = async () => {
+      const myGen = ++gen;
+      window.clearTimeout(timer);
+      const expectedConv = targetConv() || snapConvRef.current;
+      await loadFleetNow(false, Boolean(fleetRef.current && fleetRef.current.currentId === expectedConv));
+      if (!alive || myGen !== gen) return;
+      const delay = document.hidden
+        ? HIDDEN_POLL_MS
+        : fleetRunningRef.current
+          ? FLEET_RUNNING_POLL_MS
+          : FLEET_IDLE_POLL_MS;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(loop, delay);
+    };
+    void loop();
 
-  // Insights fetching when Insights tab is active
+    const wakeNow = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastWake < 500) return;
+      lastWake = now;
+      void loop();
+    };
+    document.addEventListener('visibilitychange', wakeNow);
+    window.addEventListener('focus', wakeNow);
+    return () => {
+      alive = false;
+      gen++;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', wakeNow);
+      window.removeEventListener('focus', wakeNow);
+    };
+  }, [tab, loadFleetNow, targetConv]);
+
+  // Insights fetching with out-of-order response guard
   const loadInsightsNow = useCallback(
-    async (refresh = false) => {
-      setInsightsLoading(true);
+    async (refresh = false, silent = false) => {
+      const seq = ++insightsSeqRef.current;
+      insightsInFlightRef.current = true;
+      if (!silent) setInsightsLoading(true);
       try {
         const data = await fetchInsights({
           preset: insightsPreset,
-          conversationId: targetConv(),
+          conversationId: targetConv() || snapConvRef.current,
           refresh,
         });
+        if (seq !== insightsSeqRef.current) return;
+        insightsRef.current = data;
         setInsights(data);
       } catch {
         // keep previous state
       } finally {
-        setInsightsLoading(false);
+        if (seq === insightsSeqRef.current) {
+          insightsInFlightRef.current = false;
+          setInsightsLoading(false);
+        }
       }
     },
     [insightsPreset, targetConv],
@@ -169,28 +305,90 @@ export function App() {
 
   useEffect(() => {
     if (tab !== 'insights') return;
-    loadInsightsNow(false);
+    void loadInsightsNow(false, Boolean(insightsRef.current));
   }, [tab, loadInsightsNow]);
+
+  // Silent idle prefetch for Insights after first paint
+  useEffect(() => {
+    if (!snap?.found || warmedInsightsRef.current) return;
+    const t = window.setTimeout(() => {
+      warmedInsightsRef.current = true;
+      if (tabRef.current !== 'insights' && !insightsRef.current && !insightsInFlightRef.current) {
+        void loadInsightsNow(false, true);
+      }
+    }, 1100);
+    return () => window.clearTimeout(t);
+  }, [snap?.found, loadInsightsNow]);
+
+  // Silent Fleet prefetch per conversation whenever subagents/swarm are present
+  useEffect(() => {
+    const convId = snap?.conversationId || '';
+    if (!snap?.found || !snap.summary.hasFleet || !convId || warmedFleetConvRef.current === convId) return;
+    const t = window.setTimeout(() => {
+      warmedFleetConvRef.current = convId;
+      if (tabRef.current !== 'fleet' && !fleetInFlightRef.current) {
+        void loadFleetNow(false, true);
+      }
+    }, 550);
+    return () => window.clearTimeout(t);
+  }, [snap?.found, snap?.summary.hasFleet, snap?.conversationId, loadFleetNow]);
+
+  const switchTab = useCallback((next: ActiveTab) => {
+    if (next === 'inspector') setInspectorJump(null);
+    if (next === 'timeline') setTimelineJump(null);
+    setTab(next);
+    requestAnimationFrame(scrollPageToTop);
+  }, []);
+
+  const handleJumpCompactions = useCallback(() => {
+    setTab('timeline');
+    setTimelineJump({ target: 'events', nonce: ++jumpNonceRef.current });
+  }, []);
+
+  const handleConsumeTimelineJump = useCallback(() => setTimelineJump(null), []);
 
   const handleJumpStep = useCallback((stepIndex: number) => {
     setTab('inspector');
-    setInspectorJump({ seq: stepIndex, nonce: Date.now() });
+    setInspectorJump({ seq: stepIndex, nonce: ++jumpNonceRef.current });
   }, []);
 
-  const handleJumpCategory = useCallback((cat: OverviewBucketKey) => {
+  const handleJumpSpike = useCallback((stepIndex: number) => {
     setTab('inspector');
-    setInspectorJump({ filter: cat, search: '', scope: 'active', nonce: Date.now() });
+    setInspectorJump({ deltaSeq: stepIndex, deltaBase: 'step', sort: 'tokens-desc', nonce: ++jumpNonceRef.current });
   }, []);
+
+  const handleJumpCategory = useCallback(
+    (cat: OverviewBucketKey) => {
+      if (cat === 'system') {
+        if (snap?.localConfigRef && snap.localConfigRef.rules.length > 0) {
+          setTab('inspector');
+          setInspectorJump({ filter: 'rules', search: '', scope: 'active', nonce: ++jumpNonceRef.current });
+          requestAnimationFrame(scrollPageToTop);
+          showToast('系统底座为反推估算，已定位到本地 Rules 规则');
+        } else {
+          showToast('系统提示与工具定义为反推估算值，不含独立对话步骤');
+        }
+        return;
+      }
+      setTab('inspector');
+      setInspectorJump({ filter: cat, search: '', scope: 'active', nonce: ++jumpNonceRef.current });
+      requestAnimationFrame(scrollPageToTop);
+    },
+    [snap?.localConfigRef, showToast],
+  );
 
   const handleJumpRule = useCallback((rulePath: string) => {
     setTab('inspector');
-    setInspectorJump({ rulePath, nonce: Date.now() });
+    setInspectorJump({ rulePath, nonce: ++jumpNonceRef.current });
   }, []);
 
   const handleFilterTool = useCallback((toolName: string) => {
     setTab('inspector');
-    setInspectorJump({ filter: 'all', search: toolName, scope: 'active', nonce: Date.now() });
+    setInspectorJump({ filter: 'all', search: toolName, scope: 'active', nonce: ++jumpNonceRef.current });
+    requestAnimationFrame(scrollPageToTop);
   }, []);
+
+  const handleConsumeInspectorJump = useCallback(() => setInspectorJump(null), []);
 
   const handleInspectSession = useCallback(
     (convId: string, fromTab?: ActiveTab) => {
@@ -198,8 +396,11 @@ export function App() {
       const isHost = Boolean(host && convId === host);
       setManualConv(isHost ? '' : convId);
       setReturnFromTab(isHost ? null : fromTab || null);
+      setInspectorJump(null);
+      setTimelineJump(null);
       etagRef.current = '';
       setTab('overview');
+      requestAnimationFrame(scrollPageToTop);
     },
     [],
   );
@@ -207,8 +408,13 @@ export function App() {
   const handleReturnToHost = useCallback((targetTab?: ActiveTab) => {
     setManualConv('');
     setReturnFromTab(null);
+    setInspectorJump(null);
+    setTimelineJump(null);
     etagRef.current = '';
-    if (targetTab) setTab(targetTab);
+    if (targetTab) {
+      setTab(targetTab);
+      requestAnimationFrame(scrollPageToTop);
+    }
   }, []);
 
   const s = snap?.summary;
@@ -271,6 +477,10 @@ export function App() {
   const displayTitle =
     snap?.title || (snap?.conversationId ? `会话 ${snap.conversationId.slice(0, 8)}` : 'Agy Context');
 
+  const activeTargetConv = manualConv || hostConv || snap?.conversationId || '';
+  const visibleFleet =
+    fleet && activeTargetConv && fleet.currentId === activeTargetConv ? fleet : null;
+
   const fleetCount = s?.subagentCount ? s.subagentCount + 1 : 0;
 
   if (initialLoading) {
@@ -296,15 +506,19 @@ export function App() {
   }
 
   return (
-    <div className="ci-shell">
+    <div ref={shellRef} className="ci-shell">
       {/* Sticky Header with Unified Tab Bar */}
-      <header className="ci-header">
+      <header ref={headerRef} className="ci-header">
         <div className="ci-header-row">
           <h1 className="ci-conv-title" title={displayTitle}>
             {displayTitle}
           </h1>
 
-          <span className={`ci-live ${live ? '' : 'stale'}`} role="status" title="每 2 秒自动轮询">
+          <span
+            className={`ci-live ${live ? '' : 'stale'}`}
+            role="status"
+            title="运行中 3 秒刷新 · 空闲 15 秒刷新 · 切回窗口自动同步"
+          >
             <span className="ci-live-dot" aria-hidden="true" />
             <span>{live ? 'Live' : 'Offline'}</span>
           </span>
@@ -315,9 +529,10 @@ export function App() {
             title="立即刷新"
             aria-label="立即刷新"
             onClick={() => {
-              if (tab === 'fleet') loadFleetNow();
-              else if (tab === 'insights') loadInsightsNow(true);
-              else pollSession(true);
+              void loadRecent(true);
+              if (tab === 'fleet') void loadFleetNow(true);
+              else if (tab === 'insights') void loadInsightsNow(true);
+              else void pollSession(true);
             }}
           >
             <svg className="ci-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
@@ -334,6 +549,8 @@ export function App() {
               onChange={(e) => {
                 setManualConv(e.target.value);
                 setReturnFromTab(null);
+                setInspectorJump(null);
+                setTimelineJump(null);
                 etagRef.current = '';
               }}
             >
@@ -393,7 +610,14 @@ export function App() {
           ) : null}
 
           {snap?.found && snap.counts.compactions > 0 ? (
-            <span className="ci-badge ci-badge-violet">{snap.counts.compactions} 次压缩</span>
+            <button
+              type="button"
+              className="ci-badge ci-badge-violet ci-badge-btn"
+              title="点击跳转到时间线「会话关键事件」查看压缩记录"
+              onClick={handleJumpCompactions}
+            >
+              {snap.counts.compactions} 次压缩
+            </button>
           ) : null}
         </div>
 
@@ -471,7 +695,7 @@ export function App() {
             role="tab"
             aria-selected={tab === 'overview'}
             className={`ci-tab ${tab === 'overview' ? 'active' : ''}`}
-            onClick={() => setTab('overview')}
+            onClick={() => switchTab('overview')}
           >
             总览
           </button>
@@ -480,7 +704,7 @@ export function App() {
             role="tab"
             aria-selected={tab === 'timeline'}
             className={`ci-tab ${tab === 'timeline' ? 'active' : ''}`}
-            onClick={() => setTab('timeline')}
+            onClick={() => switchTab('timeline')}
           >
             时间线
             {snap?.found && snap.requests.length > 0 ? (
@@ -492,7 +716,7 @@ export function App() {
             role="tab"
             aria-selected={tab === 'hotspots'}
             className={`ci-tab ${tab === 'hotspots' ? 'active' : ''}`}
-            onClick={() => setTab('hotspots')}
+            onClick={() => switchTab('hotspots')}
           >
             热点
             {hotspotCount > 0 ? <span className="ci-tab-count">{hotspotCount}</span> : null}
@@ -502,7 +726,7 @@ export function App() {
             role="tab"
             aria-selected={tab === 'inspector'}
             className={`ci-tab ${tab === 'inspector' ? 'active' : ''}`}
-            onClick={() => setTab('inspector')}
+            onClick={() => switchTab('inspector')}
           >
             检视
             {snap?.found && snap.counts.totalSteps > 0 ? (
@@ -517,7 +741,7 @@ export function App() {
             role="tab"
             aria-selected={tab === 'fleet'}
             className={`ci-tab ${tab === 'fleet' ? 'active' : ''}`}
-            onClick={() => setTab('fleet')}
+            onClick={() => switchTab('fleet')}
           >
             多代理
             {fleetCount > 0 ? <span className="ci-tab-count">{fleetCount}</span> : null}
@@ -527,7 +751,7 @@ export function App() {
             role="tab"
             aria-selected={tab === 'insights'}
             className={`ci-tab ${tab === 'insights' ? 'active' : ''}`}
-            onClick={() => setTab('insights')}
+            onClick={() => switchTab('insights')}
           >
             洞察
           </button>
@@ -539,7 +763,7 @@ export function App() {
         {tab === 'fleet' ? (
           <div className="ci-secondary-wrap">
             <FleetView
-              fleet={fleet}
+              fleet={visibleFleet}
               loading={fleetLoading}
               locale="zh"
               onInspectSession={(id) => handleInspectSession(id, 'fleet')}
@@ -565,13 +789,20 @@ export function App() {
               snap={snap}
               windowCap={effectiveWindow}
               onJumpStep={handleJumpStep}
+              onJumpSpike={handleJumpSpike}
               onJumpCategory={handleJumpCategory}
               onJumpRule={handleJumpRule}
-              onOpenFleet={() => setTab('fleet')}
+              onOpenFleet={() => switchTab('fleet')}
               onToast={showToast}
             />
           ) : tab === 'timeline' ? (
-            <TimelineTab snap={snap} onJumpStep={handleJumpStep} />
+            <TimelineTab
+              snap={snap}
+              jump={timelineJump}
+              onConsumeJump={handleConsumeTimelineJump}
+              onJumpStep={handleJumpStep}
+              onJumpSpike={handleJumpSpike}
+            />
           ) : tab === 'hotspots' ? (
             <HotspotsTab
               snap={snap}
@@ -579,7 +810,12 @@ export function App() {
               onFilterTool={handleFilterTool}
             />
           ) : (
-            <InspectorTab snap={snap} jump={inspectorJump} onToast={showToast} />
+            <InspectorTab
+              snap={snap}
+              jump={inspectorJump}
+              onConsumeJump={handleConsumeInspectorJump}
+              onToast={showToast}
+            />
           )
         ) : (
           <div className="ci-empty-inline">

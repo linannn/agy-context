@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   FleetAgent,
@@ -13,6 +13,7 @@ import {
   getCachedConvMeta,
   ID_RE,
   listChildConversations,
+  peekCachedConvMeta,
 } from './conversationService.ts';
 import {
   analyzeConversation,
@@ -167,14 +168,69 @@ function deriveStatus(runState: string | undefined, hasError: boolean, killed: b
   return 'idle';
 }
 
+interface FleetCacheEntry {
+  fingerprint: string;
+  builtAt: number;
+  agentIds: string[];
+  swarmDir?: string;
+  snapshot: FleetSnapshot;
+}
+
+const fleetSnapCache = new Map<string, FleetCacheEntry>();
+const FLEET_CACHE_IDLE_TTL_MS = 20_000;
+const FLEET_CACHE_RUNNING_TTL_MS = 5_000;
+
+function statSig(path: string): string {
+  try {
+    const st = statSync(path);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '0';
+  }
+}
+
+function resolveTranscriptAcrossDirs(appDataDirs: readonly string[], convId: string) {
+  for (const d of appDataDirs) {
+    const resolved = resolveTranscriptPath(d, convId);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+function computeFleetFingerprint(
+  appDataDirs: readonly string[],
+  convId: string,
+  agentIds: readonly string[],
+  swarmDir?: string,
+): string {
+  const parts: string[] = [convId];
+  for (const id of agentIds) {
+    const resolved = resolveTranscriptAcrossDirs(appDataDirs, id);
+    const meta = peekCachedConvMeta(id);
+    parts.push(
+      `${id}:${resolved ? `${resolved.stat.mtime}:${resolved.stat.size}` : '0'}:${meta?.runState || ''}:${meta?.title || ''}:${meta?.parentConversationId || ''}:${meta?.rootConversationId || ''}`,
+    );
+  }
+  if (swarmDir) {
+    parts.push(
+      `sw:${swarmDir}:${statSig(join(swarmDir, 'members.json'))}:${statSig(join(swarmDir, 'board.jsonl'))}:${statSig(join(swarmDir, 'view.json'))}`,
+    );
+  } else {
+    parts.push('sw:none');
+  }
+  return parts.join('|');
+}
+
 export async function buildFleetSnapshot(
   appDataDirs: readonly string[],
   convId: string,
+  opts: { force?: boolean } = {},
 ): Promise<FleetSnapshot> {
   if (!convId || !ID_RE.test(convId)) {
     return {
       rootId: '',
       currentId: '',
+      etag: 'empty',
       source: 'none',
       agents: [],
       events: [],
@@ -183,9 +239,21 @@ export async function buildFleetSnapshot(
     };
   }
 
+  const swarm = findSwarmForConversation(appDataDirs, convId);
+  const cacheKey = `${appDataDirs.join('|')}#${convId}`;
+  const existing = fleetSnapCache.get(cacheKey);
+  if (!opts.force && existing && existing.swarmDir === swarm?.swarmDir) {
+    const ttl = existing.snapshot.stats.running > 0 ? FLEET_CACHE_RUNNING_TTL_MS : FLEET_CACHE_IDLE_TTL_MS;
+    if (Date.now() - existing.builtAt < ttl) {
+      const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir);
+      if (fp === existing.fingerprint) {
+        return existing.snapshot;
+      }
+    }
+  }
+
   const allMeta = getAllCachedConvMeta();
   const selfMeta = getCachedConvMeta(convId);
-  const swarm = findSwarmForConversation(appDataDirs, convId);
 
   const rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
 
@@ -211,8 +279,8 @@ export async function buildFleetSnapshot(
 
   // Pull ConversationService children of rootId (and convId if different)
   const [rootChildren, convChildren] = await Promise.all([
-    listChildConversations(rootId),
-    convId !== rootId ? listChildConversations(convId) : Promise.resolve([]),
+    listChildConversations(rootId, opts.force === true),
+    convId !== rootId ? listChildConversations(convId, opts.force === true) : Promise.resolve([]),
   ]);
   for (const child of [...rootChildren, ...convChildren]) {
     agentIds.add(child.id);
@@ -536,9 +604,11 @@ export async function buildFleetSnapshot(
           ? 'subagents'
           : 'none';
 
-  return {
+  const fingerprint = computeFleetFingerprint(appDataDirs, convId, orderedIds, swarm?.swarmDir);
+  const snapshot: FleetSnapshot = {
     rootId,
     currentId: convId,
+    etag: fingerprint,
     source,
     swarmTitle: swarm?.membersFile?.title,
     agents,
@@ -551,4 +621,16 @@ export async function buildFleetSnapshot(
       messages: events.length,
     },
   };
+  fleetSnapCache.set(cacheKey, {
+    fingerprint,
+    builtAt: Date.now(),
+    agentIds: orderedIds,
+    swarmDir: swarm?.swarmDir,
+    snapshot,
+  });
+  if (fleetSnapCache.size > 24) {
+    const first = fleetSnapCache.keys().next().value;
+    if (first !== undefined) fleetSnapCache.delete(first);
+  }
+  return snapshot;
 }

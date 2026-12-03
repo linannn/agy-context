@@ -1,32 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as echarts from 'echarts/core';
-import { BarChart, type BarSeriesOption } from 'echarts/charts';
-import {
-  DataZoomComponent,
-  GridComponent,
-  MarkLineComponent,
-  TooltipComponent,
-  type DataZoomComponentOption,
-  type GridComponentOption,
-  type MarkLineComponentOption,
-  type TooltipComponentOption,
+import type { ComposeOption, ECharts } from 'echarts/core';
+import type { BarSeriesOption } from 'echarts/charts';
+import type {
+  DataZoomComponentOption,
+  GridComponentOption,
+  MarkLineComponentOption,
+  TooltipComponentOption,
 } from 'echarts/components';
-import { CanvasRenderer } from 'echarts/renderers';
 import type { CheckpointRecord, ContextCategory, RequestRecord } from '../../shared/types.ts';
 import { CATS } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtSigned } from '../../shared/format.ts';
+import { echarts, probeCssColor } from '../echarts.ts';
 import { CAT_ZH_LABEL } from './OverviewTab.tsx';
 
-echarts.use([
-  BarChart,
-  GridComponent,
-  TooltipComponent,
-  DataZoomComponent,
-  MarkLineComponent,
-  CanvasRenderer,
-]);
-
-type ECOption = echarts.ComposeOption<
+type ECOption = ComposeOption<
   | BarSeriesOption
   | GridComponentOption
   | TooltipComponentOption
@@ -36,6 +23,45 @@ type ECOption = echarts.ComposeOption<
 
 export type ChartMetric = 'total' | 'delta';
 export type ChartColorMode = 'cache' | 'cats';
+export type ChartRangePreset = 'since-compact' | 'recent30' | 'all' | 'custom';
+
+const PLOT_LEFT = 44;
+const PLOT_RIGHT = 10;
+const PLOT_TOP = 14;
+const PLOT_BOTTOM = 52;
+
+export function defaultChartRangePreset(
+  requests: readonly RequestRecord[],
+  checkpoints: readonly CheckpointRecord[],
+): Exclude<ChartRangePreset, 'custom'> {
+  for (let i = checkpoints.length - 1; i >= 0; i--) {
+    const firstPost = requests.findIndex((r) => r.seq > checkpoints[i].stepIndex);
+    if (firstPost > 0) return 'since-compact';
+  }
+  return requests.length > 30 ? 'recent30' : 'all';
+}
+
+export function computeChartRange(
+  preset: Exclude<ChartRangePreset, 'custom'>,
+  requests: readonly RequestRecord[],
+  checkpoints: readonly CheckpointRecord[],
+): { start: number; end: number } {
+  const n = requests.length;
+  if (n <= 1 || preset === 'all') return { start: 0, end: 100 };
+  if (preset === 'since-compact') {
+    for (let i = checkpoints.length - 1; i >= 0; i--) {
+      const firstPost = requests.findIndex((r) => r.seq > checkpoints[i].stepIndex);
+      if (firstPost > 0) {
+        // Include 1 step before the latest compaction so the compaction drop line is framed on the left
+        const startIdx = Math.max(0, Math.min(firstPost - 1, Math.max(0, n - 6)));
+        return { start: Number(((startIdx / (n - 1)) * 100).toFixed(2)), end: 100 };
+      }
+    }
+    if (n <= 30) return { start: 0, end: 100 };
+  }
+  const startIdx = Math.max(0, n - 30);
+  return { start: Number(((startIdx / (n - 1)) * 100).toFixed(2)), end: 100 };
+}
 
 interface ThemeColors {
   fg: string;
@@ -53,38 +79,28 @@ interface ThemeColors {
   cats: Record<ContextCategory, string>;
 }
 
-function probeColor(cssExpr: string, fallback: string): string {
-  if (typeof document === 'undefined') return fallback;
-  const el = document.createElement('span');
-  el.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;color:${cssExpr}`;
-  document.documentElement.appendChild(el);
-  const resolved = getComputedStyle(el).color;
-  el.remove();
-  return resolved || fallback;
-}
-
 function readThemeColors(): ThemeColors {
   return {
-    fg: probeColor('var(--ci-fg, #e5e7eb)', '#e5e7eb'),
-    fgMuted: probeColor('var(--ci-fg-muted, #9ca3af)', '#9ca3af'),
-    card: probeColor('var(--ci-card, #1e1f23)', '#1e1f23'),
-    field: probeColor('var(--ci-field, rgba(128,128,128,0.1))', 'rgba(128,128,128,0.1)'),
-    line: probeColor('var(--ci-line, rgba(128,128,128,0.15))', 'rgba(128,128,128,0.15)'),
-    border: probeColor('var(--ci-border, rgba(128,128,128,0.2))', 'rgba(128,128,128,0.2)'),
-    primary: probeColor('var(--ci-primary, #3b82f6)', '#3b82f6'),
-    success: probeColor('var(--ci-success, #10b981)', '#10b981'),
-    warning: probeColor('var(--ci-warning, #f59e0b)', '#f59e0b'),
-    error: probeColor('var(--ci-error, #ef4444)', '#ef4444'),
-    blue: probeColor('var(--color-blue-500, #3b82f6)', '#3b82f6'),
-    purple: probeColor('var(--color-purple-500, #a855f7)', '#a855f7'),
+    fg: probeCssColor('var(--ci-fg, #e5e7eb)', '#e5e7eb'),
+    fgMuted: probeCssColor('var(--ci-fg-muted, #9ca3af)', '#9ca3af'),
+    card: probeCssColor('var(--ci-card, #1e1f23)', '#1e1f23'),
+    field: probeCssColor('var(--ci-field, rgba(128,128,128,0.1))', 'rgba(128,128,128,0.1)'),
+    line: probeCssColor('var(--ci-line, rgba(128,128,128,0.15))', 'rgba(128,128,128,0.15)'),
+    border: probeCssColor('var(--ci-border, rgba(128,128,128,0.2))', 'rgba(128,128,128,0.2)'),
+    primary: probeCssColor('var(--ci-primary, #3b82f6)', '#3b82f6'),
+    success: probeCssColor('var(--ci-success, #10b981)', '#10b981'),
+    warning: probeCssColor('var(--ci-warning, #f59e0b)', '#f59e0b'),
+    error: probeCssColor('var(--ci-error, #ef4444)', '#ef4444'),
+    blue: probeCssColor('var(--color-blue-500, #3b82f6)', '#3b82f6'),
+    purple: probeCssColor('var(--color-purple-500, #a855f7)', '#a855f7'),
     cats: {
-      system: probeColor('var(--color-indigo-500, #6366f1)', '#6366f1'),
-      checkpoint: probeColor('var(--color-amber-500, #f59e0b)', '#f59e0b'),
-      user: probeColor('var(--color-green-500, #22c55e)', '#22c55e'),
-      inject: probeColor('var(--color-purple-500, #a855f7)', '#a855f7'),
-      skill: probeColor('var(--color-orange-500, #f97316)', '#f97316'),
-      assistant: probeColor('var(--color-blue-500, #3b82f6)', '#3b82f6'),
-      tool: probeColor('var(--color-teal-500, #14b8a6)', '#14b8a6'),
+      system: probeCssColor('var(--cat-system, #6366f1)', '#6366f1'),
+      checkpoint: probeCssColor('var(--cat-checkpoint, #a855f7)', '#a855f7'),
+      user: probeCssColor('var(--cat-user, #22c55e)', '#22c55e'),
+      inject: probeCssColor('var(--cat-inject, #64748b)', '#64748b'),
+      skill: probeCssColor('var(--cat-skill, #f97316)', '#f97316'),
+      assistant: probeCssColor('var(--cat-assistant, #3b82f6)', '#3b82f6'),
+      tool: probeCssColor('var(--cat-tool, #14b8a6)', '#14b8a6'),
     },
   };
 }
@@ -100,22 +116,45 @@ export function TimelineChart(props: {
   metric: ChartMetric;
   colorMode: ChartColorMode;
   pinnedSeq: number | null;
-  resetNonce: number;
+  rangePreset: ChartRangePreset;
+  rangeNonce: number;
+  onRangeChange?: (preset: ChartRangePreset) => void;
   onSelectSeq: (seq: number) => void;
 }) {
-  const { conversationId, requests, checkpoints, metric, colorMode, pinnedSeq, resetNonce, onSelectSeq } = props;
+  const {
+    conversationId,
+    requests,
+    checkpoints,
+    metric,
+    colorMode,
+    pinnedSeq,
+    rangePreset,
+    rangeNonce,
+    onRangeChange,
+    onSelectSeq,
+  } = props;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<echarts.ECharts | null>(null);
+  const chartRef = useRef<ECharts | null>(null);
   const zoomStateRef = useRef<{ start: number; end: number; key: string }>({
     start: 0,
     end: 100,
     key: '',
   });
+  const lastPannedSeqRef = useRef<number | null>(null);
+  const lastAppliedNonceRef = useRef<number>(rangeNonce);
+  const suppressClickUntilRef = useRef<number>(0);
+  const programmaticZoomRef = useRef<boolean>(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [brushBox, setBrushBox] = useState<{ left: number; width: number; label: string } | null>(null);
   const onSelectRef = useRef(onSelectSeq);
   onSelectRef.current = onSelectSeq;
+  const onRangeChangeRef = useRef(onRangeChange);
+  onRangeChangeRef.current = onRangeChange;
   const requestsRef = useRef(requests);
   requestsRef.current = requests;
+  const checkpointsRef = useRef(checkpoints);
+  checkpointsRef.current = checkpoints;
 
   const [themeRev, setThemeRev] = useState(0);
 
@@ -135,23 +174,15 @@ export function TimelineChart(props: {
     return readThemeColors();
   }, [themeRev]);
 
-  // Reset zoom window when user clicks "全景" button
-  useEffect(() => {
-    if (resetNonce === 0) return;
-    zoomStateRef.current.start = 0;
-    zoomStateRef.current.end = 100;
-    chartRef.current?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 });
-  }, [resetNonce]);
-
-  // Initialize ECharts instance + ResizeObserver + horizontal trackpad swipe panning
+  // Initialize ECharts instance + ResizeObserver + capture-phase trackpad pinch-zoom / swipe-pan + brush-to-zoom
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
 
     chart.on('click', (params: { dataIndex?: number }) => {
+      if (Date.now() < suppressClickUntilRef.current) return;
       if (typeof params.dataIndex !== 'number') return;
       const req = requestsRef.current[params.dataIndex];
       if (req) onSelectRef.current(req.seq);
@@ -163,19 +194,77 @@ export function TimelineChart(props: {
       if (dz && typeof dz.start === 'number' && typeof dz.end === 'number') {
         zoomStateRef.current.start = dz.start;
         zoomStateRef.current.end = dz.end;
+        if (!programmaticZoomRef.current) {
+          onRangeChangeRef.current?.(dz.start <= 0.05 && dz.end >= 99.95 ? 'all' : 'custom');
+        }
       }
     });
 
-    // MacBook two-finger horizontal swipe pans zoomed chart smoothly without blocking vertical page scroll
+    const minSpanPct = () => {
+      const n = requestsRef.current.length;
+      return n > 4 ? Math.min(100, (4 / (n - 1)) * 100) : 100;
+    };
+
+    const applyZoom = (rawStart: number, rawEnd: number, source: 'manual' | 'reset' = 'manual') => {
+      const minSpan = minSpanPct();
+      let s = Math.max(0, Math.min(100, rawStart));
+      let e = Math.max(0, Math.min(100, rawEnd));
+      if (e - s < minSpan) {
+        const mid = (s + e) / 2;
+        s = Math.max(0, Math.min(100 - minSpan, mid - minSpan / 2));
+        e = Math.min(100, s + minSpan);
+      }
+      zoomStateRef.current.start = Number(s.toFixed(3));
+      zoomStateRef.current.end = Number(e.toFixed(3));
+      programmaticZoomRef.current = true;
+      chart.dispatchAction({
+        type: 'dataZoom',
+        dataZoomIndex: 0,
+        start: zoomStateRef.current.start,
+        end: zoomStateRef.current.end,
+      });
+      queueMicrotask(() => {
+        programmaticZoomRef.current = false;
+      });
+      if (source === 'reset' || (zoomStateRef.current.start <= 0.05 && zoomStateRef.current.end >= 99.95)) {
+        onRangeChangeRef.current?.('all');
+      } else {
+        onRangeChangeRef.current?.('custom');
+      }
+    };
+
     const onWheel = (e: globalThis.WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) return;
-      if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || Math.abs(e.deltaX) < 1) return;
+      const n = requestsRef.current.length;
+      if (n <= 1) return;
+
+      // Capture-phase trackpad pinch-to-zoom (macOS Electron dispatches ctrlKey wheel) or Cmd+wheel
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (Math.abs(e.deltaY) < 0.01) return;
+        const rect = el.getBoundingClientRect();
+        const plotW = Math.max(40, rect.width - PLOT_LEFT - PLOT_RIGHT);
+        const anchor = Math.max(0, Math.min(1, (e.clientX - rect.left - PLOT_LEFT) / plotW));
+        const { start, end } = zoomStateRef.current;
+        const minSpan = minSpanPct();
+        const span = Math.max(minSpan, end - start);
+        const clampedDy = Math.max(-120, Math.min(120, e.deltaY));
+        const factor = Math.exp(clampedDy * 0.0085);
+        const nextSpan = Math.max(minSpan, Math.min(100, span * factor));
+        const pivot = start + anchor * span;
+        const nextStart = Math.max(0, Math.min(100 - nextSpan, pivot - anchor * nextSpan));
+        applyZoom(nextStart, nextStart + nextSpan, 'manual');
+        return;
+      }
+
+      // Horizontal trackpad swipe or Shift+wheel panning when zoomed in
+      const panDelta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+      if (Math.abs(panDelta) < 1) return;
       const { start, end } = zoomStateRef.current;
       const span = end - start;
       if (span >= 99.8) return;
       e.preventDefault();
-      const width = Math.max(120, el.clientWidth);
-      const shift = (e.deltaX / width) * span * 1.1;
+      const plotW = Math.max(120, el.clientWidth - PLOT_LEFT - PLOT_RIGHT);
+      const shift = (panDelta / plotW) * span * 1.1;
       let nextStart = start + shift;
       let nextEnd = end + shift;
       if (nextStart < 0) {
@@ -186,24 +275,109 @@ export function TimelineChart(props: {
         nextStart -= nextEnd - 100;
         nextEnd = 100;
       }
-      nextStart = Math.max(0, nextStart);
-      nextEnd = Math.min(100, nextEnd);
-      zoomStateRef.current.start = nextStart;
-      zoomStateRef.current.end = nextEnd;
-      chart.dispatchAction({ type: 'dataZoom', start: nextStart, end: nextEnd });
+      applyZoom(nextStart, nextEnd, 'manual');
     };
-    el.addEventListener('wheel', onWheel, { passive: false });
 
-    let ro: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => {
-        chart.resize();
-      });
-      ro.observe(el);
-    }
+    const onMouseDown = (downEv: globalThis.MouseEvent) => {
+      if (downEv.button !== 0 || requestsRef.current.length <= 5) return;
+      const rect = el.getBoundingClientRect();
+      const localX = downEv.clientX - rect.left;
+      const localY = downEv.clientY - rect.top;
+      const plotMaxX = rect.width - PLOT_RIGHT;
+      const plotMaxY = rect.height - PLOT_BOTTOM;
+      if (localX < PLOT_LEFT || localX > plotMaxX || localY < PLOT_TOP || localY > plotMaxY) return;
+
+      dragCleanupRef.current?.();
+      const startX = localX;
+      let curX = localX;
+      let moved = false;
+
+      const xToStep = (x: number): number => {
+        const list = requestsRef.current;
+        const plotW = Math.max(40, rect.width - PLOT_LEFT - PLOT_RIGHT);
+        const frac = Math.max(0, Math.min(1, (x - PLOT_LEFT) / plotW));
+        const { start, end } = zoomStateRef.current;
+        const pct = start + frac * (end - start);
+        const idx = Math.max(0, Math.min(list.length - 1, Math.round((pct / 100) * Math.max(0, list.length - 1))));
+        return list[idx]?.globalStep ?? idx + 1;
+      };
+
+      const onMove = (moveEv: globalThis.MouseEvent) => {
+        const liveRect = el.getBoundingClientRect();
+        curX = Math.max(PLOT_LEFT, Math.min(liveRect.width - PLOT_RIGHT, moveEv.clientX - liveRect.left));
+        if (!moved && Math.abs(curX - startX) >= 8) {
+          moved = true;
+        }
+        if (moved) {
+          moveEv.preventDefault();
+          const left = Math.min(startX, curX);
+          const right = Math.max(startX, curX);
+          const s1 = xToStep(left);
+          const s2 = xToStep(right);
+          setBrushBox({
+            left,
+            width: Math.max(2, right - left),
+            label: s1 === s2 ? `#${s1}` : `#${s1} → #${s2}`,
+          });
+        }
+      };
+
+      const finish = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onCancel);
+        dragCleanupRef.current = null;
+        setBrushBox(null);
+      };
+
+      const onCancel = () => {
+        finish();
+      };
+
+      const onUp = () => {
+        const didMove = moved;
+        const x0 = Math.min(startX, curX);
+        const x1 = Math.max(startX, curX);
+        finish();
+        if (didMove) suppressClickUntilRef.current = Date.now() + 140;
+        if (!didMove || x1 - x0 < 8) return;
+        const liveRect = el.getBoundingClientRect();
+        const plotW = Math.max(40, liveRect.width - PLOT_LEFT - PLOT_RIGHT);
+        const f0 = Math.max(0, Math.min(1, (x0 - PLOT_LEFT) / plotW));
+        const f1 = Math.max(0, Math.min(1, (x1 - PLOT_LEFT) / plotW));
+        const { start, end } = zoomStateRef.current;
+        const span = end - start;
+        applyZoom(start + f0 * span, start + f1 * span, 'manual');
+      };
+
+      dragCleanupRef.current = finish;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onCancel);
+    };
+
+    const onDblClick = (ev: globalThis.MouseEvent) => {
+      const rect = el.getBoundingClientRect();
+      const localX = ev.clientX - rect.left;
+      const localY = ev.clientY - rect.top;
+      if (localX < PLOT_LEFT || localX > rect.width - PLOT_RIGHT || localY < PLOT_TOP || localY > rect.height - PLOT_BOTTOM) {
+        return;
+      }
+      applyZoom(0, 100, 'reset');
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false, capture: true });
+    el.addEventListener('mousedown', onMouseDown);
+    el.addEventListener('dblclick', onDblClick);
+
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => chart.resize()) : null;
+    ro?.observe(el);
 
     return () => {
-      el.removeEventListener('wheel', onWheel);
+      dragCleanupRef.current?.();
+      el.removeEventListener('wheel', onWheel, { capture: true });
+      el.removeEventListener('mousedown', onMouseDown);
+      el.removeEventListener('dblclick', onDblClick);
       ro?.disconnect();
       chart.dispose();
       chartRef.current = null;
@@ -221,10 +395,43 @@ export function TimelineChart(props: {
       return;
     }
 
-    // Initialize zoom window once per conversation; preserve user's zoom across 2s live polls
+    // Initialize zoom window once per conversation/filter; preserve user's zoom across live polls
     if (zoomStateRef.current.key !== conversationId) {
-      const defaultStart = n > 36 ? Math.max(0, Number(((1 - 32 / n) * 100).toFixed(2))) : 0;
-      zoomStateRef.current = { start: defaultStart, end: 100, key: conversationId };
+      const initPreset = defaultChartRangePreset(requests, checkpoints);
+      const initRange = computeChartRange(initPreset, requests, checkpoints);
+      zoomStateRef.current = { start: initRange.start, end: initRange.end, key: conversationId };
+      lastPannedSeqRef.current = null;
+      onRangeChangeRef.current?.(initPreset);
+    }
+
+    // Pan zoom window to reveal newly pinned step when it lies outside the current viewport
+    if (pinnedSeq === null) {
+      lastPannedSeqRef.current = null;
+    } else if (lastPannedSeqRef.current !== pinnedSeq) {
+      const pinIdx = requests.findIndex((r) => r.seq === pinnedSeq);
+      if (pinIdx >= 0) {
+        lastPannedSeqRef.current = pinnedSeq;
+        const pinPct = n > 1 ? (pinIdx / (n - 1)) * 100 : 50;
+        const { start, end } = zoomStateRef.current;
+        if (pinPct < start || pinPct > end) {
+          const span = Math.max(12, end - start);
+          let nextStart = pinPct - span / 2;
+          let nextEnd = pinPct + span / 2;
+          if (nextStart < 0) {
+            nextEnd = Math.min(100, nextEnd - nextStart);
+            nextStart = 0;
+          }
+          if (nextEnd > 100) {
+            nextStart = Math.max(0, nextStart - (nextEnd - 100));
+            nextEnd = 100;
+          }
+          zoomStateRef.current.start = Number(nextStart.toFixed(2));
+          zoomStateRef.current.end = Number(nextEnd.toFixed(2));
+          onRangeChangeRef.current?.(
+            zoomStateRef.current.start <= 0.05 && zoomStateRef.current.end >= 99.95 ? 'all' : 'custom',
+          );
+        }
+      }
     }
 
     const categories = requests.map((r) => `#${r.globalStep}`);
@@ -399,7 +606,6 @@ export function TimelineChart(props: {
             `<div style="font-variant-numeric:tabular-nums">总计: <b>${fmtCompact(r.total)}</b> (${deltaStr})</div>`,
             `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.success}">●</span> Cache 命中: <b>${fmtCompact(r.cacheReadTokens)}</b> (${hitPct}%)</div>`,
             `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.blue}">●</span> 新输入: <b>${fmtCompact(Math.max(0, r.total - r.cacheReadTokens))}</b> · 输出 ${fmtCompact(r.outputTokens)}${dur}</div>`,
-            `<div style="opacity:0.65;font-size:10px;margin-top:2px">点击柱子固定下方详情 · 捏合/拖底条缩放</div>`,
           ].join('');
         },
       },
@@ -427,18 +633,6 @@ export function TimelineChart(props: {
         },
       },
       dataZoom: [
-        {
-          type: 'inside',
-          xAxisIndex: 0,
-          filterMode: 'weakFilter',
-          start: zoomStateRef.current.start,
-          end: zoomStateRef.current.end,
-          zoomOnMouseWheel: 'ctrl',
-          moveOnMouseMove: true,
-          moveOnMouseWheel: 'shift',
-          preventDefaultMouseMove: false,
-          minValueSpan: 4,
-        },
         {
           type: 'slider',
           xAxisIndex: 0,
@@ -479,5 +673,36 @@ export function TimelineChart(props: {
     chart.setOption(option, { notMerge: true });
   }, [conversationId, requests, checkpoints, metric, colorMode, pinnedSeq, colors]);
 
-  return <div ref={containerRef} className="ci-echarts-box" />;
+  // Apply explicit range preset only when user actively triggers a new rangeNonce
+  useEffect(() => {
+    if (rangeNonce === 0 || rangeNonce === lastAppliedNonceRef.current || rangePreset === 'custom') return;
+    lastAppliedNonceRef.current = rangeNonce;
+    const target = computeChartRange(rangePreset, requestsRef.current, checkpointsRef.current);
+    zoomStateRef.current.start = target.start;
+    zoomStateRef.current.end = target.end;
+    programmaticZoomRef.current = true;
+    chartRef.current?.dispatchAction({ type: 'dataZoom', dataZoomIndex: 0, start: target.start, end: target.end });
+    queueMicrotask(() => {
+      programmaticZoomRef.current = false;
+    });
+  }, [rangeNonce, rangePreset]);
+
+  return (
+    <div className="ci-echarts-wrap">
+      <div ref={containerRef} className="ci-echarts-box" />
+      {brushBox ? (
+        <div
+          className="ci-chart-brush"
+          style={{
+            left: brushBox.left,
+            width: brushBox.width,
+            top: PLOT_TOP,
+            bottom: PLOT_BOTTOM,
+          }}
+        >
+          <span className="ci-chart-brush-tag">{brushBox.label}</span>
+        </div>
+      ) : null}
+    </div>
+  );
 }

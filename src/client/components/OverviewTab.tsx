@@ -1,13 +1,36 @@
+import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ContextCategory, RuleScope, SessionSnapshot } from '../../shared/types.ts';
-import { CATS, pressureColorOf, reserveGeometry } from '../../shared/categories.ts';
+import { CATS, defaultCompactionThreshold, pressureColorOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
 import { openHostConversation, openWorkspaceFile } from '../api.ts';
+import { Donut, SliceList } from './Primitives.tsx';
+
+const DISMISSED_ALERTS_KEY = 'agy-context-dismissed-alerts-v1';
+
+function loadDismissedAlerts(): Set<string> {
+  try {
+    const raw = sessionStorage.getItem(DISMISSED_ALERTS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter((x): x is string => typeof x === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveDismissedAlerts(set: Set<string>): void {
+  try {
+    const items = [...set].slice(-80);
+    sessionStorage.setItem(DISMISSED_ALERTS_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage restrictions inside sandboxed webviews
+  }
+}
 
 const GRID_COLS = 20;
-const GRID_ROWS = 10;
+const GRID_ROWS = 5;
 const TOTAL_CELLS = GRID_COLS * GRID_ROWS;
-const MIN_VISIBLE_ROWS = 2;
 
 export type OverviewBucketKey = ContextCategory | 'rules';
 
@@ -74,29 +97,51 @@ export function OverviewTab(props: {
   snap: SessionSnapshot;
   windowCap: number;
   onJumpStep: (stepIndex: number) => void;
+  onJumpSpike: (stepIndex: number) => void;
   onJumpCategory: (cat: OverviewBucketKey) => void;
   onJumpRule: (rulePath: string) => void;
   onOpenFleet: () => void;
   onToast: (msg: string) => void;
 }) {
-  const { snap, windowCap, onJumpStep, onJumpCategory, onJumpRule, onOpenFleet, onToast } = props;
+  const {
+    snap,
+    windowCap,
+    onJumpStep,
+    onJumpSpike,
+    onJumpCategory,
+    onJumpRule,
+    onOpenFleet,
+    onToast,
+  } = props;
   const [hoverCat, setHoverCat] = useState<OverviewBucketKey | null>(null);
-  const [gridExpandedConvId, setGridExpandedConvId] = useState<string | null>(null);
+  const [hoverFree, setHoverFree] = useState(false);
+  const [hoverIo, setHoverIo] = useState<string | null>(null);
+  const [gridOpenConvId, setGridOpenConvId] = useState<string | null>(null);
+  const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
   const [breakdownOpen, setBreakdownOpen] = useState(true);
   const [modelsOpen, setModelsOpen] = useState(true);
   const [resourcesOpen, setResourcesOpen] = useState(false);
 
   useEffect(() => {
-    setGridExpandedConvId((prev) => (prev === snap.conversationId ? prev : null));
+    setGridOpenConvId((prev) => (prev === snap.conversationId ? prev : null));
+    setHoverCat(null);
+    setHoverFree(false);
+    setHoverIo(null);
   }, [snap.conversationId]);
 
   const s = snap.summary;
   const c = snap.counts;
   const cap = Math.max(1, windowCap);
   const used = s.currentPromptTokens || 0;
-  const free = Math.max(0, cap - used);
-  const pct = Math.min(100, (used / cap) * 100);
-  const reserve = useMemo(() => reserveGeometry(cap, s.maxOutputTokens), [cap, s.maxOutputTokens]);
+  const effectiveBudget = Math.max(
+    1,
+    s.compactionThreshold || defaultCompactionThreshold(cap, s.maxOutputTokens),
+  );
+  const compactSource = s.compactionThresholdSource || 'estimated';
+  const compactSamples = s.compactionThresholdSamples || 0;
+  const remainToCompact = Math.max(0, effectiveBudget - used);
+  const rawPct = (used / effectiveBudget) * 100;
+  const barDenom = Math.max(used, effectiveBudget);
 
   const localRef = snap.localConfigRef;
   const rulesList = localRef?.rules || [];
@@ -129,29 +174,66 @@ export function OverviewTab(props: {
       (best, r) => (r.deltaTokens > (best?.deltaTokens || 0) ? r : best),
       null,
     );
-    const hasCold = (s.activeSwitchColdPrefillTokens || 0) >= 50000;
+    const majorSpikeThreshold = Math.max(20_000, Math.round(effectiveBudget * 0.15));
+    const isMajorSpike = Boolean(maxSpike && maxSpike.deltaTokens >= majorSpikeThreshold);
+    const isNotableSpike = Boolean(maxSpike && maxSpike.deltaTokens >= 25_000);
+    const hasCold = (s.activeSwitchColdPrefillTokens || 0) >= 50_000;
     const reasons: string[] = [];
-    if (pct >= 70) {
-      reasons.push(`当前上下文已达窗口上限的 ${pct.toFixed(1)}%，建议运行 /compact 保留重点并压缩历史`);
-    }
-    if (maxSpike && maxSpike.deltaTokens >= 25000) {
+
+    const pctInt = Math.round(rawPct);
+    const nearLabel = rawPct >= 100 ? '已达压缩阈值' : '接近压缩';
+    if (rawPct >= 85) {
+      if ((isMajorSpike || isNotableSpike) && maxSpike) {
+        reasons.push(`${nearLabel} (${pctInt}%)`);
+        reasons.push(`峰值 Turn #${maxSpike.turn} +${fmtCompact(maxSpike.deltaTokens)}`);
+      } else {
+        reasons.push(`${nearLabel} (${pctInt}%)，建议 /compact`);
+      }
+    } else if (isMajorSpike && maxSpike) {
       reasons.push(`Turn #${maxSpike.turn} 单步暴涨 +${fmtCompact(maxSpike.deltaTokens)}`);
     }
     if (hasCold) {
-      reasons.push(
-        `活跃窗口切换模型 ${s.activeModelSwitches} 次，触发约 ${fmtCompact(s.activeSwitchColdPrefillTokens)} 缓存冷启动重算`,
-      );
+      reasons.push(`切模型 ${s.activeModelSwitches} 次，冷启动 ~${fmtCompact(s.activeSwitchColdPrefillTokens)}`);
     }
     if (reasons.length === 0) return null;
-    return {
-      danger: pct >= 85,
-      text: reasons.join(' · '),
-      spikeSeq: maxSpike && maxSpike.deltaTokens >= 25000 ? maxSpike.seq : null,
-    };
-  }, [snap.requests, pct, s.activeSwitchColdPrefillTokens, s.activeModelSwitches]);
 
-  const gridState = useMemo(() => {
-    const filledCells = Math.min(TOTAL_CELLS, Math.round((used / cap) * TOTAL_CELLS));
+    const spikeSeq = (isMajorSpike || (rawPct >= 85 && isNotableSpike)) && maxSpike ? maxSpike.seq : null;
+    const severityBand = rawPct >= 95 ? 'crit' : rawPct >= 85 ? 'warn' : 'ok';
+    const spikeSig = spikeSeq !== null && maxSpike ? `${spikeSeq}:${maxSpike.deltaTokens}` : '';
+    const coldSig = hasCold ? `${s.activeModelSwitches}` : '';
+    const key = `${snap.conversationId}|${severityBand}|${spikeSig}|${coldSig}`;
+
+    return {
+      key,
+      danger: rawPct >= 95,
+      text: reasons.join(' · '),
+      spikeSeq,
+    };
+  }, [snap.conversationId, snap.requests, rawPct, effectiveBudget, s.activeSwitchColdPrefillTokens, s.activeModelSwitches]);
+
+  const showAlert = Boolean(alertInfo && !dismissedAlerts.has(alertInfo.key));
+
+  const dismissCurrentAlert = () => {
+    if (!alertInfo) return;
+    setDismissedAlerts((prev) => {
+      const next = new Set(prev);
+      next.add(alertInfo.key);
+      saveDismissedAlerts(next);
+      return next;
+    });
+  };
+
+  const usedSortedParts = useMemo(
+    () => parts.filter((p) => p.value > 0).sort((a, b) => b.value - a.value),
+    [parts],
+  );
+  const usedBreakdownTotal = useMemo(
+    () => usedSortedParts.reduce((acc, p) => acc + p.value, 0),
+    [usedSortedParts],
+  );
+
+  const gridCells = useMemo(() => {
+    const filledCells = Math.min(TOTAL_CELLS, Math.round((used / effectiveBudget) * TOTAL_CELLS));
     const nonZero = parts.filter((p) => p.value > 0);
     const counts = distributeCells(
       filledCells,
@@ -160,28 +242,20 @@ export function OverviewTab(props: {
     const cells: Array<{ key: OverviewBucketKey | 'free'; color: string; tip: string }> = [];
     for (let i = 0; i < nonZero.length; i++) {
       const p = nonZero[i];
-      const tip = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · ${fmtPct((p.value / cap) * 100)})`;
+      const tip = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`;
       for (let k = 0; k < counts[i]; k++) {
         cells.push({ key: p.key, color: p.color, tip });
       }
     }
-    const freeTip = `可用剩余空间: ${fmtCompact(free)} (${fmtNum(free)} tok · ${fmtPct((free / cap) * 100)})`;
+    const freeTip = `距自动压缩余量: ${fmtCompact(remainToCompact)} (${fmtNum(remainToCompact)} tok · ${fmtPct((remainToCompact / effectiveBudget) * 100)})`;
     while (cells.length < TOTAL_CELLS) {
       cells.push({ key: 'free', color: '', tip: freeTip });
     }
-    const usedRows = filledCells > 0 ? Math.ceil(filledCells / GRID_COLS) : 0;
-    const rawVisibleRows = Math.min(GRID_ROWS, Math.max(MIN_VISIBLE_ROWS, usedRows + 1));
-    // Avoid collapsing a single trailing row since the fold bar takes similar vertical height
-    const collapsedRows = GRID_ROWS - rawVisibleRows <= 1 ? GRID_ROWS : rawVisibleRows;
-    return { cells, collapsedRows };
-  }, [parts, used, cap, free]);
+    return cells;
+  }, [parts, used, effectiveBudget, remainToCompact]);
 
-  const gridExpanded = gridExpandedConvId === snap.conversationId;
-  const canCollapseGrid = gridState.collapsedRows < GRID_ROWS;
-  const visibleRows = gridExpanded ? GRID_ROWS : gridState.collapsedRows;
-  const hiddenRows = GRID_ROWS - visibleRows;
-  const visibleCells =
-    visibleRows < GRID_ROWS ? gridState.cells.slice(0, visibleRows * GRID_COLS) : gridState.cells;
+  const gridOpen = gridOpenConvId === snap.conversationId;
+  const hoveredPart = hoverCat ? parts.find((p) => p.key === hoverCat && p.value > 0) || null : null;
 
   const activeFiles = useMemo(() => {
     const map = new Map<
@@ -233,225 +307,268 @@ export function OverviewTab(props: {
     return { total: list.length, failedCount: failed.length, failed, recent: [...list].reverse().slice(0, 6) };
   }, [snap.commands]);
 
-  const cumHit = ((s.sessionCacheHitRate ?? 0) * 100).toFixed(1);
+  const cumHitRate = s.sessionCacheHitRate ?? 0;
+  const cumHit = (cumHitRate * 100).toFixed(1);
   const lastHit = ((s.latestCacheHitRate ?? 0) * 100).toFixed(1);
+  const hitValueColor =
+    cumHitRate >= 0.6 ? 'var(--ci-success)' : cumHitRate >= 0.3 ? 'var(--ci-fg)' : 'var(--ci-warning)';
+  const heroAccent = pressureColorOf(rawPct);
   const coldNote = s.switchColdPrefillTokens > 0 ? ` · 冷启动 ~${fmtCompact(s.switchColdPrefillTokens)}` : '';
-  const triggerPct = reserve ? (reserve.threshold / cap) * 100 : 0;
-  const headroomPct = reserve ? (reserve.headroom / cap) * 100 : 0;
-  const outputResPct = reserve ? (reserve.output / cap) * 100 : 0;
+  const thresholdHint =
+    compactSource === 'observed'
+      ? `基于本机同模型 ${compactSamples} 次自动压缩实测中位数（${fmtNum(effectiveBudget)} tokens）`
+      : `基于当前模型默认自动压缩阈值估算（约 ${fmtNum(effectiveBudget)} tokens）`;
 
   const billedTotal = Math.max(1, s.totalBilledTokens || 0);
   const billedIoParts = [
-    { key: 'input', label: '新输入', value: s.sessionInputTokens || 0, color: 'var(--color-blue-500)' },
-    { key: 'cache', label: 'Cache 读取', value: s.sessionCacheReadTokens || 0, color: 'var(--color-green-500)' },
-    { key: 'output', label: '输出', value: s.totalOutputTokens || 0, color: 'var(--color-amber-500)' },
+    { key: 'input', label: '输入', detail: '新输入（未命中 Cache）', value: s.sessionInputTokens || 0, color: 'var(--color-blue-500)' },
+    { key: 'cache', label: 'Cache', detail: 'Cache 命中读取', value: s.sessionCacheReadTokens || 0, color: 'var(--color-green-500)' },
+    { key: 'output', label: '输出', detail: '模型生成输出', value: s.totalOutputTokens || 0, color: 'var(--color-amber-500)' },
   ];
   const llmTimeShare =
     snap.timing.activeMs > 0 ? Math.round((snap.timing.llmMs / snap.timing.activeMs) * 100) : 0;
 
   return (
     <div className="ci-tab-stack">
-      {alertInfo ? (
+      {showAlert && alertInfo ? (
         <div className={`ci-alert ${alertInfo.danger ? 'danger' : ''}`}>
-          <span>{alertInfo.text}</span>
-          {alertInfo.spikeSeq !== null ? (
-            <button type="button" className="ci-ghost-btn" onClick={() => onJumpStep(alertInfo.spikeSeq!)}>
-              定位峰值
+          <span className="ci-alert-text">{alertInfo.text}</span>
+          <div className="ci-alert-actions">
+            {alertInfo.spikeSeq !== null ? (
+              <button
+                type="button"
+                className="ci-ghost-btn"
+                title="跳转到检视并自动筛选该步新增消耗明细"
+                onClick={() => onJumpSpike(alertInfo.spikeSeq!)}
+              >
+                定位峰值
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ci-alert-close"
+              title="忽略当前提醒（仍可在时间线「关键事件」中查看）"
+              aria-label="忽略提醒"
+              onClick={dismissCurrentAlert}
+            >
+              ×
             </button>
-          ) : null}
+          </div>
         </div>
       ) : null}
 
-      {/* 1. Hero: Active Context Progress Card (compact k/M units, exact values on hover) */}
-      <section className="ci-card">
+      {/* 1. Hero: Active Context Progress Card + Embedded Collapsible 20x5 Distribution Grid */}
+      <section className="ci-card ci-card-hero" style={{ '--ci-hero-accent': heroAccent } as CSSProperties}>
         <div className="ci-progress-head">
           <div>
             <div className="ci-label-sm">活跃上下文占用</div>
-            <div className="ci-usage-main" title={`${fmtNum(used)} / ${fmtNum(cap)} tokens`}>
-              {fmtCompact(used)} <span className="ci-usage-cap">/ {fmtCompact(cap)}</span>
+            <div className="ci-usage-main" title={`${fmtNum(used)} / ~${fmtNum(effectiveBudget)} tokens`}>
+              {fmtCompact(used)} <span className="ci-usage-cap">/ ~{fmtCompact(effectiveBudget)}</span>
             </div>
           </div>
-          <div className="ci-usage-pct" style={{ color: pressureColorOf(pct) }}>
-            {fmtPct(pct)}
+          <div className="ci-progress-right">
+            <div className="ci-label-sm">压缩前已用</div>
+            <div className="ci-usage-pct" style={{ color: heroAccent }}>
+              {fmtPct(rawPct)}
+            </div>
           </div>
         </div>
 
         <div className="ci-bar-wrap">
-          <div className="ci-stacked-bar" role="img" aria-label="上下文分类占用条">
+          <div
+            className="ci-stacked-bar"
+            role="img"
+            aria-label="上下文分类占用条"
+            onMouseLeave={() => {
+              setHoverCat(null);
+              setHoverFree(false);
+            }}
+          >
             {parts
               .filter((p) => p.value > 0)
               .map((p) => {
-                const w = Math.max(0.4, (p.value / cap) * 100);
-                const dimmed = hoverCat !== null && hoverCat !== p.key;
+                const w = Math.max(0.4, (p.value / barDenom) * 100);
+                const dimmed = (hoverCat !== null && hoverCat !== p.key) || hoverFree;
+                const active = hoverCat === p.key;
                 return (
                   <button
                     key={p.key}
                     type="button"
-                    className={`ci-bar-seg ${dimmed ? 'dim' : ''}`}
+                    className={`ci-bar-seg ${dimmed ? 'dim' : ''} ${active ? 'on' : ''}`}
                     style={{ width: `${w.toFixed(3)}%`, background: p.color }}
-                    title={`${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · ${fmtPct((p.value / cap) * 100)})`}
-                    onMouseEnter={() => setHoverCat(p.key)}
-                    onMouseLeave={() => setHoverCat(null)}
+                    title={`${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`}
+                    onMouseEnter={() => {
+                      setHoverFree(false);
+                      setHoverCat(p.key);
+                    }}
                     onClick={() => onJumpCategory(p.key)}
                   />
                 );
               })}
-            {reserve && headroomPct > 0 ? (
+            {remainToCompact > 0 ? (
               <span
-                className="ci-bar-reserve headroom"
-                style={{ left: `${triggerPct.toFixed(2)}%`, width: `${headroomPct.toFixed(2)}%` }}
-                title={`自动压缩缓冲余量 (~${fmtCompact(reserve.headroom)})`}
-              />
-            ) : null}
-            {reserve && outputResPct > 0 ? (
-              <span
-                className="ci-bar-reserve output"
-                style={{ right: 0, width: `${outputResPct.toFixed(2)}%` }}
-                title={`最大输出预留 (~${fmtCompact(reserve.output)})`}
+                className={`ci-bar-free ${hoverFree ? 'on' : ''}`}
+                title={`距自动压缩余量: ${fmtCompact(remainToCompact)} (${fmtNum(remainToCompact)} tok · ${fmtPct((remainToCompact / effectiveBudget) * 100)})`}
+                onMouseEnter={() => {
+                  setHoverCat(null);
+                  setHoverFree(true);
+                }}
               />
             ) : null}
           </div>
-          {reserve && triggerPct > 5 && triggerPct < 98 ? (
-            <span
-              className="ci-bar-trigger"
-              style={{ left: `${triggerPct.toFixed(2)}%` }}
-              title={`约 80% 压缩触发参考线 (${fmtCompact(reserve.threshold)})`}
-            />
-          ) : null}
         </div>
 
         <div className="ci-progress-sub">
-          <span title={`Cache ${fmtNum(s.cacheReadTokens)} + 新输入 ${fmtNum(s.inputTokens)}`}>
-            本轮 Cache <strong>{fmtCompact(s.cacheReadTokens)}</strong> + 新输入{' '}
-            <strong>{fmtCompact(s.inputTokens)}</strong>
-          </span>
-          <span title={`剩余估算 ${fmtNum(free)} tokens`}>
-            剩余 <strong>{fmtCompact(free)}</strong>
-          </span>
+          {hoveredPart ? (
+            <>
+              <span className="ci-hover-readout" title={BUCKET_LABEL[hoveredPart.key]}>
+                <span className="ci-dot" style={{ background: hoveredPart.color }} />
+                <strong>{BUCKET_SHORT[hoveredPart.key]}</strong>
+                <span className="ci-hover-val">{fmtCompact(hoveredPart.value)}</span>
+              </span>
+              <span>
+                占阈值 {fmtPct((hoveredPart.value / effectiveBudget) * 100)} · 已用{' '}
+                {fmtPct(usedBreakdownTotal > 0 ? (hoveredPart.value / usedBreakdownTotal) * 100 : 0)}
+              </span>
+            </>
+          ) : hoverFree && remainToCompact > 0 ? (
+            <>
+              <span className="ci-hover-readout">
+                <span className="ci-dot free" />
+                <strong>压缩余量</strong>
+                <span className="ci-hover-val">{fmtCompact(remainToCompact)}</span>
+              </span>
+              <span>占阈值 {fmtPct((remainToCompact / effectiveBudget) * 100)}</span>
+            </>
+          ) : (
+            <>
+              {remainToCompact > 0 ? (
+                <span className="ci-progress-status" title={`距自动压缩余量约 ${fmtNum(remainToCompact)} tokens`}>
+                  距自动压缩约 <strong>{fmtCompact(remainToCompact)}</strong>
+                </span>
+              ) : (
+                <span
+                  className="ci-progress-status"
+                  style={{ color: 'var(--ci-warning)', fontWeight: 500 }}
+                  title={`已达到或超过自动压缩参考阈值 ${fmtNum(effectiveBudget)} tokens`}
+                >
+                  已达压缩阈值 · 建议 /compact
+                </span>
+              )}
+              <span title={thresholdHint}>压缩阈值 ~{fmtCompact(effectiveBudget)}</span>
+            </>
+          )}
         </div>
-      </section>
 
-      {/* 2. Iconic 20x10 Proportional Occupancy Grid (folds trailing empty rows dynamically) */}
-      <section className="ci-card">
-        <div className="ci-card-head">
-          <h2 className="ci-card-title">上下文分布网格 (20×10)</h2>
-          <span className="ci-card-sub">
-            {hiddenRows > 0 ? `显示 ${visibleRows}/${GRID_ROWS} 行 · ` : ''}
-            每格 ≈ {fmtCompact(Math.round(cap / TOTAL_CELLS))}
-          </span>
-        </div>
-        <div className="ci-ctx-grid" role="img" aria-label="20x10 上下文分类分布网格">
-          {visibleCells.map((cell, idx) => {
-            const isFilled = cell.key !== 'free';
-            const isDim = hoverCat !== null && cell.key !== hoverCat;
-            return (
-              <span
-                key={idx}
-                className={`ci-grid-cell ${isFilled ? 'filled' : ''} ${isDim ? 'dim' : ''}`}
-                style={isFilled ? { background: cell.color } : undefined}
-                title={cell.tip}
-                onMouseEnter={() => isFilled && setHoverCat(cell.key as OverviewBucketKey)}
-                onMouseLeave={() => setHoverCat(null)}
-                onClick={() => isFilled && onJumpCategory(cell.key as OverviewBucketKey)}
-              />
-            );
-          })}
-        </div>
-        {canCollapseGrid ? (
+        <div className="ci-hero-foot">
           <button
             type="button"
-            className="ci-grid-fold-btn"
-            aria-expanded={gridExpanded}
-            onClick={() => setGridExpandedConvId(gridExpanded ? null : snap.conversationId)}
+            className={`ci-hero-toggle ${gridOpen ? 'open' : ''}`}
+            aria-expanded={gridOpen}
+            onClick={() => setGridOpenConvId(gridOpen ? null : snap.conversationId)}
           >
-            <span>
-              {gridExpanded
-                ? `已展开全部 ${GRID_ROWS} 行`
-                : `已折叠 ${hiddenRows} 行空闲 · 约 ${fmtCompact(Math.round((hiddenRows * cap) / GRID_ROWS))} (${hiddenRows * 10}%)`}
-            </span>
-            <span className="ci-grid-fold-action">
-              {gridExpanded ? `收起 ${GRID_ROWS - gridState.collapsedRows} 行空闲 ▴` : '展开全部 ▾'}
+            <span>{gridOpen ? '收起网格' : '分布网格'}</span>
+            <span className="ci-hero-toggle-caret" aria-hidden="true">
+              {gridOpen ? '▴' : '▾'}
             </span>
           </button>
-        ) : null}
-        <div className="ci-legend-row">
-          {parts
-            .filter((p) => p.value > 0)
-            .map((p) => (
-              <button
-                key={p.key}
-                type="button"
-                className={`ci-legend-item ${hoverCat === p.key ? 'on' : ''}`}
-                title={`${BUCKET_LABEL[p.key]}: ${fmtNum(p.value)} tokens`}
-                onMouseEnter={() => setHoverCat(p.key)}
-                onMouseLeave={() => setHoverCat(null)}
-                onClick={() => onJumpCategory(p.key)}
-              >
-                <span className="ci-dot" style={{ background: p.color }} />
-                <span>
-                  {BUCKET_SHORT[p.key]} ({fmtCompact(p.value)})
-                </span>
-              </button>
-            ))}
-          <span className="ci-legend-item static" title={`剩余 ${fmtNum(free)} tokens`}>
-            <span className="ci-dot free" />
-            <span>剩余 ({fmtCompact(free)})</span>
+          <span className="ci-card-sub">
+            20×5 · 每格 ≈ {fmtCompact(Math.round(effectiveBudget / TOTAL_CELLS))} (1%)
           </span>
         </div>
+
+        {gridOpen ? (
+          <div className="ci-hero-grid-drawer">
+            <div
+              className="ci-ctx-grid"
+              role="img"
+              aria-label="20x5 上下文分类分布网格"
+              onMouseLeave={() => {
+                setHoverCat(null);
+                setHoverFree(false);
+              }}
+            >
+              {gridCells.map((cell, idx) => {
+                const isFilled = cell.key !== 'free';
+                const isDim = isFilled
+                  ? (hoverCat !== null && cell.key !== hoverCat) || hoverFree
+                  : hoverCat !== null;
+                const isOn = isFilled ? hoverCat === cell.key : hoverFree;
+                return (
+                  <span
+                    key={idx}
+                    className={`ci-grid-cell ${isFilled ? 'filled' : ''} ${isDim ? 'dim' : ''} ${isOn ? 'on' : ''}`}
+                    style={isFilled ? { background: cell.color } : undefined}
+                    title={cell.tip}
+                    onMouseEnter={() => {
+                      if (isFilled) {
+                        setHoverFree(false);
+                        setHoverCat(cell.key as OverviewBucketKey);
+                      } else {
+                        setHoverCat(null);
+                        setHoverFree(true);
+                      }
+                    }}
+                    onClick={() => isFilled && onJumpCategory(cell.key as OverviewBucketKey)}
+                  />
+                );
+              })}
+            </div>
+            <div
+              className="ci-legend-row"
+              onMouseLeave={() => {
+                setHoverCat(null);
+                setHoverFree(false);
+              }}
+            >
+              {parts
+                .filter((p) => p.value > 0)
+                .map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    className={`ci-legend-item ${hoverCat === p.key ? 'on' : ''}`}
+                    title={`${BUCKET_LABEL[p.key]}: ${fmtNum(p.value)} tokens`}
+                    onMouseEnter={() => {
+                      setHoverFree(false);
+                      setHoverCat(p.key);
+                    }}
+                    onClick={() => onJumpCategory(p.key)}
+                  >
+                    <span className="ci-dot" style={{ background: p.color }} />
+                    <span>
+                      {BUCKET_SHORT[p.key]} ({fmtCompact(p.value)})
+                    </span>
+                  </button>
+                ))}
+              {remainToCompact > 0 ? (
+                <span
+                  className={`ci-legend-item ${hoverFree ? 'on' : ''}`}
+                  title={`距自动压缩约 ${fmtNum(remainToCompact)} tokens`}
+                  onMouseEnter={() => {
+                    setHoverCat(null);
+                    setHoverFree(true);
+                  }}
+                >
+                  <span className="ci-dot free" />
+                  <span>距压缩余量 ({fmtCompact(remainToCompact)})</span>
+                </span>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
       </section>
 
-      {/* 3. Session Cumulative Token Consumption Card (Input / Cache / Output breakdown) */}
-      <section className="ci-card">
-        <div className="ci-card-head">
-          <div>
-            <h2 className="ci-card-title">会话累计消耗</h2>
-            <span className="ci-card-sub">
-              输入合计 {fmtCompact(s.sessionTotalPromptTokens)} · 输出合计 {fmtCompact(s.totalOutputTokens)}
-            </span>
-          </div>
-          <div
-            className="ci-usage-main"
-            title={`总计 ${fmtNum(s.totalBilledTokens)} tokens（新输入 ${fmtNum(s.sessionInputTokens)} + Cache ${fmtNum(s.sessionCacheReadTokens)} + 输出 ${fmtNum(s.totalOutputTokens)}）`}
-          >
-            {fmtCompact(s.totalBilledTokens)}
-          </div>
-        </div>
-
-        <div className="ci-io-bar" role="img" aria-label="会话输入输出 Token 占比条">
-          {billedIoParts
-            .filter((p) => p.value > 0)
-            .map((p) => (
-              <span
-                key={p.key}
-                style={{
-                  width: `${Math.max(0.8, (p.value / billedTotal) * 100).toFixed(2)}%`,
-                  background: p.color,
-                }}
-                title={`${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / billedTotal) * 100)})`}
-              />
-            ))}
-        </div>
-
-        <div className="ci-io-legend">
-          {billedIoParts.map((p) => (
-            <span key={p.key} className="ci-io-item" title={`${p.label}: ${fmtNum(p.value)} tokens`}>
-              <i style={{ background: p.color }} />
-              <span>{p.label}</span>
-              <strong>{fmtCompact(p.value)}</strong>
-              <em>{fmtPct((p.value / billedTotal) * 100, 1)}</em>
-            </span>
-          ))}
-        </div>
-      </section>
-
-      {/* 4. Concise 4-Tile KPI Scorecard (non-overlapping orthogonal metrics) */}
+      {/* 2. Concise 4-Tile KPI Scorecard */}
       <section className="ci-kpi-grid">
         <div
           className="ci-kpi-card"
           title={`累计 Cache ${fmtNum(s.sessionCacheReadTokens)} / ${fmtNum(s.sessionTotalPromptTokens)}`}
         >
           <span className="ci-label-sm">累计 Cache 命中率</span>
-          <span className="ci-kpi-val">{cumHit}%</span>
+          <span className="ci-kpi-val" style={{ color: hitValueColor }}>
+            {cumHit}%
+          </span>
           <span className="ci-kpi-sub">
             最近 {lastHit}%{coldNote}
           </span>
@@ -480,17 +597,152 @@ export function OverviewTab(props: {
         </div>
         <div
           className="ci-kpi-card"
-          title={`工具调用 ${c.toolCalls} 次 · 读 ${c.fileReads} · 改 ${c.fileWrites} · 搜 ${c.fileSearches} · 命令 ${c.commands}`}
+          title={`工具调用 ${c.toolCalls} 次 · 读文件 ${c.fileReads} · 写文件 ${c.fileWrites} · 搜索 ${c.fileSearches} · 终端命令 ${c.commands}`}
         >
-          <span className="ci-label-sm">工具 / 文件活动</span>
+          <span className="ci-label-sm">工具调用</span>
           <span className="ci-kpi-val">{c.toolCalls} 次</span>
           <span className="ci-kpi-sub">
-            读 {c.fileReads} · 改 {c.fileWrites} · 命令 {c.commands}
+            读 {c.fileReads} · 写 {c.fileWrites} · 终端命令 {c.commands}
           </span>
         </div>
       </section>
 
-      {/* 4. Multi-Model Orchestrator Comparison (collapsible) */}
+      {/* 3. Active Context Category Breakdown Donut + Sorted Share List (100% of used context) */}
+      <section className="ci-card">
+        <button
+          type="button"
+          className="ci-fold-head"
+          aria-expanded={breakdownOpen}
+          onClick={() => setBreakdownOpen((v) => !v)}
+        >
+          <span className={`ci-chevron ${breakdownOpen ? 'open' : ''}`}>▸</span>
+          <h2 className="ci-card-title">上下文分类占比</h2>
+          <span className="spacer" />
+          <span className="ci-card-sub" title={`当前已用合计 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`}>
+            按占比排序 · 合计 {fmtCompact(used)}
+          </span>
+        </button>
+        {breakdownOpen ? (
+          <>
+            {usedSortedParts.length === 0 ? (
+              <div className="ci-card-sub">暂无活跃上下文分类数据</div>
+            ) : (
+              <div className="ci-donut-wrap">
+                <div className="lc-donut-row">
+                  <Donut
+                    size={104}
+                    centerBold={fmtCompact(used)}
+                    centerSub="已用上下文"
+                    slices={usedSortedParts.map((p) => ({
+                      key: p.key,
+                      color: p.color,
+                      value: p.value,
+                      label: BUCKET_LABEL[p.key],
+                      shortLabel: BUCKET_SHORT[p.key],
+                      formatted: fmtCompact(p.value),
+                    }))}
+                    hoverKey={hoverCat}
+                    onHoverKey={(k) => {
+                      setHoverFree(false);
+                      setHoverCat(k as OverviewBucketKey | null);
+                    }}
+                    onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
+                  />
+                  <SliceList
+                    total={usedBreakdownTotal}
+                    hoverKey={hoverCat}
+                    onHoverKey={(k) => {
+                      setHoverFree(false);
+                      setHoverCat(k as OverviewBucketKey | null);
+                    }}
+                    onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
+                    items={usedSortedParts.map((p) => {
+                      const aPct = usedBreakdownTotal > 0 ? (p.value / usedBreakdownTotal) * 100 : 0;
+                      const bPct = (p.value / effectiveBudget) * 100;
+                      const actionHint =
+                        p.key === 'system'
+                          ? rulesList.length > 0
+                            ? '点击查看本地 Rules'
+                            : '反推估算基线'
+                          : '点击跳检视';
+                      return {
+                        key: p.key,
+                        label: BUCKET_LABEL[p.key],
+                        color: p.color,
+                        value: p.value,
+                        formatted: fmtCompact(p.value),
+                        title: `${BUCKET_LABEL[p.key]} [${BUCKET_TAG[p.key]}]: ${fmtNum(p.value)} tokens（占已用 ${fmtPct(aPct)} · 占压缩阈值 ${fmtPct(bPct)}，${actionHint}）`,
+                      };
+                    })}
+                  />
+                </div>
+              </div>
+            )}
+            {s.hasPendingTail && s.pendingTailEstTokens > 0 ? (
+              <div className="ci-pending-note" title={`约 ${fmtNum(s.pendingTailEstTokens)} tokens`}>
+                另有未发送尾部步骤约 ~{fmtCompact(s.pendingTailEstTokens)}（将在下次模型调用时计入）。
+              </div>
+            ) : null}
+          </>
+        ) : null}
+      </section>
+
+      {/* 4. Session Cumulative Token Consumption Card (Input / Cache / Output breakdown) */}
+      <section className="ci-card">
+        <div className="ci-card-head">
+          <h2 className="ci-card-title">会话累计消耗</h2>
+          <div
+            className="ci-usage-main"
+            title={`总计 ${fmtNum(s.totalBilledTokens)} tokens（输入 ${fmtNum(s.sessionInputTokens)} + Cache ${fmtNum(s.sessionCacheReadTokens)} + 输出 ${fmtNum(s.totalOutputTokens)}）`}
+          >
+            {fmtCompact(s.totalBilledTokens)}
+          </div>
+        </div>
+
+        <div
+          className="ci-io-bar"
+          role="img"
+          aria-label="会话输入输出 Token 占比条"
+          onMouseLeave={() => setHoverIo(null)}
+        >
+          {billedIoParts
+            .filter((p) => p.value > 0)
+            .map((p) => (
+              <span
+                key={p.key}
+                className={hoverIo !== null && hoverIo !== p.key ? 'dim' : hoverIo === p.key ? 'on' : ''}
+                style={{
+                  width: `${Math.max(0.8, (p.value / billedTotal) * 100).toFixed(2)}%`,
+                  background: p.color,
+                }}
+                title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / billedTotal) * 100)})`}
+                onMouseEnter={() => setHoverIo(p.key)}
+              />
+            ))}
+        </div>
+
+        <div className="ci-io-legend" onMouseLeave={() => setHoverIo(null)}>
+          {billedIoParts.map((p) => {
+            const on = hoverIo === p.key;
+            const dim = hoverIo !== null && hoverIo !== p.key;
+            return (
+              <span
+                key={p.key}
+                className={`ci-io-item ${on ? 'on' : ''} ${dim ? 'dim' : ''}`}
+                title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / billedTotal) * 100)})`}
+                onMouseEnter={() => setHoverIo(p.key)}
+              >
+                <i style={{ background: p.color }} />
+                <span>{p.label}</span>
+                <strong>{fmtCompact(p.value)}</strong>
+                <em>{fmtPct((p.value / billedTotal) * 100, 1)}</em>
+              </span>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 5. Multi-Model Orchestrator Comparison (collapsible) */}
       {s.isMultiModel && snap.models.length > 1 ? (
         <section className="ci-card">
           <button
@@ -558,58 +810,6 @@ export function OverviewTab(props: {
           ) : null}
         </section>
       ) : null}
-
-      {/* 5. Category Breakdown Table (includes split Rules estimate, compact k/M units) */}
-      <section className="ci-card">
-        <button
-          type="button"
-          className="ci-fold-head"
-          aria-expanded={breakdownOpen}
-          onClick={() => setBreakdownOpen((v) => !v)}
-        >
-          <span className={`ci-chevron ${breakdownOpen ? 'open' : ''}`}>▸</span>
-          <h2 className="ci-card-title">分类占用明细</h2>
-          <span className="spacer" />
-          <span className="ci-card-sub" title={`合计 ${fmtNum(used)} tokens`}>
-            合计 {fmtCompact(used)}
-          </span>
-        </button>
-        {breakdownOpen ? (
-          <>
-            <div className="ci-breakdown-list">
-              {parts.map((p) => {
-                const aPct = used > 0 ? (p.value / used) * 100 : 0;
-                const wPct = (p.value / cap) * 100;
-                return (
-                  <button
-                    key={p.key}
-                    type="button"
-                    className={`ci-bd-row ${hoverCat === p.key ? 'on' : ''}`}
-                    title={`${BUCKET_LABEL[p.key]}: ${fmtNum(p.value)} tokens（点击跳检视）`}
-                    onMouseEnter={() => setHoverCat(p.key)}
-                    onMouseLeave={() => setHoverCat(null)}
-                    onClick={() => onJumpCategory(p.key)}
-                  >
-                    <div className="ci-bd-name">
-                      <span className="ci-dot" style={{ background: p.color }} />
-                      <span className="ci-bd-label">{BUCKET_LABEL[p.key]}</span>
-                      <span className="ci-bd-tag">{BUCKET_TAG[p.key]}</span>
-                    </div>
-                    <div className="ci-bd-num">{fmtCompact(p.value)}</div>
-                    <div className="ci-bd-pct">{fmtPct(aPct)} 活跃</div>
-                    <div className="ci-bd-pct">{fmtPct(wPct)} 窗口</div>
-                  </button>
-                );
-              })}
-            </div>
-            {s.hasPendingTail && s.pendingTailEstTokens > 0 ? (
-              <div className="ci-pending-note" title={`约 ${fmtNum(s.pendingTailEstTokens)} tokens`}>
-                另有未发送尾部步骤约 ~{fmtCompact(s.pendingTailEstTokens)}（将在下次模型调用时计入）。
-              </div>
-            ) : null}
-          </>
-        ) : null}
-      </section>
 
       {/* 6. Active Window Tracked Resources (Reordered: Rules -> Skills -> Checkpoints -> MCP -> Subagents -> Commands -> Files) */}
       <section className="ci-card">

@@ -358,6 +358,9 @@ export interface SessionSummary {
   contextWindow: number;
   maxOutputTokens: number;
   windowSource: 'mapped' | 'default';
+  compactionThreshold?: number;
+  compactionThresholdSource?: 'observed' | 'estimated';
+  compactionThresholdSamples?: number;
   currentPromptTokens: number;
   inputTokens: number;
   cacheReadTokens: number;
@@ -423,7 +426,7 @@ export interface SessionSnapshot {
   mcpTally: TallyItem[];
   subagents: SubagentRef[];
   localConfigRef: LocalConfigRef | null;
-  recentConversations: RecentConversationItem[];
+  recentConversations?: RecentConversationItem[];
 }
 
 export interface StepDetailResponse {
@@ -538,6 +541,8 @@ export interface FleetTask {
 export interface FleetSnapshot {
   rootId: string;
   currentId: string;
+  etag?: string;
+  unchanged?: boolean;
   source: 'swarm' | 'subagents' | 'hybrid' | 'none';
   swarmTitle?: string;
   agents: FleetAgent[];
@@ -657,6 +662,7 @@ export interface InsightsSnapshot {
   trend: InsightsDailyPoint[];
   trendUnit: 'hour' | 'day' | 'week';
   heatmap56: InsightsDailyPoint[];
+  heatmap: InsightsDailyPoint[];
   tokenBreakdown: Array<{ key: BilledCategory; value: number }>;
   timing: Omit<TimingStatsData, 'spans'>;
   projects: InsightsTallyRow[];

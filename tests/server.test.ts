@@ -1,15 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  analyzeConversation,
   buildContextSnapshot,
   distributeInteger,
   estimateTextTokens,
   getLocalConfigRef,
+  invalidateConversationDirCache,
+  listRecentConversations,
   loadRuleDetail,
   parseTranscriptBuffer,
+  peekConversationWorkspaceRoot,
   projectNameFromWorkspaceRoot,
   readStepDetail,
   resolveProjectDisplay,
@@ -18,9 +23,10 @@ import { fmtDuration } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { assembleAt, computeStepDelta, dnaOf, timelineBandsOf } from '../src/shared/assemble.ts';
-import { billedParts, reserveGeometry } from '../src/shared/categories.ts';
+import { billedParts, defaultCompactionThreshold, reserveGeometry } from '../src/shared/categories.ts';
 import { mapOf, squarify } from '../src/shared/treemap.ts';
 import { buildFleetSnapshot } from '../src/server/fleet.ts';
+import { listChildConversations } from '../src/server/conversationService.ts';
 import { buildInsightsSnapshot } from '../src/server/insights.ts';
 
 test('estimateTextTokens and distributeInteger invariants', () => {
@@ -452,5 +458,359 @@ test('getLocalConfigRef discovers workspace rules and loadRuleDetail enforces st
     assert.equal(loadRuleDetail(secretFile, [ws]), null);
   } finally {
     rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('Fleet snapshot cache hits on unchanged transcripts, invalidates on write/force, and dir scan cache invalidates cleanly', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-cache-'));
+  try {
+    const c1 = '33333333-3333-3333-3333-333333333333';
+    const c2 = '44444444-4444-4444-4444-444444444444';
+    const logs1 = join(root, 'brain', c1, '.system_generated', 'logs');
+    mkdirSync(logs1, { recursive: true });
+    const nowIso = new Date().toISOString();
+    const t1Path = join(logs1, 'transcript_full.jsonl');
+    const baseLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Start' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+        model: 'gemini-2.5-pro', input_tokens: 10000, cache_read_tokens: 0, output_tokens: 100, content: 'OK',
+      }),
+    ];
+    writeFileSync(t1Path, baseLines.join('\n'));
+
+    // Directory scan cache + explicit invalidation
+    invalidateConversationDirCache();
+    const list1 = listRecentConversations([root], 10);
+    assert.equal(list1.length, 1);
+
+    const logs2 = join(root, 'brain', c2, '.system_generated', 'logs');
+    mkdirSync(logs2, { recursive: true });
+    writeFileSync(
+      join(logs2, 'transcript_full.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Second' }),
+    );
+    // Still served from 6s dir cache before invalidation
+    assert.equal(listRecentConversations([root], 10).length, 1);
+    invalidateConversationDirCache();
+    assert.equal(listRecentConversations([root], 10).length, 2);
+
+    // Fleet snapshot cache hit, force bypass, and automatic mtime/size invalidation
+    const f1 = await buildFleetSnapshot([root], c1);
+    assert.ok(f1.etag && f1.etag.length > 0);
+    const f2 = await buildFleetSnapshot([root], c1);
+    assert.equal(f2, f1); // exact cached object reference
+    const fForced = await buildFleetSnapshot([root], c1, { force: true });
+    assert.notEqual(fForced, f1);
+    assert.equal(fForced.etag, f1.etag);
+
+    // Appending a new step changes file size -> fingerprint mismatch -> cache rebuilds
+    writeFileSync(
+      t1Path,
+      [
+        ...baseLines,
+        JSON.stringify({ step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Follow-up' }),
+      ].join('\n'),
+    );
+    const f3 = await buildFleetSnapshot([root], c1);
+    assert.notEqual(f3, fForced);
+    assert.notEqual(f3.etag, f1.etag);
+
+    // Newly created swarm directory invalidates cached non-swarm Fleet snapshot immediately
+    assert.equal(f3.source, 'none');
+    const swarmDir = join(root, 'brain', c1, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Late Swarm',
+        members: {
+          coordinator: { conversation_id: c1, role: 'coordinator' },
+          helper: { conversation_id: c2, role: 'worker' },
+        },
+      }),
+    );
+    const f4 = await buildFleetSnapshot([root], c1);
+    assert.equal(f4.source, 'swarm');
+    assert.equal(f4.swarmTitle, 'Late Swarm');
+    assert.equal(f4.agents.length, 2);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('listChildConversations does not cache empty list on transient RPC failure', async () => {
+  const parentId = '55555555-5555-5555-5555-555555555555';
+  const childId = '66666666-6666-6666-6666-666666666666';
+  let hits = 0;
+  const srv = createServer((_req, res) => {
+    hits += 1;
+    if (hits === 1) {
+      res.writeHead(500);
+      res.end('boom');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        conversations: [
+          {
+            id: childId,
+            annotations: { title: 'Child Reviewer' },
+            metadata: { parentConversationId: parentId, rootConversationId: parentId },
+            state: { runState: 'RUN_STATE_IDLE' },
+          },
+        ],
+      }),
+    );
+  });
+
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  try {
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr === 'object');
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test';
+
+    const first = await listChildConversations(parentId);
+    assert.equal(first.length, 0);
+
+    // Attempt 2 must NOT be served from a poisoned empty cache
+    const second = await listChildConversations(parentId);
+    assert.equal(second.length, 1);
+    assert.equal(second[0]?.id, childId);
+    assert.equal(second[0]?.title, 'Child Reviewer');
+    assert.equal(hits, 2);
+
+    // Attempt 3 within TTL hits cache without another RPC
+    const third = await listChildConversations(parentId);
+    assert.equal(third.length, 1);
+    assert.equal(hits, 2);
+  } finally {
+    if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('peekConversationWorkspaceRoot ignores URL /home segments and probes real workspace cleanly', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-peek-'));
+  try {
+    const convId = '77777777-7777-7777-7777-777777777777';
+    const logs = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const fakeDocs = Array.from(
+      { length: 40 },
+      (_, i) => `https://docs.corp.example.com/home/fcDocId_${i}?ro=false /home/web_server/app_${i}/logs`,
+    ).join('\n');
+    const repoPath = process.cwd();
+    writeFileSync(
+      join(logs, 'transcript_full.jsonl'),
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        // Place the real path right after a newline (serialized as literal \n in JSONL)
+        content: `${fakeDocs}\n${join(repoPath, 'package.json')}\n`,
+      }),
+    );
+
+    const t0 = performance.now();
+    const detected = peekConversationWorkspaceRoot(root, convId);
+    const elapsed = performance.now() - t0;
+    assert.equal(detected, repoPath);
+    assert.ok(elapsed < 500, `Expected fast workspace peek without autofs stall, got ${elapsed.toFixed(1)}ms`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('compactionThreshold calibrates from real auto-compaction checkpoints and ignores manual early compactions', () => {
+  assert.equal(defaultCompactionThreshold(1_000_000, 65_536), 500_000);
+  assert.equal(defaultCompactionThreshold(200_000, 32_768), 143_232);
+
+  // Manual early /compact at 120k on a 1M model must NOT lower the estimated 500k threshold
+  const manualSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'start' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+      model: 'gemini-test-cal-a', input_tokens: 120_000, cache_read_tokens: 0, output_tokens: 200, content: 'ok',
+    },
+    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 2_000, cache_read_tokens: 118_000, output_tokens: 4_000, content: 'summary' },
+    {
+      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
+      model: 'gemini-test-cal-a', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 100, content: 'after',
+    },
+  ];
+  const sManual = buildContextSnapshot(manualSteps, { conversationId: 'conv-manual-cp', includeLocalConfig: false });
+  assert.equal(sManual.summary.compactionThreshold, 500_000);
+  assert.equal(sManual.summary.compactionThresholdSource, 'estimated');
+
+  // Auto-compaction at 515k on a 1M model calibrates to observed ~515k, dedupes re-parses, and computes multi-sample median
+  const makeCpSteps = (model: string, beforeTokens: number) => [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'long session' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+      model, input_tokens: beforeTokens, cache_read_tokens: 0, output_tokens: 200, content: 'big',
+    },
+    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 2_000, cache_read_tokens: Math.max(0, beforeTokens - 2_000), output_tokens: 6_000, content: 'summary' },
+    {
+      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
+      model, input_tokens: 32_000, cache_read_tokens: 0, output_tokens: 100, content: 'resumed',
+    },
+  ];
+
+  const sAuto1 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 515_200), {
+    conversationId: 'conv-auto-cp-1',
+    includeLocalConfig: false,
+  });
+  assert.equal(sAuto1.summary.compactionThreshold, 515_000);
+  assert.equal(sAuto1.summary.compactionThresholdSource, 'observed');
+  assert.equal(sAuto1.summary.compactionThresholdSamples, 1);
+
+  // Re-analyzing the exact same conversation+step must dedupe sampleKey
+  const sAuto1Dup = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 515_200), {
+    conversationId: 'conv-auto-cp-1',
+    includeLocalConfig: false,
+  });
+  assert.equal(sAuto1Dup.summary.compactionThresholdSamples, 1);
+
+  // Out-of-range (> contextWindow) checkpoint must be ignored
+  const sOver = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 1_200_000), {
+    conversationId: 'conv-auto-cp-over',
+    includeLocalConfig: false,
+  });
+  assert.equal(sOver.summary.compactionThresholdSamples, 1);
+
+  // Second sample -> even median: (515_200 + 521_200) / 2 = 518_200 -> rounds to 518_000
+  const sAuto2 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 521_200), {
+    conversationId: 'conv-auto-cp-2',
+    includeLocalConfig: false,
+  });
+  assert.equal(sAuto2.summary.compactionThreshold, 518_000);
+  assert.equal(sAuto2.summary.compactionThresholdSamples, 2);
+
+  // Third sample -> odd median of [511_000, 515_200, 521_200] = 515_200 -> 515_000
+  const sAuto3 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 511_000), {
+    conversationId: 'conv-auto-cp-3',
+    includeLocalConfig: false,
+  });
+  assert.equal(sAuto3.summary.compactionThreshold, 515_000);
+  assert.equal(sAuto3.summary.compactionThresholdSamples, 3);
+
+  // Cross-model isolation + parseCache hit refresh when another conversation later observes a checkpoint
+  const root = mkdtempSync(join(tmpdir(), 'ctx-cal-cache-'));
+  try {
+    const cIdle = '88888888-8888-8888-8888-888888888888';
+    const cComp = '99999999-9999-9999-9999-999999999999';
+    mkdirSync(join(root, 'brain', cIdle, '.system_generated', 'logs'), { recursive: true });
+    mkdirSync(join(root, 'brain', cComp, '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(
+      join(root, 'brain', cIdle, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'hi' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+          model: 'gemini-test-cal-c', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok',
+        }),
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(root, 'brain', cComp, '.system_generated', 'logs', 'transcript_full.jsonl'),
+      makeCpSteps('gemini-test-cal-c', 514_000).map((x) => JSON.stringify(x)).join('\n'),
+    );
+
+    const beforeHit = analyzeConversation(root, cIdle, { includeLocalConfig: false });
+    assert.equal(beforeHit?.summary.compactionThreshold, 500_000);
+    assert.equal(beforeHit?.summary.compactionThresholdSource, 'estimated');
+
+    // Parsing sibling conversation observes 514k for gemini-test-cal-c
+    const sibling = analyzeConversation(root, cComp, { includeLocalConfig: false });
+    assert.equal(sibling?.summary.compactionThreshold, 514_000);
+
+    // parseCache hit on cIdle must automatically pick up the newly observed 514k threshold
+    const afterHit = analyzeConversation(root, cIdle, { includeLocalConfig: false });
+    assert.equal(afterHit?.summary.compactionThreshold, 514_000);
+    assert.equal(afterHit?.summary.compactionThresholdSource, 'observed');
+    assert.equal(afterHit?.summary.compactionThresholdSamples, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildInsightsSnapshot builds Monday-aligned dynamic heatmap clamped to [26, 52] weeks', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-hm-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+    const cRecent = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+    const recentDir = join(root, 'brain', cRecent, '.system_generated', 'logs');
+    mkdirSync(recentDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(recentDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Recent' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+          model: 'gemini-2.5-pro', input_tokens: 5000, cache_read_tokens: 0, output_tokens: 100, content: 'OK',
+        }),
+      ].join('\n'),
+    );
+
+    const snapMin = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    assert.ok(snapMin.heatmap.length >= 25 * 7 + 1 && snapMin.heatmap.length <= 26 * 7);
+    const firstDate = new Date(`${snapMin.heatmap[0].day}T00:00:00`);
+    assert.equal(firstDate.getDay(), 1, 'heatmap must start on Monday');
+
+    // Add a session 240 days ago -> expands between 26 and 52 weeks
+    const cMid = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+    const midDir = join(root, 'brain', cMid, '.system_generated', 'logs');
+    mkdirSync(midDir, { recursive: true });
+    const d240 = new Date();
+    d240.setDate(d240.getDate() - 240);
+    const iso240 = d240.toISOString();
+    writeFileSync(
+      join(midDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso240, content: 'Old' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso240,
+          model: 'gemini-2.5-pro', input_tokens: 8000, cache_read_tokens: 0, output_tokens: 100, content: 'OK',
+        }),
+      ].join('\n'),
+    );
+    const snapMid = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    assert.ok(snapMid.heatmap.length >= 240 && snapMid.heatmap.length <= 52 * 7);
+    assert.equal(new Date(`${snapMid.heatmap[0].day}T00:00:00`).getDay(), 1);
+
+    // Add a session 500 days ago -> clamped to max 52 weeks
+    const cAncient = 'cccccccc-cccc-cccc-cccc-cccccccccccc';
+    const ancDir = join(root, 'brain', cAncient, '.system_generated', 'logs');
+    mkdirSync(ancDir, { recursive: true });
+    const d500 = new Date();
+    d500.setDate(d500.getDate() - 500);
+    const iso500 = d500.toISOString();
+    writeFileSync(
+      join(ancDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso500, content: 'Ancient' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso500,
+          model: 'gemini-2.5-pro', input_tokens: 9000, cache_read_tokens: 0, output_tokens: 100, content: 'OK',
+        }),
+      ].join('\n'),
+    );
+    const snapMax = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    assert.ok(snapMax.heatmap.length >= 51 * 7 + 1 && snapMax.heatmap.length <= 52 * 7);
+    assert.equal(new Date(`${snapMax.heatmap[0].day}T00:00:00`).getDay(), 1);
+  } finally {
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    rmSync(root, { recursive: true, force: true });
   }
 });

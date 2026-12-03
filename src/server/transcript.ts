@@ -27,7 +27,7 @@ import type {
   TimingSpan,
   TimingStatsData,
 } from '../shared/types.ts';
-import { emptyBreakdown } from '../shared/categories.ts';
+import { defaultCompactionThreshold, emptyBreakdown } from '../shared/categories.ts';
 import { extractCommandRecords, parseToolTimingFromOutput } from './commandParser.ts';
 import { ID_RE } from './conversationService.ts';
 import { extractFileOps } from './fileOpsParser.ts';
@@ -69,6 +69,54 @@ interface CacheEntry {
 
 const parseCache = new Map<string, CacheEntry>();
 const localConfigCache = new Map<string, { builtAt: number; data: LocalConfigRef }>();
+const observedCompactionByModel = new Map<string, Map<string, number>>();
+
+function recordCompactionObservation(
+  model: string,
+  sampleKey: string,
+  beforeTokens: number,
+  contextWindow: number,
+): void {
+  const m = String(model || '').trim().toLowerCase();
+  if (!m || !Number.isFinite(beforeTokens) || beforeTokens <= 0) return;
+  // Filter out manual early /compact triggers (<40% of model window) so only auto-compaction thresholds calibrate
+  const minAuto = Math.floor(contextWindow * 0.4);
+  if (beforeTokens < minAuto || beforeTokens > contextWindow) return;
+  let bucket = observedCompactionByModel.get(m);
+  if (!bucket) {
+    bucket = new Map();
+    observedCompactionByModel.set(m, bucket);
+  }
+  bucket.set(sampleKey, beforeTokens);
+  if (bucket.size > 40) {
+    const oldest = bucket.keys().next().value;
+    if (oldest !== undefined) bucket.delete(oldest);
+  }
+}
+
+export function resolveCompactionThreshold(
+  model: string,
+  contextWindow: number,
+  maxOutputTokens: number,
+): { threshold: number; source: 'observed' | 'estimated'; samples: number } {
+  const m = String(model || '').trim().toLowerCase();
+  const bucket = m ? observedCompactionByModel.get(m) : undefined;
+  if (bucket && bucket.size > 0) {
+    const vals = [...bucket.values()].sort((a, b) => a - b);
+    const mid = Math.floor(vals.length / 2);
+    const median = vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+    return {
+      threshold: Math.max(10_000, Math.round(median / 1000) * 1000),
+      source: 'observed',
+      samples: vals.length,
+    };
+  }
+  return {
+    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
+    source: 'estimated',
+    samples: 0,
+  };
+}
 let skillCatalogCache: { builtAt: number; data: Map<string, { name: string; description: string; path: string }> } = {
   builtAt: 0,
   data: new Map(),
@@ -361,7 +409,11 @@ export function getLocalSkillCatalog(): Map<string, { name: string; description:
 
 const PROJECT_STRONG_MARKERS = ['.git', '.agent', '.gemini', 'AGENTS.md', 'GEMINI.md'];
 const PROJECT_WEAK_MARKERS = ['package.json', 'pyproject.toml', 'go.mod', 'Cargo.toml', 'pom.xml', 'build.gradle', 'build.gradle.kts'];
-const ABS_PATH_RE = /(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:)\]}]+/g;
+// Exclude URL path segments (e.g. https://host/home/...) and strip query/fragment tails,
+// while still matching paths preceded by JSON-escaped whitespace (\n, \r, \t) in raw JSONL
+const ABS_PATH_RE =
+  /(?:(?<![A-Za-z0-9._:-])|(?<=(?<!\\)\\[nrt]))(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:?&#)\]}]+/g;
+const IS_DARWIN = process.platform === 'darwin';
 
 const projectRegistry = new Map<string, { name: string; path: string; authoritative: boolean }>();
 const convWorkspaceCache = new Map<string, { mtime: number; size: number; root: string }>();
@@ -371,14 +423,21 @@ function isUnderDir(path: string, prefix: string): boolean {
 }
 
 function isExcludedWorkspacePath(startDir: string, home: string, geminiDir: string): boolean {
-  return (
+  if (
     !startDir ||
     startDir === home ||
     isUnderDir(startDir, geminiDir) ||
     isUnderDir(startDir, '/tmp') ||
     isUnderDir(startDir, '/private/tmp') ||
     isUnderDir(startDir, '/var')
-  );
+  ) {
+    return true;
+  }
+  // On macOS, /home and /net are autofs mountpoints; probing non-existent entries stalls in automountd (~17ms/syscall)
+  if (IS_DARWIN && !isUnderDir(home, '/home') && (isUnderDir(startDir, '/home') || isUnderDir(startDir, '/net'))) {
+    return true;
+  }
+  return false;
 }
 
 export function projectNameFromWorkspaceRoot(rootPath: string): string {
@@ -436,6 +495,26 @@ function inferWorkspaceRootsFromPaths(candidates: readonly string[]): string[] {
   const geminiDir = join(home, '.gemini');
   const strongScore = new Map<string, number>();
   const weakScore = new Map<string, number>();
+  const dirState = new Map<string, 'strong' | 'weak' | 'none' | 'missing'>();
+
+  const probeDir = (dir: string): 'strong' | 'weak' | 'none' | 'missing' => {
+    const hit = dirState.get(dir);
+    if (hit !== undefined) return hit;
+    if (!existsSync(dir)) {
+      dirState.set(dir, 'missing');
+      return 'missing';
+    }
+    if (PROJECT_STRONG_MARKERS.some((m) => existsSync(join(dir, m)))) {
+      dirState.set(dir, 'strong');
+      return 'strong';
+    }
+    if (PROJECT_WEAK_MARKERS.some((m) => existsSync(join(dir, m)))) {
+      dirState.set(dir, 'weak');
+      return 'weak';
+    }
+    dirState.set(dir, 'none');
+    return 'none';
+  };
 
   for (const rawDir of candidates) {
     const startDir = rawDir.replace(/\/+$/, '');
@@ -444,13 +523,14 @@ function inferWorkspaceRootsFromPaths(candidates: readonly string[]): string[] {
     let foundStrong = false;
     let firstWeak = '';
     for (let depth = 0; depth < 10; depth++) {
-      if (!cur || cur === '/' || cur === home) break;
-      if (PROJECT_STRONG_MARKERS.some((m) => existsSync(join(cur, m)))) {
+      if (!cur || cur === '/' || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
+      const st = probeDir(cur);
+      if (st === 'strong') {
         strongScore.set(cur, (strongScore.get(cur) || 0) + 1);
         foundStrong = true;
         break;
       }
-      if (!firstWeak && PROJECT_WEAK_MARKERS.some((m) => existsSync(join(cur, m)))) {
+      if (!firstWeak && st === 'weak') {
         firstWeak = cur;
       }
       const parent = dirname(cur);
@@ -2029,6 +2109,22 @@ export function buildContextSnapshot(
   const primaryWorkspaceRoot = workspaceRoots[0];
   if (project && primaryWorkspaceRoot) registerProjectName(project, primaryWorkspaceRoot, true);
 
+  for (const cp of checkpoints) {
+    if (cp.beforeTokens <= 0) continue;
+    let cpModel = '';
+    for (let i = requests.length - 1; i >= 0; i--) {
+      if (requests[i].seq < cp.stepIndex && requests[i].model) {
+        cpModel = requests[i].model;
+        break;
+      }
+    }
+    if (!cpModel && models.length <= 1) cpModel = latestModel;
+    if (!cpModel) continue;
+    const cpWin = inferContextWindow(cpModel).contextWindow;
+    recordCompactionObservation(cpModel, `${conversationId}#${cp.stepIndex}`, cp.beforeTokens, cpWin);
+  }
+  const compactionInfo = resolveCompactionThreshold(latestModel, contextWindow, maxOutputTokens);
+
   return {
     conversationId,
     found: true,
@@ -2042,6 +2138,9 @@ export function buildContextSnapshot(
       contextWindow,
       maxOutputTokens,
       windowSource,
+      compactionThreshold: compactionInfo.threshold,
+      compactionThresholdSource: compactionInfo.source,
+      compactionThresholdSamples: compactionInfo.samples,
       currentPromptTokens,
       inputTokens: latestReq ? latestReq.inputTokens : 0,
       cacheReadTokens: latestReq ? latestReq.cacheReadTokens : 0,
@@ -2119,10 +2218,27 @@ export function analyzeConversation(
 
   const hit = parseCache.get(path);
   if (hit && hit.key === key) {
-    if (options.includeLocalConfig !== false && !hit.snapshot.localConfigRef) {
+    const s0 = hit.snapshot.summary;
+    const latestComp = resolveCompactionThreshold(s0.model, s0.contextWindow, s0.maxOutputTokens);
+    const needCfg = options.includeLocalConfig !== false && !hit.snapshot.localConfigRef;
+    const needComp =
+      s0.compactionThreshold !== latestComp.threshold ||
+      s0.compactionThresholdSource !== latestComp.source ||
+      s0.compactionThresholdSamples !== latestComp.samples;
+    if (needCfg || needComp) {
       hit.snapshot = {
         ...hit.snapshot,
-        localConfigRef: getLocalConfigRef(inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands)),
+        summary: needComp
+          ? {
+              ...s0,
+              compactionThreshold: latestComp.threshold,
+              compactionThresholdSource: latestComp.source,
+              compactionThresholdSamples: latestComp.samples,
+            }
+          : s0,
+        ...(needCfg
+          ? { localConfigRef: getLocalConfigRef(inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands)) }
+          : {}),
       };
     }
     setParseCache(path, hit);
@@ -2309,7 +2425,20 @@ export interface DiscoveredConversation {
   size: number;
 }
 
+const RECENT_DIR_CACHE_TTL_MS = 6_000;
+let recentDirCache: { key: string; fetchedAt: number; entries: DiscoveredConversation[] } | null = null;
+
+export function invalidateConversationDirCache(): void {
+  recentDirCache = null;
+}
+
 export function listRecentConversations(appDataDirs: readonly string[], limit = 25): DiscoveredConversation[] {
+  const key = appDataDirs.join('|');
+  const now = Date.now();
+  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
+    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
+  }
+
   const entries: DiscoveredConversation[] = [];
   const seen = new Set<string>();
   for (const appData of appDataDirs) {
@@ -2334,5 +2463,6 @@ export function listRecentConversations(appDataDirs: readonly string[], limit = 
     }
   }
   entries.sort((a, b) => b.mtime - a.mtime);
+  recentDirCache = { key, fetchedAt: now, entries };
   return limit > 0 ? entries.slice(0, limit) : entries;
 }
