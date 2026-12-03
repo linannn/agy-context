@@ -1,7 +1,4 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { readFileSync } from 'node:fs';
 import type {
   AssistantKind,
   CategoryBreakdownMap,
@@ -10,13 +7,9 @@ import type {
   ContextCategory,
   ContextEventRecord,
   FileOpRecord,
-  LocalConfigRef,
-  LocalConfigRule,
   MilestoneRecord,
   ModelAggregate,
   RequestRecord,
-  RuleDetailResponse,
-  RuleScope,
   SessionCounts,
   SessionSnapshot,
   StepBrief,
@@ -27,35 +20,71 @@ import type {
   TimingSpan,
   TimingStatsData,
 } from '../shared/types.ts';
-import { defaultCompactionThreshold, emptyBreakdown } from '../shared/categories.ts';
+import { emptyBreakdown } from '../shared/categories.ts';
 import { extractCommandRecords, parseToolTimingFromOutput } from './commandParser.ts';
-import { ID_RE } from './conversationService.ts';
 import { extractFileOps } from './fileOpsParser.ts';
+import {
+  describeToolCall,
+  distributeInteger,
+  estimateTextTokens,
+  extractUserPreview,
+  inferContextWindow,
+  normalizeArgs,
+  type NormalizedToolCall,
+  type OffsetEntry,
+  oneLine,
+  parseToolCalls,
+  parseTranscriptBuffer,
+  type RawStepRecord,
+  readStepDetail,
+  recordCompactionObservation,
+  resolveCompactionThreshold,
+  resolveTranscriptPath,
+  shortModelName,
+  UUID_RE,
+} from './transcriptIO.ts';
+import {
+  getLocalConfigRef,
+  inferWorkspaceRoots,
+  peekWorkspaceRootFromResolved,
+  registerProjectName,
+} from './workspaceConfig.ts';
 
-const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+export {
+  describeToolCall,
+  distributeInteger,
+  estimateTextTokens,
+  inferContextWindow,
+  invalidateConversationDirCache,
+  listRecentConversations,
+  oneLine,
+  parseToolCalls,
+  parseTranscriptBuffer,
+  peekConversationPromptSnippet,
+  readStepDetail,
+  resolveCompactionThreshold,
+  resolveTranscriptPath,
+  shortModelName,
+  statOf,
+  unquote,
+  type DiscoveredConversation,
+  type NormalizedToolCall,
+  type OffsetEntry,
+  type RawStepRecord,
+} from './transcriptIO.ts';
+
+export {
+  getLocalConfigRef,
+  getLocalSkillCatalog,
+  loadRuleDetail,
+  projectNameFromWorkspaceRoot,
+  registerProjectName,
+  resolveProjectDisplay,
+} from './workspaceConfig.ts';
+
 const SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
-const MAX_DISPLAY_BYTES = 512 * 1024;
 const CACHE_MAX_ENTRIES = 16;
-const LOCAL_CONFIG_TTL_MS = 30_000;
 const IDLE_GAP_MS = 120_000;
-
-export interface OffsetEntry {
-  stepIndex: number;
-  lineIndex: number;
-  start: number;
-  length: number;
-}
-
-export interface RawStepRecord {
-  obj: Record<string, unknown>;
-  offsetEntry: OffsetEntry;
-}
-
-export interface NormalizedToolCall {
-  name: string;
-  args: Record<string, unknown>;
-  label: string;
-}
 
 interface CacheEntry {
   key: string;
@@ -68,734 +97,12 @@ interface CacheEntry {
 }
 
 const parseCache = new Map<string, CacheEntry>();
-const localConfigCache = new Map<string, { builtAt: number; data: LocalConfigRef }>();
-const observedCompactionByModel = new Map<string, Map<string, number>>();
-
-function recordCompactionObservation(
-  model: string,
-  sampleKey: string,
-  beforeTokens: number,
-  contextWindow: number,
-): void {
-  const m = String(model || '').trim().toLowerCase();
-  if (!m || !Number.isFinite(beforeTokens) || beforeTokens <= 0) return;
-  // Filter out manual early /compact triggers (<40% of model window) so only auto-compaction thresholds calibrate
-  const minAuto = Math.floor(contextWindow * 0.4);
-  if (beforeTokens < minAuto || beforeTokens > contextWindow) return;
-  let bucket = observedCompactionByModel.get(m);
-  if (!bucket) {
-    bucket = new Map();
-    observedCompactionByModel.set(m, bucket);
-  }
-  bucket.set(sampleKey, beforeTokens);
-  if (bucket.size > 40) {
-    const oldest = bucket.keys().next().value;
-    if (oldest !== undefined) bucket.delete(oldest);
-  }
-}
-
-export function resolveCompactionThreshold(
-  model: string,
-  contextWindow: number,
-  maxOutputTokens: number,
-): { threshold: number; source: 'observed' | 'estimated'; samples: number } {
-  const m = String(model || '').trim().toLowerCase();
-  const bucket = m ? observedCompactionByModel.get(m) : undefined;
-  if (bucket && bucket.size > 0) {
-    const vals = [...bucket.values()].sort((a, b) => a - b);
-    const mid = Math.floor(vals.length / 2);
-    const median = vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
-    return {
-      threshold: Math.max(10_000, Math.round(median / 1000) * 1000),
-      source: 'observed',
-      samples: vals.length,
-    };
-  }
-  return {
-    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
-    source: 'estimated',
-    samples: 0,
-  };
-}
-let skillCatalogCache: { builtAt: number; data: Map<string, { name: string; description: string; path: string }> } = {
-  builtAt: 0,
-  data: new Map(),
-};
-
-export function statOf(path: string): { size: number; mtime: number; ino: number } {
-  try {
-    const st = statSync(path);
-    return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
-  } catch {
-    return { size: -1, mtime: 0, ino: 0 };
-  }
-}
-
-export function resolveTranscriptPath(
-  appData: string,
-  convId: string,
-): { path: string; sourceFile: string; stat: { size: number; mtime: number; ino: number } } | null {
-  if (!appData || !convId || !ID_RE.test(convId)) return null;
-  const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
-  const fullPath = join(logsDir, 'transcript_full.jsonl');
-  const compactPath = join(logsDir, 'transcript.jsonl');
-  const fullStat = statOf(fullPath);
-  if (fullStat.size >= 0) {
-    return { path: fullPath, sourceFile: 'transcript_full.jsonl', stat: fullStat };
-  }
-  const compactStat = statOf(compactPath);
-  if (compactStat.size >= 0) {
-    return { path: compactPath, sourceFile: 'transcript.jsonl', stat: compactStat };
-  }
-  return null;
-}
-
-export function unquote(val: unknown): string {
-  if (val == null) return '';
-  if (typeof val !== 'string') {
-    if (typeof val === 'object') return JSON.stringify(val);
-    return String(val);
-  }
-  const s = val.trim();
-  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(s);
-      return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
-    } catch {
-      return s.slice(1, -1);
-    }
-  }
-  return s;
-}
-
-export function oneLine(s: unknown, maxLen = 110): string {
-  const out = String(s || '')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}…` : out;
-}
-
-export function estimateTextTokens(text: unknown): number {
-  if (!text || typeof text !== 'string') return 0;
-  let ascii = 0;
-  let nonAscii = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) <= 0x7f) ascii++;
-    else nonAscii++;
-  }
-  return Math.ceil(ascii / 4 + nonAscii * 1.1);
-}
-
-export function distributeInteger(total: number, weights: readonly number[]): number[] {
-  const n = weights.length;
-  if (n === 0 || total <= 0) return new Array<number>(n).fill(0);
-  const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
-  let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
-  const effective = sumW > 0 ? safeWeights : new Array<number>(n).fill(1);
-  if (sumW <= 0) sumW = n;
-
-  const floors = new Array<number>(n);
-  const remainders: Array<{ idx: number; frac: number }> = new Array(n);
-  let floorSum = 0;
-  for (let i = 0; i < n; i++) {
-    const exact = (total * effective[i]) / sumW;
-    const fl = Math.floor(exact);
-    floors[i] = fl;
-    floorSum += fl;
-    remainders[i] = { idx: i, frac: exact - fl };
-  }
-  const rem = total - floorSum;
-  remainders.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
-  for (let k = 0; k < rem && k < n; k++) {
-    floors[remainders[k].idx] += 1;
-  }
-  return floors;
-}
-
-export function inferContextWindow(model: string): {
-  contextWindow: number;
-  maxOutputTokens: number;
-  windowSource: 'mapped' | 'default';
-} {
-  const m = String(model || '').toLowerCase();
-  if (!m) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'default' };
-  if (m.includes('claude')) return { contextWindow: 200_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
-  if (m.includes('gpt-4.1') || m.includes('gpt-5')) {
-    return { contextWindow: 1_000_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
-  }
-  if (m.includes('gpt-4') || m.includes('o1') || m.includes('o3') || m.includes('o4')) {
-    return { contextWindow: 200_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
-  }
-  if (m.includes('gemini')) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'mapped' };
-  return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'default' };
-}
-
-export function shortModelName(model: string): string {
-  const raw = String(model || '').trim();
-  if (!raw) return 'Unknown';
-  const low = raw.toLowerCase();
-  if (low === 'gemini-flash-worker-agy') return 'Flash Worker';
-  const orchMatch = low.match(/^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/);
-  if (orchMatch) {
-    return orchMatch[1]
-      ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}`
-      : 'Pro Orchestrator';
-  }
-  const gemMatch = low.match(/^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|lite))?$/);
-  if (gemMatch) {
-    const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
-    return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
-  }
-  return raw;
-}
-
-export function parseToolCalls(raw: unknown): Array<{ name?: string; args?: unknown }> {
-  if (Array.isArray(raw)) return raw as Array<{ name?: string; args?: unknown }>;
-  if (typeof raw === 'string' && raw.trim()) {
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-}
-
-function normalizeArgs(rawArgs: unknown): Record<string, unknown> {
-  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return {};
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
-    if (typeof v === 'string') {
-      const trimmed = v.trim();
-      if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
-        try {
-          out[k] = JSON.parse(trimmed);
-          continue;
-        } catch {
-          // fall through
-        }
-      }
-      out[k] = unquote(v);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-
-export function describeToolCall(tc: { name?: string; args?: unknown }): string {
-  const name = tc?.name || '';
-  if (!name) return '';
-  const args = normalizeArgs(tc.args);
-
-  if (name === 'read_file' || name === 'view_file' || name === 'edit_file' || name === 'write_file') {
-    const filePath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || '');
-    if (filePath) return `${name} ${basename(filePath)}`;
-  }
-  if (name === 'run_command') {
-    const summary = args.toolSummary || args.toolAction;
-    if (summary) return `run_command ${oneLine(summary, 52)}`;
-    if (args.CommandLine) return `run_command ${oneLine(args.CommandLine, 48)}`;
-  }
-  if (name === 'call_mcp_tool') {
-    const srv = String(args.ServerName || '');
-    const tool = String(args.ToolName || '');
-    if (srv || tool) return `call_mcp_tool ${srv}${srv && tool ? '/' : ''}${tool}`;
-  }
-  if (name === 'invoke_subagent') {
-    const label = String(args.Role || args.TypeName || '');
-    if (label) return `invoke_subagent ${oneLine(label, 48)}`;
-  }
-  if (name === 'update_focus' && args.focus) {
-    return `update_focus ${oneLine(args.focus, 52)}`;
-  }
-  if (name === 'search_web' && args.query) {
-    return `search_web ${oneLine(args.query, 48)}`;
-  }
-  if (name === 'search_marketplace' && args.queries) {
-    return `search_marketplace ${oneLine(Array.isArray(args.queries) ? args.queries.join(', ') : args.queries, 48)}`;
-  }
-  const fallbackSummary = args.toolSummary || args.toolAction;
-  if (fallbackSummary) return `${name} ${oneLine(fallbackSummary, 48)}`;
-  return name;
-}
-
-function extractUserPreview(content: unknown): string {
-  const text = String(content || '');
-  const m = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
-  const core = m ? m[1] : text;
-  return oneLine(core, 240);
-}
-
-export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[]; offsets: OffsetEntry[] } {
-  const rawSteps: RawStepRecord[] = [];
-  const offsets: OffsetEntry[] = [];
-  let pos = 0;
-  let lineIndex = 0;
-
-  while (pos < buf.length) {
-    let nl = buf.indexOf(0x0a, pos);
-    if (nl === -1) nl = buf.length;
-    let end = nl;
-    if (end > pos && buf[end - 1] === 0x0d) end--;
-
-    if (end > pos) {
-      const slice = buf.subarray(pos, end).toString('utf-8');
-      if (slice.trim()) {
-        try {
-          const obj = JSON.parse(slice);
-          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-            const rec = obj as Record<string, unknown>;
-            const stepIndex = Number.isFinite(rec.step_index) ? Math.floor(Number(rec.step_index)) : lineIndex;
-            const offsetEntry: OffsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
-            rawSteps.push({ obj: rec, offsetEntry });
-            offsets.push(offsetEntry);
-          }
-        } catch {
-          // Safely ignore torn/corrupt JSONL line.
-        }
-      }
-    }
-    lineIndex++;
-    pos = nl + 1;
-  }
-  return { rawSteps, offsets };
-}
-
-export function getLocalSkillCatalog(): Map<string, { name: string; description: string; path: string }> {
-  const now = Date.now();
-  if (skillCatalogCache.data.size > 0 && now - skillCatalogCache.builtAt < LOCAL_CONFIG_TTL_MS) {
-    return skillCatalogCache.data;
-  }
-  const catalog = new Map<string, { name: string; description: string; path: string }>();
-  const home = homedir();
-  const dirs = [
-    join(home, '.gemini', 'config', 'skills'),
-    join(home, '.gemini', 'antigravity', 'builtin', 'skills'),
-  ];
-
-  for (const base of dirs) {
-    let names: string[] = [];
-    try {
-      names = readdirSync(base);
-    } catch {
-      continue;
-    }
-    for (const dir of names) {
-      const p = join(base, dir, 'SKILL.md');
-      try {
-        const text = readFileSync(p, 'utf-8').slice(0, 2048);
-        const nameMatch = /^name:\s*(.+)$/m.exec(text);
-        const descMatch = /^description:\s*(?:>-\s*\n\s*)?(.+)$/m.exec(text);
-        const name = (nameMatch?.[1] || dir).trim().replace(/^['"]|['"]$/g, '');
-        const description = (descMatch?.[1] || '').trim().replace(/^['"]|['"]$/g, '');
-        if (!catalog.has(name)) {
-          catalog.set(name, { name, description, path: p });
-        }
-        if (!catalog.has(dir)) {
-          catalog.set(dir, { name, description, path: p });
-        }
-      } catch {
-        // ignore missing SKILL.md
-      }
-    }
-  }
-  skillCatalogCache = { builtAt: now, data: catalog };
-  return catalog;
-}
-
-const PROJECT_STRONG_MARKERS = ['.git', '.agent', '.gemini', 'AGENTS.md', 'GEMINI.md'];
-const PROJECT_WEAK_MARKERS = ['package.json', 'pyproject.toml', 'go.mod', 'Cargo.toml', 'pom.xml', 'build.gradle', 'build.gradle.kts'];
-// Exclude URL path segments (e.g. https://host/home/...) and strip query/fragment tails,
-// while still matching paths preceded by JSON-escaped whitespace (\n, \r, \t) in raw JSONL
-const ABS_PATH_RE =
-  /(?:(?<![A-Za-z0-9._:-])|(?<=(?<!\\)\\[nrt]))(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:?&#)\]}]+/g;
-const IS_DARWIN = process.platform === 'darwin';
-
-const projectRegistry = new Map<string, { name: string; path: string; authoritative: boolean }>();
-const convWorkspaceCache = new Map<string, { mtime: number; size: number; root: string }>();
-
-function isUnderDir(path: string, prefix: string): boolean {
-  return path === prefix || path.startsWith(`${prefix}/`);
-}
-
-function isExcludedWorkspacePath(startDir: string, home: string, geminiDir: string): boolean {
-  if (
-    !startDir ||
-    startDir === home ||
-    isUnderDir(startDir, geminiDir) ||
-    isUnderDir(startDir, '/tmp') ||
-    isUnderDir(startDir, '/private/tmp') ||
-    isUnderDir(startDir, '/var')
-  ) {
-    return true;
-  }
-  // On macOS, /home and /net are autofs mountpoints; probing non-existent entries stalls in automountd (~17ms/syscall)
-  if (IS_DARWIN && !isUnderDir(home, '/home') && (isUnderDir(startDir, '/home') || isUnderDir(startDir, '/net'))) {
-    return true;
-  }
-  return false;
-}
-
-export function projectNameFromWorkspaceRoot(rootPath: string): string {
-  const clean = rootPath.replace(/\/+$/, '');
-  if (!clean) return '';
-  const home = homedir().replace(/\/+$/, '');
-  const segs = clean.split('/');
-  const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === '.worktrees' || s === 'worktrees'));
-  if (wtIdx > 1) {
-    const repoPath = segs.slice(0, wtIdx).join('/');
-    if (repoPath && repoPath !== home) {
-      const repo = segs[wtIdx - 1];
-      if (repo) return repo;
-    }
-  }
-  return basename(clean) || clean;
-}
-
-export function registerProjectName(
-  projectId: string | undefined,
-  workspaceRoot: string | undefined,
-  authoritative = false,
-): void {
-  if (!projectId || !workspaceRoot) return;
-  const name = projectNameFromWorkspaceRoot(workspaceRoot);
-  if (!name) return;
-  const prev = projectRegistry.get(projectId);
-  if (!prev || (authoritative && !prev.authoritative)) {
-    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative });
-  }
-}
-
-export function resolveProjectDisplay(
-  projectId?: string,
-  workspaceRoot?: string,
-  authoritative = false,
-): { id: string; name: string; path?: string } {
-  const pid = (projectId || '').trim();
-  const root = (workspaceRoot || '').trim();
-  if (root) {
-    const name = projectNameFromWorkspaceRoot(root);
-    if (pid) registerProjectName(pid, root, authoritative);
-    if (name) return { id: pid || root, name, path: root };
-  }
-  if (pid) {
-    const hit = projectRegistry.get(pid);
-    if (hit) return { id: pid, name: hit.name, path: hit.path };
-    if (!UUID_RE.test(pid)) return { id: pid, name: pid };
-  }
-  return { id: '__unlinked__', name: '未关联工作区' };
-}
-
-function inferWorkspaceRootsFromPaths(candidates: readonly string[]): string[] {
-  const home = homedir().replace(/\/+$/, '');
-  const geminiDir = join(home, '.gemini');
-  const strongScore = new Map<string, number>();
-  const weakScore = new Map<string, number>();
-  const dirState = new Map<string, 'strong' | 'weak' | 'none' | 'missing'>();
-
-  const probeDir = (dir: string): 'strong' | 'weak' | 'none' | 'missing' => {
-    const hit = dirState.get(dir);
-    if (hit !== undefined) return hit;
-    if (!existsSync(dir)) {
-      dirState.set(dir, 'missing');
-      return 'missing';
-    }
-    if (PROJECT_STRONG_MARKERS.some((m) => existsSync(join(dir, m)))) {
-      dirState.set(dir, 'strong');
-      return 'strong';
-    }
-    if (PROJECT_WEAK_MARKERS.some((m) => existsSync(join(dir, m)))) {
-      dirState.set(dir, 'weak');
-      return 'weak';
-    }
-    dirState.set(dir, 'none');
-    return 'none';
-  };
-
-  for (const rawDir of candidates) {
-    const startDir = rawDir.replace(/\/+$/, '');
-    if (isExcludedWorkspacePath(startDir, home, geminiDir)) continue;
-    let cur = startDir;
-    let foundStrong = false;
-    let firstWeak = '';
-    for (let depth = 0; depth < 10; depth++) {
-      if (!cur || cur === '/' || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
-      const st = probeDir(cur);
-      if (st === 'strong') {
-        strongScore.set(cur, (strongScore.get(cur) || 0) + 1);
-        foundStrong = true;
-        break;
-      }
-      if (!firstWeak && st === 'weak') {
-        firstWeak = cur;
-      }
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    if (!foundStrong && firstWeak) {
-      weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
-    }
-  }
-
-  const chosen = strongScore.size > 0 ? strongScore : weakScore;
-  return [...chosen.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([root]) => root);
-}
-
-function inferWorkspaceRoots(fileOps: readonly FileOpRecord[], commands: readonly CommandRecord[]): string[] {
-  const candidates: string[] = [];
-  for (const op of fileOps) {
-    if (op.path && isAbsolute(op.path)) candidates.push(dirname(op.path));
-  }
-  for (const cmd of commands) {
-    if (cmd.cwd && isAbsolute(cmd.cwd)) candidates.push(cmd.cwd);
-  }
-  return inferWorkspaceRootsFromPaths(candidates);
-}
 
 export function peekConversationWorkspaceRoot(appData: string, convId: string): string {
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return '';
-
-  const cached = convWorkspaceCache.get(convId);
-  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
-    return cached.root;
-  }
-
-  const hit = parseCache.get(resolved.path);
-  if (hit && hit.snapshot.summary.workspaceRoot) {
-    const root = hit.snapshot.summary.workspaceRoot;
-    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
-    return root;
-  }
-
-  let fd: number | undefined;
-  try {
-    fd = openSync(resolved.path, 'r');
-    const maxBytes = Math.min(resolved.stat.size, 256 * 1024);
-    if (maxBytes <= 0) return '';
-    const buf = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-    const text = buf.subarray(0, bytesRead).toString('utf-8');
-    const matches = text.match(ABS_PATH_RE);
-    const home = homedir().replace(/\/+$/, '');
-    const geminiDir = join(home, '.gemini');
-    const candidates: string[] = [];
-    const seen = new Set<string>();
-    if (matches) {
-      for (let i = 0; i < matches.length && candidates.length < 60; i++) {
-        const cleaned = matches[i].replace(/[.,;:]+$/, '');
-        if (!cleaned || isExcludedWorkspacePath(cleaned, home, geminiDir) || seen.has(cleaned)) continue;
-        seen.add(cleaned);
-        candidates.push(cleaned);
-      }
-    }
-    const root = inferWorkspaceRootsFromPaths(candidates)[0] || '';
-    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
-    if (convWorkspaceCache.size > 300) {
-      const first = convWorkspaceCache.keys().next().value;
-      if (first !== undefined) convWorkspaceCache.delete(first);
-    }
-    return root;
-  } catch {
-    return '';
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-export function getLocalConfigRef(workspaceRoots: readonly string[] = []): LocalConfigRef {
-  const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute(r)))].sort();
-  const cacheKey = cleanRoots.join('|');
-  const now = Date.now();
-  const cached = localConfigCache.get(cacheKey);
-  if (cached && now - cached.builtAt < LOCAL_CONFIG_TTL_MS) {
-    return cached.data;
-  }
-
-  const home = homedir();
-  const ruleFiles: LocalConfigRule[] = [];
-  const skillFiles: LocalConfigRule[] = [];
-  const seenRealPaths = new Set<string>();
-
-  const readStatEst = (p: string, scope: RuleScope, label?: string): LocalConfigRule | null => {
-    try {
-      const st = statSync(p);
-      if (!st.isFile()) return null;
-      let real = p;
-      try {
-        real = realpathSync(p);
-      } catch {
-        // fallback to path
-      }
-      if (seenRealPaths.has(real)) return null;
-      seenRealPaths.add(real);
-      const text = st.size <= MAX_DISPLAY_BYTES ? readFileSync(p, 'utf-8') : '';
-      const estTokens = text ? estimateTextTokens(text) : Math.ceil(st.size / 4);
-      let uri: string | null = null;
-      try {
-        uri = pathToFileURL(real).href;
-      } catch {
-        uri = null;
-      }
-      return { path: p, label: label || basename(p), bytes: st.size, estTokens, scope, uri };
-    } catch {
-      return null;
-    }
-  };
-
-  for (const p of [join(home, '.gemini', 'GEMINI.md'), join(home, '.gemini', 'AGENTS.md')]) {
-    const info = readStatEst(p, 'global', basename(p));
-    if (info) ruleFiles.push(info);
-  }
-
-  const globalRulesDir = join(home, '.gemini', 'config', 'rules');
-  try {
-    for (const name of readdirSync(globalRulesDir)) {
-      if (!name.endsWith('.md')) continue;
-      const info = readStatEst(join(globalRulesDir, name), 'global', name);
-      if (info) ruleFiles.push(info);
-    }
-  } catch {
-    // ignore
-  }
-
-  const globalPluginsDir = join(home, '.gemini', 'config', 'plugins');
-  try {
-    for (const dir of readdirSync(globalPluginsDir)) {
-      const pDir = join(globalPluginsDir, dir);
-      try {
-        const pj = JSON.parse(readFileSync(join(pDir, 'plugin.json'), 'utf-8')) as { disabled?: boolean };
-        if (pj?.disabled === true) continue;
-      } catch {
-        // ignore
-      }
-      const rDir = join(pDir, 'rules');
-      try {
-        for (const name of readdirSync(rDir)) {
-          if (!name.endsWith('.md')) continue;
-          const info = readStatEst(join(rDir, name), 'plugin', `${dir}/rules/${name}`);
-          if (info) ruleFiles.push(info);
-        }
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore
-  }
-
-  for (const ws of cleanRoots) {
-    const wsName = basename(ws) || ws;
-    for (const fname of ['AGENTS.md', 'GEMINI.md']) {
-      const info = readStatEst(join(ws, fname), 'workspace', `${wsName}/${fname}`);
-      if (info) ruleFiles.push(info);
-    }
-    for (const sub of [join(ws, '.agent', 'rules'), join(ws, '.gemini', 'rules')]) {
-      try {
-        for (const name of readdirSync(sub)) {
-          if (!name.endsWith('.md')) continue;
-          const info = readStatEst(join(sub, name), 'workspace', `${wsName}/${name}`);
-          if (info) ruleFiles.push(info);
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  const globalSkillsDir = join(home, '.gemini', 'config', 'skills');
-  try {
-    for (const name of readdirSync(globalSkillsDir)) {
-      const info = readStatEst(join(globalSkillsDir, name, 'SKILL.md'), 'global', name);
-      if (info) skillFiles.push(info);
-    }
-  } catch {
-    // ignore
-  }
-
-  ruleFiles.sort((a, b) => b.estTokens - a.estTokens || a.label.localeCompare(b.label));
-
-  const data: LocalConfigRef = {
-    ruleCount: ruleFiles.length,
-    rulesEstTokens: ruleFiles.reduce((acc, f) => acc + f.estTokens, 0),
-    skillCount: skillFiles.length,
-    skillsEstTokens: skillFiles.reduce((acc, f) => acc + f.estTokens, 0),
-    rules: ruleFiles.slice(0, 40),
-    workspaceRoots: cleanRoots,
-  };
-  localConfigCache.set(cacheKey, { builtAt: now, data });
-  if (localConfigCache.size > 16) {
-    const first = localConfigCache.keys().next().value;
-    if (first !== undefined) localConfigCache.delete(first);
-  }
-  return data;
-}
-
-export function loadRuleDetail(
-  rulePath: string,
-  workspaceRoots: readonly string[] = [],
-): RuleDetailResponse | null {
-  if (!rulePath || !isAbsolute(rulePath)) return null;
-  let targetReal: string;
-  try {
-    targetReal = realpathSync(rulePath);
-  } catch {
-    return null;
-  }
-
-  // Strict allowlist: only read files discovered by getLocalConfigRef
-  const ref = getLocalConfigRef(workspaceRoots);
-  const matched = ref.rules.find((r) => {
-    try {
-      return realpathSync(r.path) === targetReal;
-    } catch {
-      return r.path === rulePath;
-    }
-  });
-  if (!matched) return null;
-
-  try {
-    const st = statSync(targetReal);
-    if (!st.isFile()) return null;
-    const truncatedDisplay = st.size > MAX_DISPLAY_BYTES;
-    const fd = openSync(targetReal, 'r');
-    let content = '';
-    try {
-      const len = Math.min(st.size, MAX_DISPLAY_BYTES);
-      const buf = Buffer.allocUnsafe(len);
-      const bytesRead = readSync(fd, buf, 0, len, 0);
-      content = buf.toString('utf-8', 0, bytesRead);
-    } finally {
-      closeSync(fd);
-    }
-    return {
-      found: true,
-      path: matched.path,
-      label: matched.label,
-      scope: matched.scope,
-      uri: matched.uri,
-      bytes: st.size,
-      estTokens: matched.estTokens,
-      content,
-      truncatedDisplay,
-    };
-  } catch {
-    return null;
-  }
+  const parsedRoot = parseCache.get(resolved.path)?.snapshot.summary.workspaceRoot;
+  return peekWorkspaceRootFromResolved(convId, resolved, parsedRoot);
 }
 
 interface InternalStep {
@@ -2301,72 +1608,6 @@ export function analyzeConversation(
   return snapshot;
 }
 
-function truncateString(str: unknown, maxBytes: number): { value: unknown; truncated: boolean } {
-  if (typeof str !== 'string') return { value: str, truncated: false };
-  if (str.length <= maxBytes) return { value: str, truncated: false };
-  return {
-    value: `${str.slice(0, maxBytes)}\n\n... [Truncated at ${maxBytes} chars for display; full file on disk]`,
-    truncated: true,
-  };
-}
-
-export function readStepDetail(
-  transcriptPath: string,
-  offsetEntry: OffsetEntry,
-  maxDisplayBytes = MAX_DISPLAY_BYTES,
-): { step: StepDetailResponse['step']; truncatedDisplay: boolean } | null {
-  if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
-  let fd: number | undefined;
-  try {
-    fd = openSync(transcriptPath, 'r');
-    const buf = Buffer.allocUnsafe(offsetEntry.length);
-    const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
-    const slice = buf.subarray(0, bytesRead).toString('utf-8');
-    const step = JSON.parse(slice) as Record<string, unknown>;
-    let truncatedDisplay = false;
-
-    for (const field of ['content', 'thinking', 'error']) {
-      if (typeof step[field] === 'string') {
-        const res = truncateString(step[field], maxDisplayBytes);
-        step[field] = res.value;
-        if (res.truncated) truncatedDisplay = true;
-      }
-    }
-    if (Array.isArray(step.tool_calls)) {
-      step.tool_calls = step.tool_calls.map((tc) => {
-        if (!tc || typeof tc !== 'object') return tc;
-        const copy = { ...(tc as Record<string, unknown>) };
-        if (copy.args && typeof copy.args === 'object') {
-          const nextArgs: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(copy.args as Record<string, unknown>)) {
-            const unq = typeof v === 'string' ? unquote(v) : v;
-            if (typeof unq === 'string') {
-              const res = truncateString(unq, maxDisplayBytes);
-              nextArgs[k] = res.value;
-              if (res.truncated) truncatedDisplay = true;
-            } else {
-              nextArgs[k] = unq;
-            }
-          }
-          copy.args = nextArgs;
-        }
-        return copy;
-      });
-    }
-    return { step: step as StepDetailResponse['step'], truncatedDisplay };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
 export function loadStepDetail(appData: string, convId: string, stepIndex: number): StepDetailResponse | null {
   const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
   if (!snap) return null;
@@ -2387,82 +1628,4 @@ export function loadStepDetail(appData: string, convId: string, stepIndex: numbe
     matchedTool: cached.matchedToolByStep.get(stepIndex) || null,
     truncatedDisplay: detail.truncatedDisplay,
   };
-}
-
-export function peekConversationPromptSnippet(appData: string, convId: string): string {
-  const resolved = resolveTranscriptPath(appData, convId);
-  if (!resolved) return '';
-  let fd: number | undefined;
-  try {
-    fd = openSync(resolved.path, 'r');
-    const buf = Buffer.allocUnsafe(8192);
-    const bytesRead = readSync(fd, buf, 0, 8192, 0);
-    const text = buf.subarray(0, bytesRead).toString('utf-8');
-    const firstNl = text.indexOf('\n');
-    const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
-    const obj = JSON.parse(firstLine) as { type?: string; content?: string };
-    if (obj?.type === 'USER_INPUT') {
-      return extractUserPreview(obj.content);
-    }
-    return '';
-  } catch {
-    return '';
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-export interface DiscoveredConversation {
-  id: string;
-  appData: string;
-  mtime: number;
-  size: number;
-}
-
-const RECENT_DIR_CACHE_TTL_MS = 6_000;
-let recentDirCache: { key: string; fetchedAt: number; entries: DiscoveredConversation[] } | null = null;
-
-export function invalidateConversationDirCache(): void {
-  recentDirCache = null;
-}
-
-export function listRecentConversations(appDataDirs: readonly string[], limit = 25): DiscoveredConversation[] {
-  const key = appDataDirs.join('|');
-  const now = Date.now();
-  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
-    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
-  }
-
-  const entries: DiscoveredConversation[] = [];
-  const seen = new Set<string>();
-  for (const appData of appDataDirs) {
-    const brainDir = join(appData, 'brain');
-    let ids: string[] = [];
-    try {
-      ids = readdirSync(brainDir);
-    } catch {
-      continue;
-    }
-    for (const id of ids) {
-      if (seen.has(id) || !ID_RE.test(id)) continue;
-      const resolved = resolveTranscriptPath(appData, id);
-      if (!resolved) continue;
-      seen.add(id);
-      entries.push({
-        id,
-        appData,
-        mtime: resolved.stat.mtime,
-        size: resolved.stat.size,
-      });
-    }
-  }
-  entries.sort((a, b) => b.mtime - a.mtime);
-  recentDirCache = { key, fetchedAt: now, entries };
-  return limit > 0 ? entries.slice(0, limit) : entries;
 }

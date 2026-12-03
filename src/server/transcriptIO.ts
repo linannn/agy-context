@@ -1,0 +1,465 @@
+import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import type { StepDetailResponse } from '../shared/types.ts';
+import { defaultCompactionThreshold } from '../shared/categories.ts';
+import { ID_RE } from './conversationService.ts';
+
+export const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+export const MAX_DISPLAY_BYTES = 512 * 1024;
+
+export interface OffsetEntry {
+  stepIndex: number;
+  lineIndex: number;
+  start: number;
+  length: number;
+}
+
+export interface RawStepRecord {
+  obj: Record<string, unknown>;
+  offsetEntry: OffsetEntry;
+}
+
+export interface NormalizedToolCall {
+  name: string;
+  args: Record<string, unknown>;
+  label: string;
+}
+
+export interface DiscoveredConversation {
+  id: string;
+  appData: string;
+  mtime: number;
+  size: number;
+}
+
+export interface ResolvedTranscriptPath {
+  path: string;
+  sourceFile: string;
+  stat: { size: number; mtime: number; ino: number };
+}
+
+const observedCompactionByModel = new Map<string, Map<string, number>>();
+
+export function recordCompactionObservation(
+  model: string,
+  sampleKey: string,
+  beforeTokens: number,
+  contextWindow: number,
+): void {
+  const m = String(model || '').trim().toLowerCase();
+  if (!m || !Number.isFinite(beforeTokens) || beforeTokens <= 0) return;
+  // Filter out manual early /compact triggers (<40% of model window) so only auto-compaction thresholds calibrate
+  const minAuto = Math.floor(contextWindow * 0.4);
+  if (beforeTokens < minAuto || beforeTokens > contextWindow) return;
+  let bucket = observedCompactionByModel.get(m);
+  if (!bucket) {
+    bucket = new Map();
+    observedCompactionByModel.set(m, bucket);
+  }
+  bucket.set(sampleKey, beforeTokens);
+  if (bucket.size > 40) {
+    const oldest = bucket.keys().next().value;
+    if (oldest !== undefined) bucket.delete(oldest);
+  }
+}
+
+export function resolveCompactionThreshold(
+  model: string,
+  contextWindow: number,
+  maxOutputTokens: number,
+): { threshold: number; source: 'observed' | 'estimated'; samples: number } {
+  const m = String(model || '').trim().toLowerCase();
+  const bucket = m ? observedCompactionByModel.get(m) : undefined;
+  if (bucket && bucket.size > 0) {
+    const vals = [...bucket.values()].sort((a, b) => a - b);
+    const mid = Math.floor(vals.length / 2);
+    const median = vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+    return {
+      threshold: Math.max(10_000, Math.round(median / 1000) * 1000),
+      source: 'observed',
+      samples: vals.length,
+    };
+  }
+  return {
+    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
+    source: 'estimated',
+    samples: 0,
+  };
+}
+
+export function statOf(path: string): { size: number; mtime: number; ino: number } {
+  try {
+    const st = statSync(path);
+    return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
+  } catch {
+    return { size: -1, mtime: 0, ino: 0 };
+  }
+}
+
+export function resolveTranscriptPath(appData: string, convId: string): ResolvedTranscriptPath | null {
+  if (!appData || !convId || !ID_RE.test(convId)) return null;
+  const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  const compactPath = join(logsDir, 'transcript.jsonl');
+  const fullStat = statOf(fullPath);
+  if (fullStat.size >= 0) {
+    return { path: fullPath, sourceFile: 'transcript_full.jsonl', stat: fullStat };
+  }
+  const compactStat = statOf(compactPath);
+  if (compactStat.size >= 0) {
+    return { path: compactPath, sourceFile: 'transcript.jsonl', stat: compactStat };
+  }
+  return null;
+}
+
+export function unquote(val: unknown): string {
+  if (val == null) return '';
+  if (typeof val !== 'string') {
+    if (typeof val === 'object') return JSON.stringify(val);
+    return String(val);
+  }
+  const s = val.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s);
+      return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+export function oneLine(s: unknown, maxLen = 110): string {
+  const out = String(s || '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}…` : out;
+}
+
+export function estimateTextTokens(text: unknown): number {
+  if (!text || typeof text !== 'string') return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 0x7f) ascii++;
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii * 1.1);
+}
+
+export function distributeInteger(total: number, weights: readonly number[]): number[] {
+  const n = weights.length;
+  if (n === 0 || total <= 0) return new Array<number>(n).fill(0);
+  const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
+  const effective = sumW > 0 ? safeWeights : new Array<number>(n).fill(1);
+  if (sumW <= 0) sumW = n;
+
+  const floors = new Array<number>(n);
+  const remainders: Array<{ idx: number; frac: number }> = new Array(n);
+  let floorSum = 0;
+  for (let i = 0; i < n; i++) {
+    const exact = (total * effective[i]) / sumW;
+    const fl = Math.floor(exact);
+    floors[i] = fl;
+    floorSum += fl;
+    remainders[i] = { idx: i, frac: exact - fl };
+  }
+  const rem = total - floorSum;
+  remainders.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
+  for (let k = 0; k < rem && k < n; k++) {
+    floors[remainders[k].idx] += 1;
+  }
+  return floors;
+}
+
+export function inferContextWindow(model: string): {
+  contextWindow: number;
+  maxOutputTokens: number;
+  windowSource: 'mapped' | 'default';
+} {
+  const m = String(model || '').toLowerCase();
+  if (!m) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'default' };
+  if (m.includes('claude')) return { contextWindow: 200_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
+  if (m.includes('gpt-4.1') || m.includes('gpt-5')) {
+    return { contextWindow: 1_000_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
+  }
+  if (m.includes('gpt-4') || m.includes('o1') || m.includes('o3') || m.includes('o4')) {
+    return { contextWindow: 200_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
+  }
+  if (m.includes('gemini')) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'mapped' };
+  return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'default' };
+}
+
+export function shortModelName(model: string): string {
+  const raw = String(model || '').trim();
+  if (!raw) return 'Unknown';
+  const low = raw.toLowerCase();
+  if (low === 'gemini-flash-worker-agy') return 'Flash Worker';
+  const orchMatch = low.match(/^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/);
+  if (orchMatch) {
+    return orchMatch[1]
+      ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}`
+      : 'Pro Orchestrator';
+  }
+  const gemMatch = low.match(/^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|lite))?$/);
+  if (gemMatch) {
+    const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
+    return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
+  }
+  return raw;
+}
+
+export function parseToolCalls(raw: unknown): Array<{ name?: string; args?: unknown }> {
+  if (Array.isArray(raw)) return raw as Array<{ name?: string; args?: unknown }>;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export function normalizeArgs(rawArgs: unknown): Record<string, unknown> {
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+        try {
+          out[k] = JSON.parse(trimmed);
+          continue;
+        } catch {
+          // fall through
+        }
+      }
+      out[k] = unquote(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function describeToolCall(tc: { name?: string; args?: unknown }): string {
+  const name = tc?.name || '';
+  if (!name) return '';
+  const args = normalizeArgs(tc.args);
+
+  if (name === 'read_file' || name === 'view_file' || name === 'edit_file' || name === 'write_file') {
+    const filePath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || '');
+    if (filePath) return `${name} ${basename(filePath)}`;
+  }
+  if (name === 'run_command') {
+    const summary = args.toolSummary || args.toolAction;
+    if (summary) return `run_command ${oneLine(summary, 52)}`;
+    if (args.CommandLine) return `run_command ${oneLine(args.CommandLine, 48)}`;
+  }
+  if (name === 'call_mcp_tool') {
+    const srv = String(args.ServerName || '');
+    const tool = String(args.ToolName || '');
+    if (srv || tool) return `call_mcp_tool ${srv}${srv && tool ? '/' : ''}${tool}`;
+  }
+  if (name === 'invoke_subagent') {
+    const label = String(args.Role || args.TypeName || '');
+    if (label) return `invoke_subagent ${oneLine(label, 48)}`;
+  }
+  if (name === 'update_focus' && args.focus) {
+    return `update_focus ${oneLine(args.focus, 52)}`;
+  }
+  if (name === 'search_web' && args.query) {
+    return `search_web ${oneLine(args.query, 48)}`;
+  }
+  if (name === 'search_marketplace' && args.queries) {
+    return `search_marketplace ${oneLine(Array.isArray(args.queries) ? args.queries.join(', ') : args.queries, 48)}`;
+  }
+  const fallbackSummary = args.toolSummary || args.toolAction;
+  if (fallbackSummary) return `${name} ${oneLine(fallbackSummary, 48)}`;
+  return name;
+}
+
+export function extractUserPreview(content: unknown): string {
+  const text = String(content || '');
+  const m = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  const core = m ? m[1] : text;
+  return oneLine(core, 240);
+}
+
+export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[]; offsets: OffsetEntry[] } {
+  const rawSteps: RawStepRecord[] = [];
+  const offsets: OffsetEntry[] = [];
+  let pos = 0;
+  let lineIndex = 0;
+
+  while (pos < buf.length) {
+    let nl = buf.indexOf(0x0a, pos);
+    if (nl === -1) nl = buf.length;
+    let end = nl;
+    if (end > pos && buf[end - 1] === 0x0d) end--;
+
+    if (end > pos) {
+      const slice = buf.subarray(pos, end).toString('utf-8');
+      if (slice.trim()) {
+        try {
+          const obj = JSON.parse(slice);
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            const rec = obj as Record<string, unknown>;
+            const stepIndex = Number.isFinite(rec.step_index) ? Math.floor(Number(rec.step_index)) : lineIndex;
+            const offsetEntry: OffsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
+            rawSteps.push({ obj: rec, offsetEntry });
+            offsets.push(offsetEntry);
+          }
+        } catch {
+          // Safely ignore torn/corrupt JSONL line.
+        }
+      }
+    }
+    lineIndex++;
+    pos = nl + 1;
+  }
+  return { rawSteps, offsets };
+}
+
+function truncateString(str: unknown, maxBytes: number): { value: unknown; truncated: boolean } {
+  if (typeof str !== 'string') return { value: str, truncated: false };
+  if (str.length <= maxBytes) return { value: str, truncated: false };
+  return {
+    value: `${str.slice(0, maxBytes)}\n\n... [Truncated at ${maxBytes} chars for display; full file on disk]`,
+    truncated: true,
+  };
+}
+
+export function readStepDetail(
+  transcriptPath: string,
+  offsetEntry: OffsetEntry,
+  maxDisplayBytes = MAX_DISPLAY_BYTES,
+): { step: StepDetailResponse['step']; truncatedDisplay: boolean } | null {
+  if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
+  let fd: number | undefined;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const buf = Buffer.allocUnsafe(offsetEntry.length);
+    const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
+    const slice = buf.subarray(0, bytesRead).toString('utf-8');
+    const step = JSON.parse(slice) as Record<string, unknown>;
+    let truncatedDisplay = false;
+
+    for (const field of ['content', 'thinking', 'error']) {
+      if (typeof step[field] === 'string') {
+        const res = truncateString(step[field], maxDisplayBytes);
+        step[field] = res.value;
+        if (res.truncated) truncatedDisplay = true;
+      }
+    }
+    if (Array.isArray(step.tool_calls)) {
+      step.tool_calls = step.tool_calls.map((tc) => {
+        if (!tc || typeof tc !== 'object') return tc;
+        const copy = { ...(tc as Record<string, unknown>) };
+        if (copy.args && typeof copy.args === 'object') {
+          const nextArgs: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(copy.args as Record<string, unknown>)) {
+            const unq = typeof v === 'string' ? unquote(v) : v;
+            if (typeof unq === 'string') {
+              const res = truncateString(unq, maxDisplayBytes);
+              nextArgs[k] = res.value;
+              if (res.truncated) truncatedDisplay = true;
+            } else {
+              nextArgs[k] = unq;
+            }
+          }
+          copy.args = nextArgs;
+        }
+        return copy;
+      });
+    }
+    return { step: step as StepDetailResponse['step'], truncatedDisplay };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function peekConversationPromptSnippet(appData: string, convId: string): string {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return '';
+  let fd: number | undefined;
+  try {
+    fd = openSync(resolved.path, 'r');
+    const buf = Buffer.allocUnsafe(8192);
+    const bytesRead = readSync(fd, buf, 0, 8192, 0);
+    const text = buf.subarray(0, bytesRead).toString('utf-8');
+    const firstNl = text.indexOf('\n');
+    const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
+    const obj = JSON.parse(firstLine) as { type?: string; content?: string };
+    if (obj?.type === 'USER_INPUT') {
+      return extractUserPreview(obj.content);
+    }
+    return '';
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+const RECENT_DIR_CACHE_TTL_MS = 6_000;
+let recentDirCache: { key: string; fetchedAt: number; entries: DiscoveredConversation[] } | null = null;
+
+export function invalidateConversationDirCache(): void {
+  recentDirCache = null;
+}
+
+export function listRecentConversations(appDataDirs: readonly string[], limit = 25): DiscoveredConversation[] {
+  const key = appDataDirs.join('|');
+  const now = Date.now();
+  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
+    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
+  }
+
+  const entries: DiscoveredConversation[] = [];
+  const seen = new Set<string>();
+  for (const appData of appDataDirs) {
+    const brainDir = join(appData, 'brain');
+    let ids: string[] = [];
+    try {
+      ids = readdirSync(brainDir);
+    } catch {
+      continue;
+    }
+    for (const id of ids) {
+      if (seen.has(id) || !ID_RE.test(id)) continue;
+      const resolved = resolveTranscriptPath(appData, id);
+      if (!resolved) continue;
+      seen.add(id);
+      entries.push({
+        id,
+        appData,
+        mtime: resolved.stat.mtime,
+        size: resolved.stat.size,
+      });
+    }
+  }
+  entries.sort((a, b) => b.mtime - a.mtime);
+  recentDirCache = { key, fetchedAt: now, entries };
+  return limit > 0 ? entries.slice(0, limit) : entries;
+}

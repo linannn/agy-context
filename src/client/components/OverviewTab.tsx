@@ -1,10 +1,12 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import type { ContextCategory, RuleScope, SessionSnapshot } from '../../shared/types.ts';
+import type { ContextCategory, SessionSnapshot } from '../../shared/types.ts';
 import { CATS, defaultCompactionThreshold, pressureColorOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
-import { openHostConversation, openWorkspaceFile } from '../api.ts';
+import { OverviewResourcesCard, SCOPE_LABEL } from './OverviewResourcesCard.tsx';
 import { Donut, SliceList } from './Primitives.tsx';
+
+export { SCOPE_LABEL };
 
 const DISMISSED_ALERTS_KEY = 'agy-context-dismissed-alerts-v1';
 
@@ -71,12 +73,6 @@ const BUCKET_TAG: Record<OverviewBucketKey, string> = {
   tool: '归因',
 };
 
-export const SCOPE_LABEL: Record<RuleScope, string> = {
-  global: '全局',
-  plugin: '插件',
-  workspace: '项目',
-};
-
 const RULES_COLOR = 'var(--cat-rules)';
 const MODEL_PALETTE = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ec4899'];
 
@@ -120,7 +116,6 @@ export function OverviewTab(props: {
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
   const [breakdownOpen, setBreakdownOpen] = useState(true);
   const [modelsOpen, setModelsOpen] = useState(true);
-  const [resourcesOpen, setResourcesOpen] = useState(false);
 
   useEffect(() => {
     setGridOpenConvId((prev) => (prev === snap.conversationId ? prev : null));
@@ -256,56 +251,6 @@ export function OverviewTab(props: {
 
   const gridOpen = gridOpenConvId === snap.conversationId;
   const hoveredPart = hoverCat ? parts.find((p) => p.key === hoverCat && p.value > 0) || null : null;
-
-  const activeFiles = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        path: string;
-        name: string;
-        uri: string | null;
-        reads: number;
-        writes: number;
-        searches: number;
-        added: number;
-        removed: number;
-        tokens: number;
-        lastSeq: number;
-      }
-    >();
-    for (const op of snap.fileOps) {
-      if (!op.inActiveWindow) continue;
-      const key = op.path || op.name;
-      const cur = map.get(key) || {
-        path: op.path,
-        name: op.name,
-        uri: op.uri,
-        reads: 0,
-        writes: 0,
-        searches: 0,
-        added: 0,
-        removed: 0,
-        tokens: 0,
-        lastSeq: op.seq,
-      };
-      if (op.kind === 'read' || op.kind === 'image') cur.reads += 1;
-      else if (op.kind === 'write') cur.writes += 1;
-      else if (op.kind === 'search') cur.searches += 1;
-      cur.added += op.added;
-      cur.removed += op.removed;
-      cur.tokens += op.tokens;
-      cur.lastSeq = Math.max(cur.lastSeq, op.seq);
-      if (!cur.uri && op.uri) cur.uri = op.uri;
-      map.set(key, cur);
-    }
-    return [...map.values()].sort((a, b) => b.tokens - a.tokens || b.reads + b.writes - (a.reads + a.writes));
-  }, [snap.fileOps]);
-
-  const activeCommands = useMemo(() => {
-    const list = snap.commands.filter((cmd) => cmd.inActiveWindow);
-    const failed = list.filter((cmd) => cmd.status === 'failed');
-    return { total: list.length, failedCount: failed.length, failed, recent: [...list].reverse().slice(0, 6) };
-  }, [snap.commands]);
 
   const cumHitRate = s.sessionCacheHitRate ?? 0;
   const cumHit = (cumHitRate * 100).toFixed(1);
@@ -812,271 +757,14 @@ export function OverviewTab(props: {
       ) : null}
 
       {/* 6. Active Window Tracked Resources (Reordered: Rules -> Skills -> Checkpoints -> MCP -> Subagents -> Commands -> Files) */}
-      <section className="ci-card">
-        <button
-          type="button"
-          className="ci-fold-head"
-          aria-expanded={resourcesOpen}
-          onClick={() => setResourcesOpen((v) => !v)}
-        >
-          <span className={`ci-chevron ${resourcesOpen ? 'open' : ''}`}>▸</span>
-          <h2 className="ci-card-title">活跃窗口资源追踪</h2>
-          <span className="spacer" />
-          <span className="ci-card-sub">
-            {rulesList.length} 规则 · {snap.skillTally.length} Skills · {activeCommands.total} 命令 · {activeFiles.length} 文件
-          </span>
-        </button>
-
-        {resourcesOpen ? (
-          <div className="ci-resources-body">
-            {/* 1. Rules (highest structural impact) */}
-            {rulesList.length > 0 ? (
-              <details className="ci-sub-details" open>
-                <summary>
-                  <span>本地规则 Rules ({rulesList.length})</span>
-                  <span className="ci-card-sub" title={`估算合计 ${fmtNum(localRef?.rulesEstTokens)} tokens`}>
-                    ~{fmtCompact(localRef?.rulesEstTokens)}
-                  </span>
-                </summary>
-                <div className="ci-res-list">
-                  {rulesList.map((r) => (
-                    <button
-                      key={r.path}
-                      type="button"
-                      className="ci-res-item clickable"
-                      title={`点击在「检视」中查看规则全文 (${fmtNum(r.estTokens)} tok)`}
-                      onClick={() => onJumpRule(r.path)}
-                    >
-                      <div className="ci-res-main">
-                        <span className="ci-res-title">
-                          <span className={`ci-scope-tag ${r.scope}`}>{SCOPE_LABEL[r.scope]}</span> {r.label}
-                        </span>
-                        <span className="ci-res-path">{r.path}</span>
-                      </div>
-                      <div className="ci-res-meta">~{fmtCompact(r.estTokens)}</div>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {/* 2. Loaded Skills */}
-            {snap.skillTally.length > 0 ? (
-              <details className="ci-sub-details">
-                <summary>
-                  <span>已加载 Skills ({snap.skillTally.length})</span>
-                  <span className="ci-card-sub">
-                    {fmtCompact(snap.skillTally.reduce((a, b) => a + b.tokens, 0))}
-                  </span>
-                </summary>
-                <div className="ci-res-list">
-                  {snap.skillTally.map((sk) => (
-                    <button
-                      key={sk.name}
-                      type="button"
-                      className="ci-res-item clickable"
-                      onClick={() => onJumpCategory('skill')}
-                    >
-                      <div className="ci-res-main">
-                        <span className="ci-res-title">{sk.name}</span>
-                        {sk.path ? <span className="ci-res-path">{sk.path}</span> : null}
-                      </div>
-                      <div className="ci-res-meta">
-                        {sk.count} 次 · {fmtCompact(sk.tokens)}
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {/* 3. Compaction Checkpoints */}
-            {snap.checkpoints.length > 0 ? (
-              <details className="ci-sub-details">
-                <summary>
-                  <span>压缩记录 Checkpoints ({snap.checkpoints.length})</span>
-                  <span className="ci-card-sub">点击查看摘要</span>
-                </summary>
-                <div className="ci-res-list">
-                  {snap.checkpoints.map((cp) => (
-                    <button
-                      key={cp.stepIndex}
-                      type="button"
-                      className="ci-res-item clickable"
-                      onClick={() => onJumpStep(cp.stepIndex)}
-                    >
-                      <div className="ci-res-main">
-                        <span className="ci-res-title">
-                          Step #{cp.stepIndex} · {fmtCompact(cp.beforeTokens)} →{' '}
-                          {cp.afterTokens ? fmtCompact(cp.afterTokens) : '—'}
-                        </span>
-                        <span className="ci-res-path">{cp.preview}</span>
-                      </div>
-                      <div className="ci-res-meta">{cp.savedTokens ? `省 ${fmtCompact(cp.savedTokens)}` : ''}</div>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {/* 4. MCP Tools */}
-            {snap.mcpTally.length > 0 ? (
-              <details className="ci-sub-details">
-                <summary>
-                  <span>MCP 调用 ({snap.mcpTally.length})</span>
-                  <span className="ci-card-sub">
-                    {fmtCompact(snap.mcpTally.reduce((a, b) => a + b.tokens, 0))}
-                  </span>
-                </summary>
-                <div className="ci-res-list">
-                  {snap.mcpTally.map((m) => (
-                    <div key={m.name} className="ci-res-item">
-                      <div className="ci-res-main">
-                        <span className="ci-res-title mono">{m.name}</span>
-                      </div>
-                      <div className="ci-res-meta">
-                        {m.count} 次{m.errors ? ` (${m.errors} 错)` : ''} · {fmtCompact(m.tokens)}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {/* 5. Subagents */}
-            {snap.subagents.length > 0 ? (
-              <details className="ci-sub-details">
-                <summary>
-                  <span>Subagents ({snap.subagents.length})</span>
-                  <span
-                    className="ci-link-btn"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onOpenFleet();
-                    }}
-                  >
-                    多代理拓扑 →
-                  </span>
-                </summary>
-                <div className="ci-res-list">
-                  {snap.subagents.map((sub) => (
-                    <button
-                      key={`${sub.stepIndex}-${sub.conversationId}`}
-                      type="button"
-                      className={`ci-res-item ${sub.conversationId ? 'clickable' : ''}`}
-                      onClick={() => {
-                        if (sub.conversationId && !openHostConversation(sub.conversationId)) {
-                          onToast('跳转会话需在 Antigravity 桌面端中运行');
-                        }
-                      }}
-                    >
-                      <div className="ci-res-main">
-                        <span className="ci-res-title">
-                          {sub.role} ({sub.model})
-                        </span>
-                        <span className="ci-res-path">{sub.conversationId || '未解析到 ID'}</span>
-                      </div>
-                      <div className="ci-res-meta">{fmtCompact(sub.tokens)}</div>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {/* 6. Commands */}
-            {activeCommands.total > 0 ? (
-              <details className="ci-sub-details" open={activeCommands.failedCount > 0}>
-                <summary>
-                  <span>
-                    命令执行 ({activeCommands.total}
-                    {activeCommands.failedCount > 0 ? ` · ${activeCommands.failedCount} 失败` : ''})
-                  </span>
-                  <span className="ci-card-sub">状态 / 耗时 / 归因</span>
-                </summary>
-                <div className="ci-res-list">
-                  {(activeCommands.failed.length > 0
-                    ? activeCommands.failed.slice(0, 3)
-                    : activeCommands.recent.slice(0, 5)
-                  ).map((cmd) => (
-                    <button
-                      key={`${cmd.seq}-${cmd.firstLine}`}
-                      type="button"
-                      className={`ci-res-item clickable ${cmd.status === 'failed' ? 'err' : ''}`}
-                      onClick={() => onJumpStep(cmd.seq)}
-                    >
-                      <div className="ci-res-main">
-                        <span className="ci-res-title mono">{cmd.firstLine}</span>
-                        <span className="ci-res-path">
-                          Step #{cmd.seq} · {cmd.program}
-                          {cmd.summary ? ` · ${cmd.summary}` : ''}
-                        </span>
-                      </div>
-                      <div className="ci-res-meta">
-                        {cmd.status === 'failed' ? (
-                          <span className="ci-diff-del">exit {cmd.exitCode ?? '?'}</span>
-                        ) : null}
-                        <span>
-                          {cmd.durationMs > 0 ? `${fmtDuration(cmd.durationMs)} · ` : ''}
-                          {fmtCompact(cmd.tokens)}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {/* 7. Read/Write Files (least structural -> placed at the bottom & collapsed by default) */}
-            {activeFiles.length > 0 ? (
-              <details className="ci-sub-details">
-                <summary>
-                  <span>读写文件 ({activeFiles.length})</span>
-                  <span className="ci-card-sub">操作 / Diff / 归因</span>
-                </summary>
-                <div className="ci-res-list">
-                  {activeFiles.slice(0, 12).map((f) => (
-                    <button
-                      key={f.path || f.name}
-                      type="button"
-                      className="ci-res-item clickable"
-                      title={f.uri ? `点击在 Antigravity 打开 ${f.path}` : `点击定位 Step #${f.lastSeq}`}
-                      onClick={() => {
-                        if (f.uri && openWorkspaceFile(f.uri)) return;
-                        if (f.uri) onToast('打开文件需在 Antigravity 桌面端中运行');
-                        onJumpStep(f.lastSeq);
-                      }}
-                    >
-                      <div className="ci-res-main">
-                        <span className="ci-res-title">{f.name}</span>
-                        <span className="ci-res-path">{f.path}</span>
-                      </div>
-                      <div className="ci-res-meta">
-                        {f.added > 0 ? <span className="ci-diff-add">+{f.added}</span> : null}
-                        {f.removed > 0 ? <span className="ci-diff-del">-{f.removed}</span> : null}
-                        <span>
-                          {f.reads ? `读${f.reads}` : ''}
-                          {f.writes ? ` 改${f.writes}` : ''}
-                          {f.searches ? ` 搜${f.searches}` : ''} · {fmtCompact(f.tokens)}
-                        </span>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-
-            {rulesList.length === 0 &&
-            activeFiles.length === 0 &&
-            snap.skillTally.length === 0 &&
-            activeCommands.total === 0 &&
-            snap.mcpTally.length === 0 &&
-            snap.subagents.length === 0 &&
-            snap.checkpoints.length === 0 ? (
-              <div className="ci-card-sub">当前活跃窗口内尚未记录规则、Skill、命令、MCP 或文件调用。</div>
-            ) : null}
-          </div>
-        ) : null}
-      </section>
+      <OverviewResourcesCard
+        snap={snap}
+        onJumpStep={onJumpStep}
+        onJumpCategory={onJumpCategory}
+        onJumpRule={onJumpRule}
+        onOpenFleet={onOpenFleet}
+        onToast={onToast}
+      />
     </div>
   );
 }

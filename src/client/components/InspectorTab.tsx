@@ -2,15 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ContextCategory,
   LocalConfigRule,
-  RuleDetailResponse,
   SessionSnapshot,
-  StepDetailResponse,
   SurfaceNode,
 } from '../../shared/types.ts';
 import { computeStepDelta } from '../../shared/assemble.ts';
 import { CATS } from '../../shared/categories.ts';
-import { fmtCompact, fmtNum, fmtSigned, fmtTime } from '../../shared/format.ts';
+import { fmtCompact, fmtNum, fmtTime } from '../../shared/format.ts';
 import { fetchRuleDetail, fetchStepDetail, openWorkspaceFile } from '../api.ts';
+import { InspectorDeltaPicker } from './InspectorDeltaPicker.tsx';
+import {
+  copyToClipboard,
+  RuleDetailPanel,
+  StepDetailPanel,
+  type LoadedDetail,
+  type LoadedRuleDetail,
+} from './InspectorDetailPanels.tsx';
 import { SCOPE_LABEL } from './OverviewTab.tsx';
 
 const PAGE_SIZE = 100;
@@ -43,76 +49,6 @@ const PILLS: Array<{ key: InspectorFilterType; label: string }> = [
   { key: 'error', label: '错误' },
 ];
 
-interface LoadedDetail {
-  loading: boolean;
-  data?: StepDetailResponse;
-  error?: string;
-  renderMode: 'raw' | 'md';
-}
-
-interface LoadedRuleDetail {
-  loading: boolean;
-  data?: RuleDetailResponse;
-  error?: string;
-  renderMode: 'raw' | 'md';
-}
-
-function renderSimpleMarkdown(text: string): string {
-  const esc = (s: string) =>
-    s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
-  const lines = text.split('\n');
-  const out: string[] = [];
-  let inCode = false;
-  for (const rawLine of lines) {
-    if (rawLine.startsWith('```')) {
-      if (!inCode) {
-        out.push('<pre class="ci-md-code"><code>');
-        inCode = true;
-      } else {
-        out.push('</code></pre>');
-        inCode = false;
-      }
-      continue;
-    }
-    if (inCode) {
-      out.push(`${esc(rawLine)}\n`);
-      continue;
-    }
-    let line = esc(rawLine);
-    line = line.replace(/`([^`]+)`/g, '<code class="ci-md-inline">$1</code>');
-    line = line.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    if (/^###\s+/.test(rawLine)) out.push(`<h4>${line.replace(/^###\s+/, '')}</h4>`);
-    else if (/^##\s+/.test(rawLine)) out.push(`<h3>${line.replace(/^##\s+/, '')}</h3>`);
-    else if (/^#\s+/.test(rawLine)) out.push(`<h2>${line.replace(/^#\s+/, '')}</h2>`);
-    else if (/^\s*[-*]\s+/.test(rawLine)) out.push(`<div class="ci-md-li">• ${line.replace(/^\s*[-*]\s+/, '')}</div>`);
-    else if (line.trim() === '') out.push('<div class="ci-md-gap"></div>');
-    else out.push(`<p>${line}</p>`);
-  }
-  if (inCode) out.push('</code></pre>');
-  return out.join('');
-}
-
-async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.cssText = 'position:fixed;opacity:0';
-    document.body.appendChild(ta);
-    ta.select();
-    let ok = false;
-    try {
-      ok = document.execCommand('copy');
-    } catch {
-      ok = false;
-    }
-    ta.remove();
-    return ok;
-  }
-}
-
 export function InspectorTab(props: {
   snap: SessionSnapshot;
   jump: InspectorJump | null;
@@ -133,10 +69,6 @@ export function InspectorTab(props: {
   const [deltaMode, setDeltaMode] = useState(false);
   const [deltaTargetSeq, setDeltaTargetSeq] = useState<number | null>(null);
   const [deltaBaseKind, setDeltaBaseKind] = useState<'step' | 'turn'>('step');
-  const [deltaPickerOpen, setDeltaPickerOpen] = useState(false);
-  const [deltaPickerQuery, setDeltaPickerQuery] = useState('');
-  const [deltaPickerScope, setDeltaPickerScope] = useState<'active' | 'all'>('active');
-  const deltaPickerRef = useRef<HTMLDivElement | null>(null);
   const lastJumpNonceRef = useRef<number>(0);
 
   const rulesList = snap.localConfigRef?.rules || [];
@@ -147,28 +79,7 @@ export function InspectorTab(props: {
     setLimit(PAGE_SIZE);
     setDeltaMode(false);
     setDeltaTargetSeq(null);
-    setDeltaPickerOpen(false);
-    setDeltaPickerQuery('');
-    setDeltaPickerScope('active');
   }, [snap.conversationId]);
-
-  useEffect(() => {
-    if (!deltaPickerOpen) return;
-    const onDown = (ev: MouseEvent) => {
-      if (deltaPickerRef.current && !deltaPickerRef.current.contains(ev.target as Node)) {
-        setDeltaPickerOpen(false);
-      }
-    };
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setDeltaPickerOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [deltaPickerOpen]);
 
   const loadStep = useCallback(
     async (stepIndex: number, forceOpen = false) => {
@@ -378,23 +289,6 @@ export function InspectorTab(props: {
     };
   }, [deltaMode, deltaTargetSeq, deltaBaseKind, snap.nodes, snap.requests, snap.current]);
 
-  const hasHistoricalReqs = useMemo(
-    () => snap.requests.some((r) => !r.inActiveWindow),
-    [snap.requests],
-  );
-
-  const pickerRequests = useMemo(() => {
-    if (!deltaPickerOpen) return [];
-    const q = deltaPickerQuery.trim().toLowerCase().replace(/^#/, '');
-    const list = [...snap.requests].reverse();
-    return list.filter((r) => {
-      if (deltaPickerScope === 'active' && hasHistoricalReqs && !r.inActiveWindow) return false;
-      if (!q) return true;
-      const hay = `${r.globalStep} turn ${r.turn} ${r.shortModel} ${r.model}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }, [deltaPickerOpen, deltaPickerQuery, deltaPickerScope, hasHistoricalReqs, snap.requests]);
-
   const matchingRules = useMemo<LocalConfigRule[]>(() => {
     if (deltaMode) return [];
     const q = search.trim().toLowerCase();
@@ -505,7 +399,6 @@ export function InspectorTab(props: {
               setDeltaMode((v) => {
                 const next = !v;
                 if (next && filterType === 'rules') setFilterType('all');
-                if (!next) setDeltaPickerOpen(false);
                 return next;
               });
             }}
@@ -515,149 +408,19 @@ export function InspectorTab(props: {
         </div>
 
         {deltaMode && deltaInfo ? (
-          <div className="ci-delta-bar">
-            <div ref={deltaPickerRef} className="ci-stepper">
-              <button
-                type="button"
-                className="ci-step-nav"
-                aria-label="上一次模型请求"
-                title="切换到上一次模型请求"
-                disabled={deltaInfo.targetIdx <= 0}
-                onClick={() => {
-                  const prev = snap.requests[deltaInfo.targetIdx - 1];
-                  if (prev) setDeltaTargetSeq(prev.seq);
-                }}
-              >
-                ‹
-              </button>
-              <button
-                type="button"
-                className={`ci-step-pick-btn ${deltaPickerOpen ? 'open' : ''}`}
-                aria-expanded={deltaPickerOpen}
-                title="点击搜索或选择要对比的模型请求步"
-                onClick={() => {
-                  setDeltaPickerOpen((open) => {
-                    const next = !open;
-                    if (next) {
-                      setDeltaPickerQuery('');
-                      setDeltaPickerScope(deltaInfo.target.inActiveWindow ? 'active' : 'all');
-                    }
-                    return next;
-                  });
-                }}
-              >
-                <span>
-                  #{deltaInfo.target.globalStep} · Turn {deltaInfo.target.turn} · {fmtCompact(deltaInfo.target.total)}
-                </span>
-                <span aria-hidden="true">{deltaPickerOpen ? '▴' : '▾'}</span>
-              </button>
-              <button
-                type="button"
-                className="ci-step-nav"
-                aria-label="下一次模型请求"
-                title="切换到下一次模型请求"
-                disabled={deltaInfo.targetIdx >= snap.requests.length - 1}
-                onClick={() => {
-                  const nextReq = snap.requests[deltaInfo.targetIdx + 1];
-                  if (nextReq) setDeltaTargetSeq(nextReq.seq);
-                }}
-              >
-                ›
-              </button>
-
-              {deltaPickerOpen ? (
-                <div className="ci-step-pop" role="dialog" aria-label="选择目标请求步">
-                  <div className="ci-step-pop-head">
-                    <input
-                      type="search"
-                      className="ci-step-pop-input"
-                      placeholder="搜索 #步号、Turn、模型…"
-                      value={deltaPickerQuery}
-                      onChange={(e) => setDeltaPickerQuery(e.target.value)}
-                      autoFocus
-                    />
-                    {hasHistoricalReqs ? (
-                      <div className="ci-seg">
-                        <button
-                          type="button"
-                          className={`ci-seg-btn ${deltaPickerScope === 'active' ? 'on' : ''}`}
-                          onClick={() => setDeltaPickerScope('active')}
-                        >
-                          活跃
-                        </button>
-                        <button
-                          type="button"
-                          className={`ci-seg-btn ${deltaPickerScope === 'all' ? 'on' : ''}`}
-                          onClick={() => setDeltaPickerScope('all')}
-                        >
-                          全部
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                  <div className="ci-step-pop-list">
-                    {pickerRequests.length === 0 ? (
-                      <div className="ci-step-pop-empty">无匹配的请求步</div>
-                    ) : (
-                      pickerRequests.map((r) => {
-                        const isCur = r.seq === deltaInfo.target.seq;
-                        const isSpike = r.deltaTokens >= 25_000;
-                        return (
-                          <button
-                            key={r.seq}
-                            type="button"
-                            className={`ci-step-pop-row ${isCur ? 'on' : ''}`}
-                            onClick={() => {
-                              setDeltaTargetSeq(r.seq);
-                              setDeltaPickerOpen(false);
-                            }}
-                          >
-                            <span className="ci-step-pop-id">#{r.globalStep}</span>
-                            <span className="ci-step-pop-turn">Turn {r.turn}</span>
-                            {r.isPostCheckpoint ? <span className="ci-ev-tag violet">压缩后</span> : null}
-                            {isSpike ? <span className="ci-ev-tag warn">暴涨</span> : null}
-                            {!r.inActiveWindow ? <span className="ci-ev-hist">历史</span> : null}
-                            <span className="spacer" />
-                            <span className="ci-step-pop-delta">{fmtSigned(r.deltaTokens)}</span>
-                            <span className="ci-step-pop-tot">{fmtCompact(r.total)}</span>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-
-            <div className="ci-seg">
-              <button
-                type="button"
-                className={`ci-seg-btn ${deltaBaseKind === 'step' ? 'on' : ''}`}
-                title="对比紧邻的前一次模型请求，定位单次工具调用新增"
-                onClick={() => setDeltaBaseKind('step')}
-              >
-                较上次请求
-              </button>
-              <button
-                type="button"
-                className={`ci-seg-btn ${deltaBaseKind === 'turn' ? 'on' : ''}`}
-                title="对比上一轮用户对话末尾，查看本轮累计增量"
-                onClick={() => setDeltaBaseKind('turn')}
-              >
-                较上轮结束
-              </button>
-            </div>
-
-            <span className="ci-card-sub">
-              {deltaInfo.baseReq
-                ? `较 #${deltaInfo.baseReq.globalStep}`
-                : deltaBaseKind === 'turn' && deltaInfo.targetIdx > 0
-                  ? '首轮累计'
-                  : '首次请求'}{' '}
-              · +{deltaInfo.delta.addedSeqs.length} / -{deltaInfo.delta.removedSeqs.length} 步 · 净变{' '}
-              <strong>{fmtSigned(deltaInfo.delta.netTokens)}</strong>
-            </span>
-          </div>
+          <InspectorDeltaPicker
+            conversationId={snap.conversationId}
+            requests={snap.requests}
+            targetIdx={deltaInfo.targetIdx}
+            target={deltaInfo.target}
+            baseReq={deltaInfo.baseReq}
+            addedCount={deltaInfo.delta.addedSeqs.length}
+            removedCount={deltaInfo.delta.removedSeqs.length}
+            netTokens={deltaInfo.delta.netTokens}
+            deltaBaseKind={deltaBaseKind}
+            onSelectTarget={setDeltaTargetSeq}
+            onSelectBaseKind={setDeltaBaseKind}
+          />
         ) : null}
 
         <div className="ci-pill-group" role="group" aria-label="按类别过滤">
@@ -879,154 +642,6 @@ export function InspectorTab(props: {
             </div>
           ) : null}
         </>
-      ) : null}
-    </div>
-  );
-}
-
-function RuleDetailPanel(props: {
-  detail: LoadedRuleDetail;
-  onToggleMode: () => void;
-  onOpenIde: (uri: string) => void;
-  onCopy: (text: string) => void;
-}) {
-  const { detail, onToggleMode, onOpenIde, onCopy } = props;
-  if (detail.loading) {
-    return (
-      <div className="ci-step-detail">
-        <span className="ci-card-sub">正在读取规则文件…</span>
-      </div>
-    );
-  }
-  if (detail.error) {
-    return (
-      <div className="ci-step-detail">
-        <span className="ci-card-sub" style={{ color: 'var(--ci-error)' }}>
-          读取失败：{detail.error}
-        </span>
-      </div>
-    );
-  }
-  const d = detail.data;
-  if (!d) return null;
-
-  return (
-    <div className="ci-step-detail">
-      <div className="ci-detail-actions">
-        <span className="ci-card-sub">
-          {fmtCompact(d.content.length)} chars{d.truncatedDisplay ? ' · 已按 512KB 截断' : ''}
-        </span>
-        <div className="ci-seg-row">
-          {d.uri ? (
-            <button type="button" className="ci-ghost-btn" onClick={() => onOpenIde(d.uri!)}>
-              在 IDE 打开
-            </button>
-          ) : null}
-          <button type="button" className="ci-ghost-btn" onClick={onToggleMode}>
-            {detail.renderMode === 'raw' ? 'Markdown 视图' : '原文视图'}
-          </button>
-          <button type="button" className="ci-ghost-btn" onClick={() => onCopy(d.content)}>
-            复制内容
-          </button>
-        </div>
-      </div>
-
-      {detail.renderMode === 'md' ? (
-        <div className="ci-detail-md" dangerouslySetInnerHTML={{ __html: renderSimpleMarkdown(d.content) }} />
-      ) : (
-        <pre className="ci-detail-pre">{d.content}</pre>
-      )}
-    </div>
-  );
-}
-
-function StepDetailPanel(props: {
-  detail: LoadedDetail;
-  onToggleMode: () => void;
-  onCopy: (text: string) => void;
-}) {
-  const { detail, onToggleMode, onCopy } = props;
-  if (detail.loading) {
-    return (
-      <div className="ci-step-detail">
-        <span className="ci-card-sub">正在加载完整步骤内容…</span>
-      </div>
-    );
-  }
-  if (detail.error) {
-    return (
-      <div className="ci-step-detail">
-        <span className="ci-card-sub" style={{ color: 'var(--ci-error)' }}>
-          加载失败：{detail.error}
-        </span>
-      </div>
-    );
-  }
-  const d = detail.data;
-  if (!d) return null;
-  const raw = d.step || {};
-  const copyPayload = raw.content || raw.error || JSON.stringify(raw, null, 2);
-
-  return (
-    <div className="ci-step-detail">
-      <div className="ci-detail-actions">
-        <span className="ci-card-sub">{d.truncatedDisplay ? '已按 512KB 截断显示' : ''}</span>
-        <div className="ci-seg-row">
-          {raw.content ? (
-            <button type="button" className="ci-ghost-btn" onClick={onToggleMode}>
-              {detail.renderMode === 'raw' ? 'Markdown 视图' : '原文视图'}
-            </button>
-          ) : null}
-          <button type="button" className="ci-ghost-btn" onClick={() => onCopy(copyPayload)}>
-            复制内容
-          </button>
-        </div>
-      </div>
-
-      {d.matchedTool ? (
-        <div>
-          <div className="ci-label-sm">调用参数 ({d.matchedTool.name})</div>
-          <pre className="ci-detail-pre">{JSON.stringify(d.matchedTool.args || {}, null, 2)}</pre>
-        </div>
-      ) : null}
-
-      {raw.tool_calls && raw.tool_calls.length > 0 ? (
-        <div>
-          <div className="ci-label-sm">发起的工具调用 ({raw.tool_calls.length})</div>
-          <pre className="ci-detail-pre">{JSON.stringify(raw.tool_calls, null, 2)}</pre>
-        </div>
-      ) : null}
-
-      {raw.thinking ? (
-        <details className="ci-res-details">
-          <summary>展开 Thinking 过程 ({fmtCompact(raw.thinking.length)} chars)</summary>
-          <pre className="ci-detail-pre" style={{ marginTop: 6 }}>
-            {raw.thinking}
-          </pre>
-        </details>
-      ) : null}
-
-      {raw.error ? (
-        <div>
-          <div className="ci-label-sm" style={{ color: 'var(--ci-error)' }}>
-            Error
-          </div>
-          <pre className="ci-detail-pre">{raw.error}</pre>
-        </div>
-      ) : null}
-
-      {raw.content ? (
-        <div>
-          <div className="ci-label-sm">原文 Content ({fmtCompact(raw.content.length)} chars)</div>
-          {detail.renderMode === 'md' ? (
-            <div
-              className="ci-detail-md"
-              dangerouslySetInnerHTML={{ __html: renderSimpleMarkdown(raw.content) }}
-            />
-          ) : (
-            <pre className="ci-detail-pre">{raw.content}</pre>
-          )}
-        </div>
       ) : null}
     </div>
   );

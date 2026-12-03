@@ -1,6 +1,6 @@
 // src/server/main.ts
-import { readFileSync as readFileSync4 } from "node:fs";
-import { dirname as dirname4, join as join6 } from "node:path";
+import { readFileSync as readFileSync5 } from "node:fs";
+import { dirname as dirname4, join as join7 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
@@ -472,14 +472,11 @@ function getAllCachedConvMeta() {
 }
 
 // src/server/fleet.ts
-import { existsSync as existsSync3, readdirSync as readdirSync3, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
-import { join as join4 } from "node:path";
+import { existsSync as existsSync3, readdirSync as readdirSync4, readFileSync as readFileSync3, statSync as statSync4 } from "node:fs";
+import { join as join5 } from "node:path";
 
 // src/server/transcript.ts
-import { closeSync, existsSync as existsSync2, openSync, readdirSync as readdirSync2, readFileSync, readSync, realpathSync as realpathSync2, statSync as statSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { basename as basename3, dirname as dirname2, isAbsolute as isAbsolute2, join as join3 } from "node:path";
-import { pathToFileURL as pathToFileURL2 } from "node:url";
+import { readFileSync as readFileSync2 } from "node:fs";
 
 // src/server/commandParser.ts
 var BASH_WRAPPERS = /* @__PURE__ */ new Set([
@@ -875,15 +872,11 @@ function extractFileOps(input) {
   return out;
 }
 
-// src/server/transcript.ts
+// src/server/transcriptIO.ts
+import { closeSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync2 } from "node:fs";
+import { basename as basename3, join as join3 } from "node:path";
 var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-var SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
 var MAX_DISPLAY_BYTES = 512 * 1024;
-var CACHE_MAX_ENTRIES = 16;
-var LOCAL_CONFIG_TTL_MS = 3e4;
-var IDLE_GAP_MS = 12e4;
-var parseCache = /* @__PURE__ */ new Map();
-var localConfigCache = /* @__PURE__ */ new Map();
 var observedCompactionByModel = /* @__PURE__ */ new Map();
 function recordCompactionObservation(model, sampleKey, beforeTokens, contextWindow) {
   const m = String(model || "").trim().toLowerCase();
@@ -920,10 +913,6 @@ function resolveCompactionThreshold(model, contextWindow, maxOutputTokens) {
     samples: 0
   };
 }
-var skillCatalogCache = {
-  builtAt: 0,
-  data: /* @__PURE__ */ new Map()
-};
 function statOf(path) {
   try {
     const st = statSync2(path);
@@ -1135,6 +1124,157 @@ function parseTranscriptBuffer(buf) {
   }
   return { rawSteps, offsets };
 }
+function truncateString(str, maxBytes) {
+  if (typeof str !== "string") return { value: str, truncated: false };
+  if (str.length <= maxBytes) return { value: str, truncated: false };
+  return {
+    value: `${str.slice(0, maxBytes)}
+
+... [Truncated at ${maxBytes} chars for display; full file on disk]`,
+    truncated: true
+  };
+}
+function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPLAY_BYTES) {
+  if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
+  let fd;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const buf = Buffer.allocUnsafe(offsetEntry.length);
+    const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
+    const slice = buf.subarray(0, bytesRead).toString("utf-8");
+    const step = JSON.parse(slice);
+    let truncatedDisplay = false;
+    for (const field of ["content", "thinking", "error"]) {
+      if (typeof step[field] === "string") {
+        const res = truncateString(step[field], maxDisplayBytes);
+        step[field] = res.value;
+        if (res.truncated) truncatedDisplay = true;
+      }
+    }
+    if (Array.isArray(step.tool_calls)) {
+      step.tool_calls = step.tool_calls.map((tc) => {
+        if (!tc || typeof tc !== "object") return tc;
+        const copy = { ...tc };
+        if (copy.args && typeof copy.args === "object") {
+          const nextArgs = {};
+          for (const [k, v] of Object.entries(copy.args)) {
+            const unq = typeof v === "string" ? unquote(v) : v;
+            if (typeof unq === "string") {
+              const res = truncateString(unq, maxDisplayBytes);
+              nextArgs[k] = res.value;
+              if (res.truncated) truncatedDisplay = true;
+            } else {
+              nextArgs[k] = unq;
+            }
+          }
+          copy.args = nextArgs;
+        }
+        return copy;
+      });
+    }
+    return { step, truncatedDisplay };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function peekConversationPromptSnippet(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return "";
+  let fd;
+  try {
+    fd = openSync(resolved.path, "r");
+    const buf = Buffer.allocUnsafe(8192);
+    const bytesRead = readSync(fd, buf, 0, 8192, 0);
+    const text = buf.subarray(0, bytesRead).toString("utf-8");
+    const firstNl = text.indexOf("\n");
+    const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
+    const obj = JSON.parse(firstLine);
+    if (obj?.type === "USER_INPUT") {
+      return extractUserPreview(obj.content);
+    }
+    return "";
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+var RECENT_DIR_CACHE_TTL_MS = 6e3;
+var recentDirCache = null;
+function invalidateConversationDirCache() {
+  recentDirCache = null;
+}
+function listRecentConversations(appDataDirs, limit = 25) {
+  const key = appDataDirs.join("|");
+  const now = Date.now();
+  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
+    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
+  }
+  const entries = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const appData of appDataDirs) {
+    const brainDir = join3(appData, "brain");
+    let ids = [];
+    try {
+      ids = readdirSync2(brainDir);
+    } catch {
+      continue;
+    }
+    for (const id of ids) {
+      if (seen.has(id) || !ID_RE.test(id)) continue;
+      const resolved = resolveTranscriptPath(appData, id);
+      if (!resolved) continue;
+      seen.add(id);
+      entries.push({
+        id,
+        appData,
+        mtime: resolved.stat.mtime,
+        size: resolved.stat.size
+      });
+    }
+  }
+  entries.sort((a, b) => b.mtime - a.mtime);
+  recentDirCache = { key, fetchedAt: now, entries };
+  return limit > 0 ? entries.slice(0, limit) : entries;
+}
+
+// src/server/workspaceConfig.ts
+import { closeSync as closeSync2, existsSync as existsSync2, openSync as openSync2, readdirSync as readdirSync3, readFileSync, readSync as readSync2, realpathSync as realpathSync2, statSync as statSync3 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename4, dirname as dirname2, isAbsolute as isAbsolute2, join as join4 } from "node:path";
+import { pathToFileURL as pathToFileURL2 } from "node:url";
+var LOCAL_CONFIG_TTL_MS = 3e4;
+var PROJECT_STRONG_MARKERS = [".git", ".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
+var PROJECT_WEAK_MARKERS = [
+  "package.json",
+  "pyproject.toml",
+  "go.mod",
+  "Cargo.toml",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts"
+];
+var ABS_PATH_RE = /(?:(?<![A-Za-z0-9._:-])|(?<=(?<!\\)\\[nrt]))(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:?&#)\]}]+/g;
+var IS_DARWIN = process.platform === "darwin";
+var localConfigCache = /* @__PURE__ */ new Map();
+var projectRegistry = /* @__PURE__ */ new Map();
+var convWorkspaceCache = /* @__PURE__ */ new Map();
+var skillCatalogCache = {
+  builtAt: 0,
+  data: /* @__PURE__ */ new Map()
+};
 function getLocalSkillCatalog() {
   const now = Date.now();
   if (skillCatalogCache.data.size > 0 && now - skillCatalogCache.builtAt < LOCAL_CONFIG_TTL_MS) {
@@ -1143,18 +1283,18 @@ function getLocalSkillCatalog() {
   const catalog = /* @__PURE__ */ new Map();
   const home = homedir2();
   const dirs = [
-    join3(home, ".gemini", "config", "skills"),
-    join3(home, ".gemini", "antigravity", "builtin", "skills")
+    join4(home, ".gemini", "config", "skills"),
+    join4(home, ".gemini", "antigravity", "builtin", "skills")
   ];
   for (const base of dirs) {
     let names = [];
     try {
-      names = readdirSync2(base);
+      names = readdirSync3(base);
     } catch {
       continue;
     }
     for (const dir of names) {
-      const p = join3(base, dir, "SKILL.md");
+      const p = join4(base, dir, "SKILL.md");
       try {
         const text = readFileSync(p, "utf-8").slice(0, 2048);
         const nameMatch = /^name:\s*(.+)$/m.exec(text);
@@ -1174,12 +1314,6 @@ function getLocalSkillCatalog() {
   skillCatalogCache = { builtAt: now, data: catalog };
   return catalog;
 }
-var PROJECT_STRONG_MARKERS = [".git", ".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
-var PROJECT_WEAK_MARKERS = ["package.json", "pyproject.toml", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
-var ABS_PATH_RE = /(?:(?<![A-Za-z0-9._:-])|(?<=(?<!\\)\\[nrt]))(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:?&#)\]}]+/g;
-var IS_DARWIN = process.platform === "darwin";
-var projectRegistry = /* @__PURE__ */ new Map();
-var convWorkspaceCache = /* @__PURE__ */ new Map();
 function isUnderDir(path, prefix) {
   return path === prefix || path.startsWith(`${prefix}/`);
 }
@@ -1205,7 +1339,7 @@ function projectNameFromWorkspaceRoot(rootPath) {
       if (repo) return repo;
     }
   }
-  return basename3(clean) || clean;
+  return basename4(clean) || clean;
 }
 function registerProjectName(projectId, workspaceRoot, authoritative = false) {
   if (!projectId || !workspaceRoot) return;
@@ -1233,7 +1367,7 @@ function resolveProjectDisplay(projectId, workspaceRoot, authoritative = false) 
 }
 function inferWorkspaceRootsFromPaths(candidates) {
   const home = homedir2().replace(/\/+$/, "");
-  const geminiDir = join3(home, ".gemini");
+  const geminiDir = join4(home, ".gemini");
   const strongScore = /* @__PURE__ */ new Map();
   const weakScore = /* @__PURE__ */ new Map();
   const dirState = /* @__PURE__ */ new Map();
@@ -1244,11 +1378,11 @@ function inferWorkspaceRootsFromPaths(candidates) {
       dirState.set(dir, "missing");
       return "missing";
     }
-    if (PROJECT_STRONG_MARKERS.some((m) => existsSync2(join3(dir, m)))) {
+    if (PROJECT_STRONG_MARKERS.some((m) => existsSync2(join4(dir, m)))) {
       dirState.set(dir, "strong");
       return "strong";
     }
-    if (PROJECT_WEAK_MARKERS.some((m) => existsSync2(join3(dir, m)))) {
+    if (PROJECT_WEAK_MARKERS.some((m) => existsSync2(join4(dir, m)))) {
       dirState.set(dir, "weak");
       return "weak";
     }
@@ -1293,30 +1427,26 @@ function inferWorkspaceRoots(fileOps, commands) {
   }
   return inferWorkspaceRootsFromPaths(candidates);
 }
-function peekConversationWorkspaceRoot(appData, convId) {
-  const resolved = resolveTranscriptPath(appData, convId);
-  if (!resolved) return "";
+function peekWorkspaceRootFromResolved(convId, resolved, parsedRoot) {
   const cached = convWorkspaceCache.get(convId);
   if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
     return cached.root;
   }
-  const hit = parseCache.get(resolved.path);
-  if (hit && hit.snapshot.summary.workspaceRoot) {
-    const root = hit.snapshot.summary.workspaceRoot;
-    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
-    return root;
+  if (parsedRoot) {
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root: parsedRoot });
+    return parsedRoot;
   }
   let fd;
   try {
-    fd = openSync(resolved.path, "r");
+    fd = openSync2(resolved.path, "r");
     const maxBytes = Math.min(resolved.stat.size, 256 * 1024);
     if (maxBytes <= 0) return "";
     const buf = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const bytesRead = readSync2(fd, buf, 0, maxBytes, 0);
     const text = buf.subarray(0, bytesRead).toString("utf-8");
     const matches = text.match(ABS_PATH_RE);
     const home = homedir2().replace(/\/+$/, "");
-    const geminiDir = join3(home, ".gemini");
+    const geminiDir = join4(home, ".gemini");
     const candidates = [];
     const seen = /* @__PURE__ */ new Set();
     if (matches) {
@@ -1339,7 +1469,7 @@ function peekConversationWorkspaceRoot(appData, convId) {
   } finally {
     if (fd !== void 0) {
       try {
-        closeSync(fd);
+        closeSync2(fd);
       } catch {
       }
     }
@@ -1359,7 +1489,7 @@ function getLocalConfigRef(workspaceRoots = []) {
   const seenRealPaths = /* @__PURE__ */ new Set();
   const readStatEst = (p, scope, label) => {
     try {
-      const st = statSync2(p);
+      const st = statSync3(p);
       if (!st.isFile()) return null;
       let real = p;
       try {
@@ -1376,38 +1506,38 @@ function getLocalConfigRef(workspaceRoots = []) {
       } catch {
         uri = null;
       }
-      return { path: p, label: label || basename3(p), bytes: st.size, estTokens, scope, uri };
+      return { path: p, label: label || basename4(p), bytes: st.size, estTokens, scope, uri };
     } catch {
       return null;
     }
   };
-  for (const p of [join3(home, ".gemini", "GEMINI.md"), join3(home, ".gemini", "AGENTS.md")]) {
-    const info = readStatEst(p, "global", basename3(p));
+  for (const p of [join4(home, ".gemini", "GEMINI.md"), join4(home, ".gemini", "AGENTS.md")]) {
+    const info = readStatEst(p, "global", basename4(p));
     if (info) ruleFiles.push(info);
   }
-  const globalRulesDir = join3(home, ".gemini", "config", "rules");
+  const globalRulesDir = join4(home, ".gemini", "config", "rules");
   try {
-    for (const name of readdirSync2(globalRulesDir)) {
+    for (const name of readdirSync3(globalRulesDir)) {
       if (!name.endsWith(".md")) continue;
-      const info = readStatEst(join3(globalRulesDir, name), "global", name);
+      const info = readStatEst(join4(globalRulesDir, name), "global", name);
       if (info) ruleFiles.push(info);
     }
   } catch {
   }
-  const globalPluginsDir = join3(home, ".gemini", "config", "plugins");
+  const globalPluginsDir = join4(home, ".gemini", "config", "plugins");
   try {
-    for (const dir of readdirSync2(globalPluginsDir)) {
-      const pDir = join3(globalPluginsDir, dir);
+    for (const dir of readdirSync3(globalPluginsDir)) {
+      const pDir = join4(globalPluginsDir, dir);
       try {
-        const pj = JSON.parse(readFileSync(join3(pDir, "plugin.json"), "utf-8"));
+        const pj = JSON.parse(readFileSync(join4(pDir, "plugin.json"), "utf-8"));
         if (pj?.disabled === true) continue;
       } catch {
       }
-      const rDir = join3(pDir, "rules");
+      const rDir = join4(pDir, "rules");
       try {
-        for (const name of readdirSync2(rDir)) {
+        for (const name of readdirSync3(rDir)) {
           if (!name.endsWith(".md")) continue;
-          const info = readStatEst(join3(rDir, name), "plugin", `${dir}/rules/${name}`);
+          const info = readStatEst(join4(rDir, name), "plugin", `${dir}/rules/${name}`);
           if (info) ruleFiles.push(info);
         }
       } catch {
@@ -1416,26 +1546,26 @@ function getLocalConfigRef(workspaceRoots = []) {
   } catch {
   }
   for (const ws of cleanRoots) {
-    const wsName = basename3(ws) || ws;
+    const wsName = basename4(ws) || ws;
     for (const fname of ["AGENTS.md", "GEMINI.md"]) {
-      const info = readStatEst(join3(ws, fname), "workspace", `${wsName}/${fname}`);
+      const info = readStatEst(join4(ws, fname), "workspace", `${wsName}/${fname}`);
       if (info) ruleFiles.push(info);
     }
-    for (const sub of [join3(ws, ".agent", "rules"), join3(ws, ".gemini", "rules")]) {
+    for (const sub of [join4(ws, ".agent", "rules"), join4(ws, ".gemini", "rules")]) {
       try {
-        for (const name of readdirSync2(sub)) {
+        for (const name of readdirSync3(sub)) {
           if (!name.endsWith(".md")) continue;
-          const info = readStatEst(join3(sub, name), "workspace", `${wsName}/${name}`);
+          const info = readStatEst(join4(sub, name), "workspace", `${wsName}/${name}`);
           if (info) ruleFiles.push(info);
         }
       } catch {
       }
     }
   }
-  const globalSkillsDir = join3(home, ".gemini", "config", "skills");
+  const globalSkillsDir = join4(home, ".gemini", "config", "skills");
   try {
-    for (const name of readdirSync2(globalSkillsDir)) {
-      const info = readStatEst(join3(globalSkillsDir, name, "SKILL.md"), "global", name);
+    for (const name of readdirSync3(globalSkillsDir)) {
+      const info = readStatEst(join4(globalSkillsDir, name, "SKILL.md"), "global", name);
       if (info) skillFiles.push(info);
     }
   } catch {
@@ -1474,18 +1604,18 @@ function loadRuleDetail(rulePath, workspaceRoots = []) {
   });
   if (!matched) return null;
   try {
-    const st = statSync2(targetReal);
+    const st = statSync3(targetReal);
     if (!st.isFile()) return null;
     const truncatedDisplay = st.size > MAX_DISPLAY_BYTES;
-    const fd = openSync(targetReal, "r");
+    const fd = openSync2(targetReal, "r");
     let content = "";
     try {
       const len = Math.min(st.size, MAX_DISPLAY_BYTES);
       const buf = Buffer.allocUnsafe(len);
-      const bytesRead = readSync(fd, buf, 0, len, 0);
+      const bytesRead = readSync2(fd, buf, 0, len, 0);
       content = buf.toString("utf-8", 0, bytesRead);
     } finally {
-      closeSync(fd);
+      closeSync2(fd);
     }
     return {
       found: true,
@@ -1501,6 +1631,18 @@ function loadRuleDetail(rulePath, workspaceRoots = []) {
   } catch {
     return null;
   }
+}
+
+// src/server/transcript.ts
+var SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
+var CACHE_MAX_ENTRIES = 16;
+var IDLE_GAP_MS = 12e4;
+var parseCache = /* @__PURE__ */ new Map();
+function peekConversationWorkspaceRoot(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return "";
+  const parsedRoot = parseCache.get(resolved.path)?.snapshot.summary.workspaceRoot;
+  return peekWorkspaceRootFromResolved(convId, resolved, parsedRoot);
 }
 function mergeBusyIntervals(intervals) {
   if (intervals.length === 0) return 0;
@@ -2736,7 +2878,7 @@ function analyzeConversation(appData, convId, options = {}) {
   }
   let buf;
   try {
-    buf = readFileSync(path);
+    buf = readFileSync2(path);
   } catch {
     return null;
   }
@@ -2784,66 +2926,6 @@ function analyzeConversation(appData, convId, options = {}) {
   });
   return snapshot;
 }
-function truncateString(str, maxBytes) {
-  if (typeof str !== "string") return { value: str, truncated: false };
-  if (str.length <= maxBytes) return { value: str, truncated: false };
-  return {
-    value: `${str.slice(0, maxBytes)}
-
-... [Truncated at ${maxBytes} chars for display; full file on disk]`,
-    truncated: true
-  };
-}
-function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPLAY_BYTES) {
-  if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
-  let fd;
-  try {
-    fd = openSync(transcriptPath, "r");
-    const buf = Buffer.allocUnsafe(offsetEntry.length);
-    const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
-    const slice = buf.subarray(0, bytesRead).toString("utf-8");
-    const step = JSON.parse(slice);
-    let truncatedDisplay = false;
-    for (const field of ["content", "thinking", "error"]) {
-      if (typeof step[field] === "string") {
-        const res = truncateString(step[field], maxDisplayBytes);
-        step[field] = res.value;
-        if (res.truncated) truncatedDisplay = true;
-      }
-    }
-    if (Array.isArray(step.tool_calls)) {
-      step.tool_calls = step.tool_calls.map((tc) => {
-        if (!tc || typeof tc !== "object") return tc;
-        const copy = { ...tc };
-        if (copy.args && typeof copy.args === "object") {
-          const nextArgs = {};
-          for (const [k, v] of Object.entries(copy.args)) {
-            const unq = typeof v === "string" ? unquote(v) : v;
-            if (typeof unq === "string") {
-              const res = truncateString(unq, maxDisplayBytes);
-              nextArgs[k] = res.value;
-              if (res.truncated) truncatedDisplay = true;
-            } else {
-              nextArgs[k] = unq;
-            }
-          }
-          copy.args = nextArgs;
-        }
-        return copy;
-      });
-    }
-    return { step, truncatedDisplay };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
 function loadStepDetail(appData, convId, stepIndex) {
   const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
   if (!snap) return null;
@@ -2865,71 +2947,6 @@ function loadStepDetail(appData, convId, stepIndex) {
     truncatedDisplay: detail.truncatedDisplay
   };
 }
-function peekConversationPromptSnippet(appData, convId) {
-  const resolved = resolveTranscriptPath(appData, convId);
-  if (!resolved) return "";
-  let fd;
-  try {
-    fd = openSync(resolved.path, "r");
-    const buf = Buffer.allocUnsafe(8192);
-    const bytesRead = readSync(fd, buf, 0, 8192, 0);
-    const text = buf.subarray(0, bytesRead).toString("utf-8");
-    const firstNl = text.indexOf("\n");
-    const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
-    const obj = JSON.parse(firstLine);
-    if (obj?.type === "USER_INPUT") {
-      return extractUserPreview(obj.content);
-    }
-    return "";
-  } catch {
-    return "";
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
-var RECENT_DIR_CACHE_TTL_MS = 6e3;
-var recentDirCache = null;
-function invalidateConversationDirCache() {
-  recentDirCache = null;
-}
-function listRecentConversations(appDataDirs, limit = 25) {
-  const key = appDataDirs.join("|");
-  const now = Date.now();
-  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
-    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
-  }
-  const entries = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const appData of appDataDirs) {
-    const brainDir = join3(appData, "brain");
-    let ids = [];
-    try {
-      ids = readdirSync2(brainDir);
-    } catch {
-      continue;
-    }
-    for (const id of ids) {
-      if (seen.has(id) || !ID_RE.test(id)) continue;
-      const resolved = resolveTranscriptPath(appData, id);
-      if (!resolved) continue;
-      seen.add(id);
-      entries.push({
-        id,
-        appData,
-        mtime: resolved.stat.mtime,
-        size: resolved.stat.size
-      });
-    }
-  }
-  entries.sort((a, b) => b.mtime - a.mtime);
-  recentDirCache = { key, fetchedAt: now, entries };
-  return limit > 0 ? entries.slice(0, limit) : entries;
-}
 
 // src/server/fleet.ts
 var swarmScanCache = { scannedAt: 0, byConv: /* @__PURE__ */ new Map() };
@@ -2937,7 +2954,7 @@ var SWARM_SCAN_TTL_MS = 5e3;
 function readJsonSafe(path) {
   try {
     if (!existsSync3(path)) return null;
-    return JSON.parse(readFileSync2(path, "utf-8"));
+    return JSON.parse(readFileSync3(path, "utf-8"));
   } catch {
     return null;
   }
@@ -2945,8 +2962,8 @@ function readJsonSafe(path) {
 function findSwarmForConversation(appDataDirs, convId) {
   if (!convId || !ID_RE.test(convId)) return null;
   for (const appData of appDataDirs) {
-    const swarmDir = join4(appData, "brain", convId, ".system_generated", "swarm");
-    const membersFile = readJsonSafe(join4(swarmDir, "members.json"));
+    const swarmDir = join5(appData, "brain", convId, ".system_generated", "swarm");
+    const membersFile = readJsonSafe(join5(swarmDir, "members.json"));
     if (membersFile && membersFile.members) {
       return { coordinatorId: convId, appData, swarmDir, membersFile };
     }
@@ -2956,17 +2973,17 @@ function findSwarmForConversation(appDataDirs, convId) {
     swarmScanCache.byConv.clear();
     swarmScanCache.scannedAt = now;
     for (const appData of appDataDirs) {
-      const brainDir = join4(appData, "brain");
+      const brainDir = join5(appData, "brain");
       let ids = [];
       try {
-        ids = readdirSync3(brainDir);
+        ids = readdirSync4(brainDir);
       } catch {
         continue;
       }
       for (const id of ids) {
         if (!ID_RE.test(id)) continue;
-        const swarmDir = join4(appData, "brain", id, ".system_generated", "swarm");
-        const mPath = join4(swarmDir, "members.json");
+        const swarmDir = join5(appData, "brain", id, ".system_generated", "swarm");
+        const mPath = join5(swarmDir, "members.json");
         if (!existsSync3(mPath)) continue;
         const membersFile = readJsonSafe(mPath);
         if (!membersFile?.members) continue;
@@ -3030,7 +3047,7 @@ var FLEET_CACHE_IDLE_TTL_MS = 2e4;
 var FLEET_CACHE_RUNNING_TTL_MS = 5e3;
 function statSig(path) {
   try {
-    const st = statSync3(path);
+    const st = statSync4(path);
     return `${st.mtimeMs}:${st.size}`;
   } catch {
     return "0";
@@ -3054,7 +3071,7 @@ function computeFleetFingerprint(appDataDirs, convId, agentIds, swarmDir) {
   }
   if (swarmDir) {
     parts.push(
-      `sw:${swarmDir}:${statSig(join4(swarmDir, "members.json"))}:${statSig(join4(swarmDir, "board.jsonl"))}:${statSig(join4(swarmDir, "view.json"))}`
+      `sw:${swarmDir}:${statSig(join5(swarmDir, "members.json"))}:${statSig(join5(swarmDir, "board.jsonl"))}:${statSig(join5(swarmDir, "view.json"))}`
     );
   } else {
     parts.push("sw:none");
@@ -3314,10 +3331,10 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     if (!dup) events.push(rep);
   }
   if (swarm) {
-    const boardPath = join4(swarm.swarmDir, "board.jsonl");
+    const boardPath = join5(swarm.swarmDir, "board.jsonl");
     if (existsSync3(boardPath)) {
       try {
-        const lines = readFileSync2(boardPath, "utf-8").split("\n").filter((l) => l.trim());
+        const lines = readFileSync3(boardPath, "utf-8").split("\n").filter((l) => l.trim());
         for (const line of lines.slice(-200)) {
           try {
             const row = JSON.parse(line);
@@ -3346,7 +3363,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       } catch {
       }
     }
-    const viewFile = readJsonSafe(join4(swarm.swarmDir, "view.json"));
+    const viewFile = readJsonSafe(join5(swarm.swarmDir, "view.json"));
     if (Array.isArray(viewFile?.workstreams)) {
       for (const ws of viewFile.workstreams) {
         if (!ws?.title) continue;
@@ -3400,10 +3417,10 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
 }
 
 // src/server/insights.ts
-import { existsSync as existsSync4, mkdirSync, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync4, mkdirSync, readFileSync as readFileSync4 } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname as dirname3, join as join5 } from "node:path";
+import { dirname as dirname3, join as join6 } from "node:path";
 
 // src/shared/format.ts
 var timeFmt = new Intl.DateTimeFormat(void 0, {
@@ -3432,8 +3449,8 @@ var backfillState = {
   loadedDisk: false
 };
 function cacheFilePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join5(tmpdir(), "agy-context");
-  return join5(dir, "insights-cache.v3.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(tmpdir(), "agy-context");
+  return join6(dir, "insights-cache.v3.json");
 }
 function toLocalHourKey(ts) {
   const d = new Date(ts);
@@ -3453,7 +3470,7 @@ function loadDiskCacheOnce() {
   const p = cacheFilePath();
   try {
     if (!existsSync4(p)) return;
-    const parsed = JSON.parse(readFileSync3(p, "utf-8"));
+    const parsed = JSON.parse(readFileSync4(p, "utf-8"));
     if (parsed?.version === 3 && parsed.sessions && typeof parsed.sessions === "object") {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (entry && typeof entry.mtime === "number") indexMap.set(id, entry);
@@ -4135,7 +4152,7 @@ var staticAssetCache = /* @__PURE__ */ new Map();
 function readStaticAsset(file) {
   const hit = staticAssetCache.get(file);
   if (hit !== void 0) return hit;
-  const content = readFileSync4(join6(__dirname, file), "utf-8");
+  const content = readFileSync5(join7(__dirname, file), "utf-8");
   staticAssetCache.set(file, content);
   return content;
 }

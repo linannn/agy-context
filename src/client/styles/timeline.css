@@ -1,0 +1,303 @@
+/* Timeline Tab: ECharts Curve, Brush Overlay, Key Events, Sticky Archive Divider, Request List */
+/* ECharts Interactive Timeline Container */
+.ci-pill-xs {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--ci-border);
+  background: var(--ci-field);
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-muted);
+}
+.ci-pill-xs:hover { color: var(--ci-fg); background: var(--ci-hover); }
+.ci-echarts-wrap {
+  position: relative;
+  width: 100%;
+}
+.ci-echarts-box {
+  width: 100%;
+  height: 196px;
+  user-select: none;
+  cursor: crosshair;
+}
+.ci-chart-brush {
+  position: absolute;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--ci-primary) 16%, transparent);
+  border-left: 1.5px solid var(--ci-primary);
+  border-right: 1.5px solid var(--ci-primary);
+  z-index: 5;
+}
+.ci-chart-brush-tag {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--ci-primary);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ci-tl-detail {
+  padding: 9px 10px;
+  border-radius: var(--r-md);
+  background: var(--ci-field);
+  border: 1px solid var(--ci-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: var(--text-xs);
+}
+.ci-tl-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.ci-mini-bar {
+  display: flex;
+  height: 6px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--ci-fill);
+}
+.ci-brief { display: flex; flex-direction: column; gap: 5px; }
+.ci-brief-line {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: var(--r-sm);
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  text-align: left;
+  font-size: var(--text-2xs);
+}
+.ci-brief-line:hover { background: var(--ci-hover); }
+.ci-brief-tag { flex: none; font-weight: 600; }
+.ci-brief-text { color: var(--ci-fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.ci-toolbar-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: var(--text-xs);
+  color: var(--ci-fg-2);
+}
+.ci-switch { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.ci-tl-list { display: flex; flex-direction: column; gap: 8px; }
+
+/* Session Key Events List inside Timeline */
+.ci-ev-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ci-archive-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ci-archive-sep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 2px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--cat-checkpoint);
+}
+.ci-archive-sep::before,
+.ci-archive-sep::after {
+  content: "";
+  flex: 1 1 auto;
+  border-top: 1px dashed color-mix(in srgb, var(--cat-checkpoint) 45%, transparent);
+}
+.ci-archive-sep > span {
+  flex: none;
+  white-space: nowrap;
+}
+.ci-archive-sep.sticky {
+  position: sticky;
+  top: var(--ci-header-h, 112px);
+  z-index: 12;
+  margin: 2px 0;
+  padding: 5px 10px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--ci-card) 92%, var(--cat-checkpoint) 8%);
+  border: 1px dashed color-mix(in srgb, var(--cat-checkpoint) 45%, transparent);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+  backdrop-filter: blur(6px);
+}
+.ci-archive-sep.sticky::before,
+.ci-archive-sep.sticky::after {
+  border-top-color: color-mix(in srgb, var(--cat-checkpoint) 32%, transparent);
+}
+.ci-ev-more-wrap {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+.ci-ev-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--ci-border);
+  background: var(--ci-field);
+  font-size: var(--text-xs);
+}
+.ci-ev-main {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ci-ev-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+}
+.ci-ev-tag {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  background: var(--ci-fill);
+  color: var(--ci-fg-2);
+}
+.ci-ev-tag.warn { background: color-mix(in srgb, var(--ci-warning) 16%, transparent); color: var(--ci-warning); }
+.ci-ev-tag.violet { background: color-mix(in srgb, var(--cat-checkpoint) 16%, transparent); color: var(--cat-checkpoint); }
+.ci-ev-tag.blue { background: color-mix(in srgb, var(--cat-assistant) 16%, transparent); color: var(--cat-assistant); }
+.ci-ev-tag.err { background: color-mix(in srgb, var(--ci-error) 16%, transparent); color: var(--ci-error); }
+.ci-ev-tag.orange { background: color-mix(in srgb, var(--cat-skill) 16%, transparent); color: var(--cat-skill); }
+.ci-ev-tag.green { background: color-mix(in srgb, var(--ci-success) 16%, transparent); color: var(--ci-success); }
+.ci-ev-title {
+  font-weight: 500;
+  color: var(--ci-fg);
+  font-variant-numeric: tabular-nums;
+}
+.ci-ev-hist {
+  flex: none;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: var(--r-sm);
+  background: var(--ci-fill);
+  color: var(--ci-fg-muted);
+}
+.ci-ev-detail {
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ci-ev-meta {
+  display: flex;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--ci-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ci-ev-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ci-tl-item {
+  background: var(--ci-card);
+  border: 1px solid var(--ci-card-border);
+  border-radius: var(--r-lg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+}
+.ci-tl-item.highlight { border-color: var(--ci-primary); }
+.ci-tl-item.checkpoint { border-color: color-mix(in srgb, var(--cat-checkpoint) 50%, transparent); cursor: default; }
+.ci-tl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.ci-tl-turn { font-weight: 600; }
+.ci-tl-time { color: var(--ci-fg-muted); font-size: var(--text-2xs); }
+.ci-tl-stats { font-size: var(--text-2xs); color: var(--ci-fg-2); }
+.ci-delta-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  background: var(--ci-fill);
+  color: var(--ci-fg-2);
+}
+.ci-delta-pill.warn {
+  background: color-mix(in srgb, var(--ci-warning) 16%, transparent);
+  color: var(--ci-warning);
+}
+.ci-delta-pill.spike {
+  background: color-mix(in srgb, var(--ci-error) 16%, transparent);
+  color: var(--ci-error);
+}
+.ci-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  background: color-mix(in srgb, var(--mc, var(--ci-primary)) 14%, transparent);
+  color: var(--ci-fg);
+}
+.ci-model-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mc, var(--ci-primary));
+}
+.ci-switch-pill {
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  font-size: 10px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--color-violet-500) 14%, transparent);
+  color: var(--color-violet-500);
+}
+.ci-chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.ci-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--ci-border);
+  background: var(--ci-field);
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-2);
+}
+.ci-tool-chip:hover { background: var(--ci-hover); color: var(--ci-fg); }
+.ci-tool-chip.err { border-color: color-mix(in srgb, var(--ci-error) 50%, transparent); color: var(--ci-error); }

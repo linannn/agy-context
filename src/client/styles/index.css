@@ -3,4 +3,8 @@
 @import './session.css';
 @import './fleet.css';
 @import './insights.css';
-@import './original-shell.css';
+@import './shell.css';
+@import './overview.css';
+@import './timeline.css';
+@import './hotspots.css';
+@import './inspector.css';
