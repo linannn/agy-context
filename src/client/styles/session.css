@@ -151,6 +151,10 @@
   gap: 2px;
 }
 .lc-sl-row {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -162,6 +166,10 @@
   transition: background-color 0.14s ease, opacity 0.14s ease;
 }
 .lc-sl-row:hover, .lc-sl-row-on { background: var(--lc-hover); }
+.lc-sl-row-active {
+  background: color-mix(in srgb, var(--lc-brand) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lc-brand) 38%, transparent);
+}
 .lc-sl-row-dim { opacity: 0.45; }
 .lc-sl-dot { width: 7px; height: 7px; border-radius: 2px; flex: none; }
 .lc-sl-label { flex: 1 1 auto; min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

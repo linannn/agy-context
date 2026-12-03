@@ -4,7 +4,9 @@ import { dirname, join } from 'node:path';
 import type {
   BilledCategory,
   CategoryBreakdownMap,
+  InsightsCategorySessionRef,
   InsightsDailyPoint,
+  InsightsModelRow,
   InsightsPreset,
   InsightsSessionCard,
   InsightsSnapshot,
@@ -63,12 +65,16 @@ interface IndexedSessionSummary {
   daily: Record<string, IndexedDayData>;
   hourly?: Record<string, IndexedDayData>;
   skills: Record<string, number>;
+  skillTokens?: Record<string, number>;
   tools: Record<string, number>;
+  toolTokens?: Record<string, number>;
   cmds: Record<string, number>;
+  cmdDurationMs?: Record<string, number>;
+  models?: Record<string, { shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }>;
 }
 
 interface DiskCachePayload {
-  version: 2;
+  version: 3;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -86,7 +92,7 @@ const backfillState = {
 
 function cacheFilePath(): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(tmpdir(), 'agy-context');
-  return join(dir, 'insights-cache.v2.json');
+  return join(dir, 'insights-cache.v3.json');
 }
 
 function toLocalHourKey(ts: number): string {
@@ -110,7 +116,7 @@ function loadDiskCacheOnce(): void {
   try {
     if (!existsSync(p)) return;
     const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 2 && parsed.sessions && typeof parsed.sessions === 'object') {
+    if (parsed?.version === 3 && parsed.sessions && typeof parsed.sessions === 'object') {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (entry && typeof entry.mtime === 'number') indexMap.set(id, entry);
       }
@@ -129,7 +135,7 @@ function saveDiskCache(): void {
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
       .slice(0, MAX_CORPUS_SESSIONS);
     for (const [k, v] of entries) sessions[k] = v;
-    writeFileSync(p, JSON.stringify({ version: 2, sessions }), 'utf-8');
+    writeFileSync(p, JSON.stringify({ version: 3, sessions }), 'utf-8');
   } catch {
     // ignore cache write failure
   }
@@ -178,11 +184,37 @@ function indexSingleSession(appData: string, id: string, mtime: number, size: nu
   }
 
   const skills: Record<string, number> = {};
-  for (const s of snap.skillTally) skills[s.name] = s.count;
+  const skillTokens: Record<string, number> = {};
+  for (const s of snap.skillTally) {
+    skills[s.name] = s.count;
+    if (s.tokens > 0) skillTokens[s.name] = s.tokens;
+  }
   const tools: Record<string, number> = {};
-  for (const t of snap.toolTally) tools[t.name] = t.count;
+  const toolTokens: Record<string, number> = {};
+  for (const t of snap.toolTally) {
+    tools[t.name] = t.count;
+    if (t.tokens > 0) toolTokens[t.name] = t.tokens;
+  }
   const cmds: Record<string, number> = {};
-  for (const c of snap.commandTally) cmds[c.name] = c.count;
+  for (const c of snap.commandTally) {
+    cmds[c.name] = c.count;
+  }
+  const cmdDurationMs: Record<string, number> = {};
+  for (const c of snap.commands) {
+    if (c.durationMs > 0) {
+      cmdDurationMs[c.program] = (cmdDurationMs[c.program] || 0) + c.durationMs;
+    }
+  }
+  const models: Record<string, { shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }> = {};
+  for (const r of snap.requests) {
+    const key = r.model || 'unknown';
+    const cur = models[key] || { shortName: r.shortModel || key, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
+    cur.tokens += r.total + r.outputTokens;
+    cur.outputTokens += r.outputTokens;
+    cur.llmMs += r.llmMs;
+    cur.calls += 1;
+    models[key] = cur;
+  }
 
   const slicesArr = billedParts({
     current: snap.current,
@@ -236,8 +268,12 @@ function indexSingleSession(appData: string, id: string, mtime: number, size: nu
     daily,
     hourly,
     skills,
+    skillTokens,
     tools,
+    toolTokens,
     cmds,
+    cmdDurationMs,
+    models,
   };
   indexMap.set(id, summary);
   return summary;
@@ -538,9 +574,11 @@ export function buildInsightsSnapshot(
   };
 
   const projMap = new Map<string, { name: string; count: number; sessions: number; tokens: number; path?: string }>();
-  const skillMap = new Map<string, { name: string; count: number; sessions: number }>();
-  const toolMap = new Map<string, { name: string; count: number; sessions: number }>();
-  const cmdMap = new Map<string, { name: string; count: number; sessions: number }>();
+  const skillMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
+  const toolMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
+  const cmdMap = new Map<string, { name: string; count: number; sessions: number; durationMs: number }>();
+  const modelMap = new Map<string, { model: string; shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }>();
+  const catSessionsMap = new Map<BilledCategory, InsightsCategorySessionRef[]>();
 
   const sessions: InsightsSessionCard[] = [];
 
@@ -571,7 +609,13 @@ export function buildInsightsSnapshot(
     compactions += s.compactions;
 
     for (const key of RING_ORDER) {
-      sliceTotals[key] += s.billedSlices[key] || 0;
+      const sliceVal = s.billedSlices[key] || 0;
+      sliceTotals[key] += sliceVal;
+      if (sliceVal > 0) {
+        const list = catSessionsMap.get(key) || [];
+        list.push({ id: s.id, title, project, tokens: sliceVal });
+        catSessionsMap.set(key, list);
+      }
     }
 
     const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
@@ -582,22 +626,42 @@ export function buildInsightsSnapshot(
     projMap.set(project, pEntry);
 
     for (const [name, cnt] of Object.entries(s.skills)) {
-      const e = skillMap.get(name) || { name, count: 0, sessions: 0 };
+      const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
       e.count += cnt;
       e.sessions += 1;
+      e.tokens += s.skillTokens?.[name] || 0;
       skillMap.set(name, e);
     }
     for (const [name, cnt] of Object.entries(s.tools)) {
-      const e = toolMap.get(name) || { name, count: 0, sessions: 0 };
+      const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
       e.count += cnt;
       e.sessions += 1;
+      e.tokens += s.toolTokens?.[name] || 0;
       toolMap.set(name, e);
     }
     for (const [name, cnt] of Object.entries(s.cmds)) {
-      const e = cmdMap.get(name) || { name, count: 0, sessions: 0 };
+      const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
       e.count += cnt;
       e.sessions += 1;
+      e.durationMs += s.cmdDurationMs?.[name] || 0;
       cmdMap.set(name, e);
+    }
+    if (s.models) {
+      for (const [mKey, mVal] of Object.entries(s.models)) {
+        const e = modelMap.get(mKey) || {
+          model: mKey,
+          shortName: mVal.shortName,
+          tokens: 0,
+          outputTokens: 0,
+          llmMs: 0,
+          calls: 0,
+        };
+        e.tokens += mVal.tokens;
+        e.outputTokens += mVal.outputTokens;
+        e.llmMs += mVal.llmMs;
+        e.calls += mVal.calls;
+        modelMap.set(mKey, e);
+      }
     }
 
     sessions.push({
@@ -665,6 +729,37 @@ export function buildInsightsSnapshot(
     .sort((a, b) => b.count - a.count || b.sessions - a.sessions)
     .slice(0, 40);
 
+  const toolTokenTally: InsightsTallyRow[] = [...toolMap.values()]
+    .filter((t) => t.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens || b.count - a.count)
+    .slice(0, 15);
+
+  const skillTokenTally: InsightsTallyRow[] = [...skillMap.values()]
+    .filter((sk) => sk.tokens > 0)
+    .sort((a, b) => b.tokens - a.tokens || b.count - a.count)
+    .slice(0, 15)
+    .map((sk) => {
+      const cat = skillCatalog.get(sk.name);
+      return { ...sk, description: cat?.description, path: cat?.path };
+    });
+
+  const cmdDurationTally: InsightsTallyRow[] = [...cmdMap.values()]
+    .sort((a, b) => b.durationMs - a.durationMs || b.count - a.count)
+    .slice(0, 15);
+
+  const models: InsightsModelRow[] = [...modelMap.values()]
+    .sort((a, b) => b.llmMs - a.llmMs || b.tokens - a.tokens)
+    .slice(0, 12)
+    .map((m) => ({
+      ...m,
+      tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round((m.outputTokens / (m.llmMs / 1000)) * 10) / 10 : 0,
+    }));
+
+  const categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>> = {};
+  for (const [key, list] of catSessionsMap.entries()) {
+    categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
+  }
+
   return {
     range: { preset, from, to },
     backfill: {
@@ -710,6 +805,11 @@ export function buildInsightsSnapshot(
     skills,
     tools,
     commands,
+    toolTokenTally,
+    skillTokenTally,
+    cmdDurationTally,
+    models,
+    categoryTopSessions,
     sessions,
   };
 }

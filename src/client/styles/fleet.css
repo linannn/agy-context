@@ -102,6 +102,11 @@
 .lc-agent-card-root {
   border-top-width: 3px;
 }
+.lc-agent-card-self {
+  background:
+    linear-gradient(125deg, color-mix(in srgb, var(--lc-brand) 14%, transparent), transparent 60%),
+    var(--lc-subpanel-bg);
+}
 .lc-agent-card:hover {
   transform: translateY(-1px);
   box-shadow: var(--lc-shadow-hover);
@@ -120,6 +125,7 @@
 .lc-role-pill {
   display: inline-flex;
   align-items: center;
+  gap: 3px;
   padding: 0 5px;
   height: 16px;
   border-radius: 4px;
@@ -136,8 +142,17 @@
   color: var(--lc-pulse-cyan);
 }
 .lc-role-pill.self {
-  background: color-mix(in srgb, var(--lc-brand) 16%, transparent);
-  color: var(--lc-brand);
+  background: var(--lc-brand);
+  color: #ffffff;
+  padding: 0 6px;
+  border-radius: 999px;
+}
+.lc-self-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #4ade80;
+  flex: none;
 }
 .lc-agent-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .lc-avatar {
@@ -301,15 +316,18 @@
 .lc-task-body > span:last-child {
   flex: 1 1 auto;
   min-width: 0;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
   word-break: break-word;
 }
-.lc-task-body.open > span:last-child {
-  display: block;
+.lc-task-full {
   white-space: pre-wrap;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--lc-layer-1);
+  border: var(--lc-line-fine);
+  font-size: 11px;
+  color: var(--lc-fg);
 }
 .lc-task-body.reply {
   color: var(--lc-fg);
@@ -333,62 +351,112 @@
   margin-top: 1px;
 }
 
-/* Compact Inter-Agent Message List */
-.lc-msg-list {
+/* Chronological Interaction Timeline */
+.lc-ft-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
-.lc-msg-row {
+.lc-ft-row {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.lc-ft-axis {
+  flex: none;
+  width: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 9px;
+}
+.lc-ft-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--lc-ch-a, var(--lc-brand));
+  flex: none;
+}
+.lc-ft-line {
+  width: 1.5px;
+  flex: 1 1 auto;
+  margin-top: 3px;
+  background: var(--lc-border-2);
+}
+.lc-ft-row:last-child .lc-ft-line { display: none; }
+.lc-ft-card {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-bottom: 8px;
   border: var(--lc-line-fine);
-  border-left: 2.5px solid var(--lc-ch-a, var(--lc-brand));
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--lc-subpanel-bg);
   overflow: hidden;
 }
-.lc-msg-head {
+.lc-ft-row:last-child .lc-ft-card { margin-bottom: 0; }
+.lc-ft-head {
   width: 100%;
   border: 0;
   background: transparent;
-  padding: 6px 9px;
+  padding: 6px 9px 4px;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   text-align: left;
-  font-size: 11.5px;
+  font-size: 11px;
 }
-.lc-msg-head:hover { background: var(--lc-hover); }
-.lc-msg-preview {
-  flex: 1 1 auto;
+.lc-ft-head:not(.static):hover { background: var(--lc-hover); }
+.lc-ft-head.static { cursor: default; }
+.lc-ft-toggle {
+  flex: none;
+  font-size: 10px;
+  color: var(--lc-brand);
+  font-weight: 500;
+}
+.lc-ft-kind {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--lc-ch-a, var(--lc-brand)) 15%, transparent);
+  color: var(--lc-ch-a, var(--lc-brand));
+}
+.lc-ft-kind.kind-report {
+  background: color-mix(in srgb, var(--lc-success) 15%, transparent);
+  color: var(--lc-success);
+}
+.lc-ft-route {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--lc-fg);
-}
-.lc-msg-route {
-  flex: none;
-  font-size: 10.5px;
   color: var(--lc-fg-2);
-  max-width: 160px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-weight: 500;
 }
-.lc-msg-body {
-  margin: 0;
-  padding: 8px 10px;
+.lc-ft-content {
+  padding: 0 9px 7px;
+  font-size: 11.5px;
+  color: var(--lc-fg);
+  line-height: 1.45;
+  word-break: break-word;
+}
+.lc-ft-content.clickable { cursor: pointer; }
+.lc-ft-content.open {
+  white-space: pre-wrap;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-top: 6px;
   border-top: var(--lc-line-dashed);
-  border-radius: 0;
+  font-size: 11px;
 }
 
-@container pulse (max-width: 520px) {
+@container pulse (max-width: 340px) {
   .lc-agent-actions {
     flex-direction: column;
-    align-items: stretch;
+    align-items: flex-start;
   }
   .lc-agent-actions-btns {
-    justify-content: flex-end;
+    justify-content: flex-start;
   }
 }
 

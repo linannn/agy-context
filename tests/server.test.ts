@@ -309,9 +309,26 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
         JSON.stringify({
           step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
           model: 'gemini-2.5-pro', input_tokens: 15000, cache_read_tokens: 5000, output_tokens: 200,
-          tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Worker A', TypeName: 'research' } }],
+          tool_calls: [
+            {
+              name: 'invoke_subagent',
+              args: { Role: 'Worker A', TypeName: 'research', Prompt: 'Inspect module X thoroughly and report findings.' },
+            },
+          ],
         }),
         JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: `conversationId: ${c2}` }),
+        JSON.stringify({
+          step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+          model: 'gemini-2.5-pro', input_tokens: 16000, cache_read_tokens: 5000, output_tokens: 100,
+          tool_calls: [
+            { name: 'send_message', args: { Recipient: c2, Message: 'Please also verify edge case Y.' } },
+          ],
+        }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: `Created At: ${nowIso}\nCompleted At: ${nowIso}\nMessage sent to "${c2}".` }),
+        JSON.stringify({
+          step_index: 5, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: nowIso,
+          content: `[Message] timestamp=${nowIso} sender=${c2} priority=MESSAGE_PRIORITY_HIGH content=Verified edge case Y: all checks pass.`,
+        }),
       ].join('\n'),
     );
     writeFileSync(
@@ -322,6 +339,10 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
           step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
           model: 'gemini-2.5-flash', input_tokens: 8000, cache_read_tokens: 0, output_tokens: 120,
           content: 'Research complete',
+        }),
+        JSON.stringify({
+          step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: nowIso,
+          content: `[Message] timestamp=${nowIso} sender=${c1} priority=MESSAGE_PRIORITY_HIGH content=Please also verify edge case Y.`,
         }),
       ].join('\n'),
     );
@@ -346,6 +367,16 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
     assert.equal(fleet.agents.length, 2);
     assert.ok(fleet.events.some((e) => e.kind === 'board'));
     assert.ok(fleet.events.some((e) => e.kind === 'delegation'));
+    const delTask = fleet.tasks.find((t) => t.kind === 'subagent');
+    assert.ok(delTask?.description?.includes('Inspect module X thoroughly'));
+    assert.equal(delTask?.reply, 'Research complete');
+    const msgEvs = fleet.events.filter((e) => e.kind === 'message');
+    assert.equal(msgEvs.length, 1); // deduped against receiver SYSTEM_MESSAGE
+    assert.equal(msgEvs[0]?.text, 'Please also verify edge case Y.');
+    assert.equal(msgEvs[0]?.toId, c2);
+    const repEvs = fleet.events.filter((e) => e.kind === 'report');
+    assert.equal(repEvs.length, 1); // parent->child SYSTEM_MESSAGE is NOT mislabeled as report
+    assert.equal(repEvs[0]?.text, 'Verified edge case Y: all checks pass.');
 
     const insights = buildInsightsSnapshot([root], { preset: '7d', currentConvId: c1 });
     assert.equal(insights.kpis.sessions, 2);
@@ -358,6 +389,8 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
       insights.kpis.inputTokens + insights.kpis.cacheReadTokens + insights.kpis.outputTokens,
       insights.kpis.billedTokens,
     );
+    assert.ok(insights.models.length >= 2);
+    assert.ok((insights.toolTokenTally || []).length >= 1);
 
     const todayInsights = buildInsightsSnapshot([root], { preset: 'today', currentConvId: c1 });
     assert.equal(todayInsights.trendUnit, 'hour');

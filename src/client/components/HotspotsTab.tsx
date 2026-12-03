@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { SessionSnapshot } from '../../shared/types.ts';
 import { assembleAt } from '../../shared/assemble.ts';
 import { CATS } from '../../shared/categories.ts';
@@ -16,6 +16,7 @@ export function HotspotsTab(props: {
   const [groupsOpen, setGroupsOpen] = useState(true);
   const [topOpen, setTopOpen] = useState(true);
   const [cmdsOpen, setCmdsOpen] = useState(false);
+  const treemapRef = useRef<HTMLDivElement | null>(null);
   const [hoverLeaf, setHoverLeaf] = useState<{
     catLabel: string;
     color: string;
@@ -24,6 +25,9 @@ export function HotspotsTab(props: {
     tokens: number;
     pct: number;
     clickable: boolean;
+    left: number;
+    top: number;
+    above: boolean;
   } | null>(null);
 
   // Active-window tool groups (matching original Hotspots: grouped by tool name)
@@ -134,108 +138,135 @@ export function HotspotsTab(props: {
             treemapLayout.length === 0 ? (
               <div className="ci-card-sub">暂无活跃上下文分布数据</div>
             ) : (
-              <>
-                <div className="ci-treemap" onMouseLeave={() => setHoverLeaf(null)}>
-                  {treemapLayout.map(({ item: catItem, rect }) => {
-                    const catMeta = CATS.find((c) => c.key === catItem.cat);
-                    const bg = catMeta?.color || 'var(--cat-system)';
-                    const catShort = CAT_ZH_LABEL[catItem.cat].split(' ')[0];
-                    const childRects =
-                      catItem.blocks.length > 0
-                        ? squarify(catItem.blocks, { x: 0, y: 0, w: 100, h: 100 })
-                        : [];
-                    return (
-                      <div
-                        key={catItem.cat}
-                        className="ci-tm-group"
-                        style={{
-                          left: `${rect.x.toFixed(2)}%`,
-                          top: `${rect.y.toFixed(2)}%`,
-                          width: `${rect.w.toFixed(2)}%`,
-                          height: `${rect.h.toFixed(2)}%`,
-                          ['--tm-col' as string]: bg,
-                        }}
-                        title={`${CAT_ZH_LABEL[catItem.cat]}: ${fmtNum(catItem.tokens)} tokens`}
-                      >
-                        {rect.w > 9 && rect.h > 8 ? (
-                          <div className="ci-tm-head">
-                            <span>{catShort}</span>
-                            {rect.w > 16 ? <span>{fmtCompact(catItem.tokens)}</span> : null}
-                          </div>
-                        ) : null}
-                        <div className="ci-tm-body">
-                          {childRects.map(({ item: leaf, rect: lr }) => {
-                            const seqMatch = leaf.elem?.match(/^n(\d+)$/);
-                            const seqNum = seqMatch ? Number(seqMatch[1]) : null;
-                            const absW = (rect.w * lr.w) / 100;
-                            const absH = (rect.h * lr.h) / 100;
-                            const showFull = absW > 11 && absH > 7;
-                            const showCompact = !showFull && absW > 5.5 && absH > 5.5;
-                            const clickable = seqNum !== null || Boolean(leaf.query);
-                            const pct = (leaf.tokens / treemapTotal) * 100;
-                            return (
-                              <button
-                                key={leaf.key}
-                                type="button"
-                                className={`ci-tm-leaf ${clickable ? '' : 'static'}`}
-                                style={{
-                                  left: `${lr.x.toFixed(2)}%`,
-                                  top: `${lr.y.toFixed(2)}%`,
-                                  width: `${lr.w.toFixed(2)}%`,
-                                  height: `${lr.h.toFixed(2)}%`,
-                                }}
-                                title={`${catShort} · ${leaf.label}${leaf.count > 1 ? ` ×${leaf.count}` : ''}: ${fmtNum(leaf.tokens)} tokens (${fmtPct(pct)})`}
-                                onMouseEnter={() =>
-                                  setHoverLeaf({
-                                    catLabel: catShort,
-                                    color: bg,
-                                    label: leaf.label,
-                                    count: leaf.count,
-                                    tokens: leaf.tokens,
-                                    pct,
-                                    clickable,
-                                  })
-                                }
-                                onClick={() => {
-                                  if (seqNum !== null) onJumpStep(seqNum);
-                                  else if (leaf.query) onFilterTool(leaf.query);
-                                }}
-                              >
-                                {showFull ? (
-                                  <span className="ci-tm-leaf-txt">
-                                    {leaf.label} ({fmtCompact(leaf.tokens)})
-                                  </span>
-                                ) : showCompact ? (
-                                  <span className="ci-tm-leaf-txt">{fmtCompact(leaf.tokens)}</span>
-                                ) : null}
-                              </button>
-                            );
-                          })}
+              <div
+                ref={treemapRef}
+                className="ci-treemap"
+                onMouseLeave={() => setHoverLeaf(null)}
+              >
+                {treemapLayout.map(({ item: catItem, rect }) => {
+                  const catMeta = CATS.find((c) => c.key === catItem.cat);
+                  const bg = catMeta?.color || 'var(--cat-system)';
+                  const catShort = CAT_ZH_LABEL[catItem.cat].split(' ')[0];
+                  const childRects =
+                    catItem.blocks.length > 0
+                      ? squarify(catItem.blocks, { x: 0, y: 0, w: 100, h: 100 })
+                      : [];
+                  return (
+                    <div
+                      key={catItem.cat}
+                      className="ci-tm-group"
+                      style={{
+                        left: `${rect.x.toFixed(2)}%`,
+                        top: `${rect.y.toFixed(2)}%`,
+                        width: `${rect.w.toFixed(2)}%`,
+                        height: `${rect.h.toFixed(2)}%`,
+                        ['--tm-col' as string]: bg,
+                      }}
+                    >
+                      {rect.w > 9 && rect.h > 8 ? (
+                        <div className="ci-tm-head" onMouseEnter={() => setHoverLeaf(null)}>
+                          <span>{catShort}</span>
+                          {rect.w > 16 ? <span>{fmtCompact(catItem.tokens)}</span> : null}
                         </div>
+                      ) : null}
+                      <div className="ci-tm-body">
+                        {childRects.map(({ item: leaf, rect: lr }) => {
+                          const seqMatch = leaf.elem?.match(/^n(\d+)$/);
+                          const seqNum = seqMatch ? Number(seqMatch[1]) : null;
+                          const absW = (rect.w * lr.w) / 100;
+                          const absH = (rect.h * lr.h) / 100;
+                          const showFull = absW > 11 && absH > 7;
+                          const showCompact = !showFull && absW > 5.5 && absH > 5.5;
+                          const clickable = seqNum !== null || Boolean(leaf.query);
+                          const pct = (leaf.tokens / treemapTotal) * 100;
+                          const positionTooltip = (anchorX: number, anchorY: number, box: DOMRect) => {
+                            const tipW = Math.min(220, Math.max(130, box.width - 16));
+                            const rawLeft = anchorX + 12 + tipW <= box.width - 8 ? anchorX + 12 : anchorX - tipW - 12;
+                            const left = Math.max(8, Math.min(rawLeft, box.width - tipW - 8));
+                            const above = anchorY > box.height * 0.58;
+                            const top = above
+                              ? Math.max(72, anchorY - 10)
+                              : Math.min(box.height - 72, anchorY + 12);
+                            setHoverLeaf({
+                              catLabel: catShort,
+                              color: bg,
+                              label: leaf.label,
+                              count: leaf.count,
+                              tokens: leaf.tokens,
+                              pct,
+                              clickable,
+                              left,
+                              top,
+                              above,
+                            });
+                          };
+                          const updateHoverPos = (ev: React.MouseEvent<HTMLButtonElement>) => {
+                            const box = treemapRef.current?.getBoundingClientRect();
+                            if (!box) return;
+                            positionTooltip(ev.clientX - box.left, ev.clientY - box.top, box);
+                          };
+                          const showFocusTip = (ev: React.FocusEvent<HTMLButtonElement>) => {
+                            const box = treemapRef.current?.getBoundingClientRect();
+                            if (!box) return;
+                            const r = ev.currentTarget.getBoundingClientRect();
+                            positionTooltip(r.left - box.left + r.width / 2, r.top - box.top + r.height / 2, box);
+                          };
+                          return (
+                            <button
+                              key={leaf.key}
+                              type="button"
+                              className={`ci-tm-leaf ${clickable ? '' : 'static'}`}
+                              style={{
+                                left: `${lr.x.toFixed(2)}%`,
+                                top: `${lr.y.toFixed(2)}%`,
+                                width: `${lr.w.toFixed(2)}%`,
+                                height: `${lr.h.toFixed(2)}%`,
+                              }}
+                              onMouseEnter={updateHoverPos}
+                              onMouseMove={updateHoverPos}
+                              onFocus={showFocusTip}
+                              onBlur={() => setHoverLeaf(null)}
+                              onClick={() => {
+                                if (seqNum !== null) onJumpStep(seqNum);
+                                else if (leaf.query) onFilterTool(leaf.query);
+                              }}
+                            >
+                              {showFull ? (
+                                <span className="ci-tm-leaf-txt">
+                                  {leaf.label} ({fmtCompact(leaf.tokens)})
+                                </span>
+                              ) : showCompact ? (
+                                <span className="ci-tm-leaf-txt">{fmtCompact(leaf.tokens)}</span>
+                              ) : null}
+                            </button>
+                          );
+                        })}
                       </div>
-                    );
-                  })}
-                </div>
-                <div className="ci-tm-status">
-                  {hoverLeaf ? (
-                    <>
+                    </div>
+                  );
+                })}
+                {hoverLeaf ? (
+                  <div
+                    className={`ci-float-tip ${hoverLeaf.above ? 'above' : ''}`}
+                    style={{ left: hoverLeaf.left, top: hoverLeaf.top }}
+                  >
+                    <div className="ci-float-tip-head">
                       <span className="ci-dot" style={{ background: hoverLeaf.color }} />
                       <strong>{hoverLeaf.catLabel}</strong>
-                      <span className="ci-tm-status-lbl">
-                        {hoverLeaf.label}
-                        {hoverLeaf.count > 1 ? ` ×${hoverLeaf.count}` : ''}
+                      <span className="ci-float-tip-val">
+                        {fmtCompact(hoverLeaf.tokens)} ({fmtPct(hoverLeaf.pct)})
                       </span>
-                      <span className="spacer" />
-                      <span className="ci-tm-status-meta">
-                        <strong>{fmtCompact(hoverLeaf.tokens)}</strong> ({fmtPct(hoverLeaf.pct)})
-                        {hoverLeaf.clickable ? ' · 点击跳转检视' : ''}
-                      </span>
-                    </>
-                  ) : (
-                    <span>面积代表活跃上下文占比 · 悬停方块查看明细，点击跳转对应步骤</span>
-                  )}
-                </div>
-              </>
+                    </div>
+                    <div className="ci-float-tip-sub">
+                      {hoverLeaf.label}
+                      {hoverLeaf.count > 1 ? ` ×${hoverLeaf.count}` : ''} · {fmtNum(hoverLeaf.tokens)} tok
+                    </div>
+                    {hoverLeaf.clickable ? (
+                      <div className="ci-float-tip-hint">点击跳转检视</div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             )
           ) : (
             <div className="ci-hs-groups">

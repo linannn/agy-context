@@ -240,6 +240,15 @@ export function OverviewTab(props: {
   const headroomPct = reserve ? (reserve.headroom / cap) * 100 : 0;
   const outputResPct = reserve ? (reserve.output / cap) * 100 : 0;
 
+  const billedTotal = Math.max(1, s.totalBilledTokens || 0);
+  const billedIoParts = [
+    { key: 'input', label: '新输入', value: s.sessionInputTokens || 0, color: 'var(--color-blue-500)' },
+    { key: 'cache', label: 'Cache 读取', value: s.sessionCacheReadTokens || 0, color: 'var(--color-green-500)' },
+    { key: 'output', label: '输出', value: s.totalOutputTokens || 0, color: 'var(--color-amber-500)' },
+  ];
+  const llmTimeShare =
+    snap.timing.activeMs > 0 ? Math.round((snap.timing.llmMs / snap.timing.activeMs) * 100) : 0;
+
   return (
     <div className="ci-tab-stack">
       {alertInfo ? (
@@ -391,18 +400,52 @@ export function OverviewTab(props: {
         </div>
       </section>
 
-      {/* 3. Concise 4-Tile KPI Scorecard */}
-      <section className="ci-kpi-grid">
-        <div
-          className="ci-kpi-card"
-          title={`会话累计总消耗 ${fmtNum(s.totalBilledTokens)} tokens（新输入 ${fmtNum(s.sessionInputTokens)} + Cache ${fmtNum(s.sessionCacheReadTokens)} + 输出 ${fmtNum(s.totalOutputTokens)}）`}
-        >
-          <span className="ci-label-sm">会话累计消耗</span>
-          <span className="ci-kpi-val">{fmtCompact(s.totalBilledTokens)}</span>
-          <span className="ci-kpi-sub">
-            新输入 {fmtCompact(s.sessionInputTokens)} · Cache {fmtCompact(s.sessionCacheReadTokens)}
-          </span>
+      {/* 3. Session Cumulative Token Consumption Card (Input / Cache / Output breakdown) */}
+      <section className="ci-card">
+        <div className="ci-card-head">
+          <div>
+            <h2 className="ci-card-title">会话累计消耗</h2>
+            <span className="ci-card-sub">
+              输入合计 {fmtCompact(s.sessionTotalPromptTokens)} · 输出合计 {fmtCompact(s.totalOutputTokens)}
+            </span>
+          </div>
+          <div
+            className="ci-usage-main"
+            title={`总计 ${fmtNum(s.totalBilledTokens)} tokens（新输入 ${fmtNum(s.sessionInputTokens)} + Cache ${fmtNum(s.sessionCacheReadTokens)} + 输出 ${fmtNum(s.totalOutputTokens)}）`}
+          >
+            {fmtCompact(s.totalBilledTokens)}
+          </div>
         </div>
+
+        <div className="ci-io-bar" role="img" aria-label="会话输入输出 Token 占比条">
+          {billedIoParts
+            .filter((p) => p.value > 0)
+            .map((p) => (
+              <span
+                key={p.key}
+                style={{
+                  width: `${Math.max(0.8, (p.value / billedTotal) * 100).toFixed(2)}%`,
+                  background: p.color,
+                }}
+                title={`${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / billedTotal) * 100)})`}
+              />
+            ))}
+        </div>
+
+        <div className="ci-io-legend">
+          {billedIoParts.map((p) => (
+            <span key={p.key} className="ci-io-item" title={`${p.label}: ${fmtNum(p.value)} tokens`}>
+              <i style={{ background: p.color }} />
+              <span>{p.label}</span>
+              <strong>{fmtCompact(p.value)}</strong>
+              <em>{fmtPct((p.value / billedTotal) * 100, 1)}</em>
+            </span>
+          ))}
+        </div>
+      </section>
+
+      {/* 4. Concise 4-Tile KPI Scorecard (non-overlapping orthogonal metrics) */}
+      <section className="ci-kpi-grid">
         <div
           className="ci-kpi-card"
           title={`累计 Cache ${fmtNum(s.sessionCacheReadTokens)} / ${fmtNum(s.sessionTotalPromptTokens)}`}
@@ -415,20 +458,15 @@ export function OverviewTab(props: {
         </div>
         <div
           className="ci-kpi-card"
-          title={`累计输出 ${fmtNum(s.totalOutputTokens)} tokens · 最近一次输出 ${fmtNum(s.latestOutputTokens)} tokens`}
+          title={`活跃耗时 ${fmtDuration(snap.timing.activeMs)}（模型推理 ${fmtDuration(snap.timing.llmMs)} · 工具执行 ${fmtDuration(snap.timing.toolBusyMs)}）`}
         >
-          <span className="ci-label-sm">累计输出</span>
-          <span className="ci-kpi-val">{fmtCompact(s.totalOutputTokens)}</span>
+          <span className="ci-label-sm">活跃耗时</span>
+          <span className="ci-kpi-val">
+            {snap.timing.activeMs > 0 ? fmtDuration(snap.timing.activeMs) : '—'}
+          </span>
           <span className="ci-kpi-sub">
-            {snap.timing.activeMs > 0 || snap.timing.tps > 0 ? (
-              <>
-                {snap.timing.activeMs > 0 ? `活跃 ${fmtDuration(snap.timing.activeMs)}` : ''}
-                {snap.timing.activeMs > 0 && snap.timing.tps > 0 ? ' · ' : ''}
-                {snap.timing.tps > 0 ? `${snap.timing.tps.toFixed(0)} tok/s` : ''}
-              </>
-            ) : (
-              `共 ${c.steps} 次模型回复`
-            )}
+            {snap.timing.tps > 0 ? `${snap.timing.tps.toFixed(0)} tok/s` : `共 ${c.steps} 次调用`}
+            {llmTimeShare > 0 ? ` · 推理占 ${llmTimeShare}%` : ''}
           </span>
         </div>
         <div className="ci-kpi-card" title={`共 ${c.totalSteps} 步 · 活跃 ${c.activeSteps} 步 · ${c.turns} 轮用户对话`}>
@@ -438,6 +476,16 @@ export function OverviewTab(props: {
           </span>
           <span className="ci-kpi-sub">
             活跃 {c.activeSteps} 步 · {c.turns} 轮
+          </span>
+        </div>
+        <div
+          className="ci-kpi-card"
+          title={`工具调用 ${c.toolCalls} 次 · 读 ${c.fileReads} · 改 ${c.fileWrites} · 搜 ${c.fileSearches} · 命令 ${c.commands}`}
+        >
+          <span className="ci-label-sm">工具 / 文件活动</span>
+          <span className="ci-kpi-val">{c.toolCalls} 次</span>
+          <span className="ci-kpi-sub">
+            读 {c.fileReads} · 改 {c.fileWrites} · 命令 {c.commands}
           </span>
         </div>
       </section>

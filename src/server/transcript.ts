@@ -1803,12 +1803,22 @@ export function buildContextSnapshot(
         const uuidMatch = (s.rawContent || s.preview || '').match(UUID_RE);
         const subId = uuidMatch ? uuidMatch[0] : '';
         const role = String(tc.args.Role || tc.args.TypeName || 'Subagent');
+        const rawPromptVal = tc.args.Prompt;
+        const rawPromptStr =
+          typeof rawPromptVal === 'string'
+            ? rawPromptVal.trim()
+            : rawPromptVal && typeof rawPromptVal === 'object'
+              ? JSON.stringify(rawPromptVal, null, 2)
+              : '';
+        const clippedPrompt =
+          rawPromptStr.length > 4000 ? `${rawPromptStr.slice(0, 4000)}\n…` : rawPromptStr;
         subagents.push({
           stepIndex: s.stepIndex,
           role,
           typeName: String(tc.args.TypeName || ''),
           model: String(tc.args.Model || 'inherit'),
           conversationId: subId,
+          ...(clippedPrompt ? { prompt: clippedPrompt } : {}),
           tokens: s.tokens || s.estTokens,
           status: s.status,
           time: s.time,
@@ -2109,6 +2119,12 @@ export function analyzeConversation(
 
   const hit = parseCache.get(path);
   if (hit && hit.key === key) {
+    if (options.includeLocalConfig !== false && !hit.snapshot.localConfigRef) {
+      hit.snapshot = {
+        ...hit.snapshot,
+        localConfigRef: getLocalConfigRef(inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands)),
+      };
+    }
     setParseCache(path, hit);
     return hit.snapshot;
   }
@@ -2236,7 +2252,7 @@ export function readStepDetail(
 }
 
 export function loadStepDetail(appData: string, convId: string, stepIndex: number): StepDetailResponse | null {
-  const snap = analyzeConversation(appData, convId);
+  const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
   if (!snap) return null;
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return null;

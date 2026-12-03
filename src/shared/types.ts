@@ -315,6 +315,7 @@ export interface SubagentRef {
   typeName: string;
   model: string;
   conversationId: string;
+  prompt?: string;
   tokens: number;
   status: string;
   time: number;
@@ -390,6 +391,8 @@ export interface SessionSummary {
   project?: string;
   projectId?: string;
   workspaceRoot?: string;
+  parentConversationId?: string;
+  parentTitle?: string;
   hasFleet: boolean;
   subagentCount: number;
 }
@@ -600,8 +603,26 @@ export interface InsightsTallyRow {
   count: number;
   sessions: number;
   tokens?: number;
+  durationMs?: number;
   description?: string;
   path?: string;
+}
+
+export interface InsightsModelRow {
+  model: string;
+  shortName: string;
+  tokens: number;
+  outputTokens: number;
+  llmMs: number;
+  calls: number;
+  tps: number;
+}
+
+export interface InsightsCategorySessionRef {
+  id: string;
+  title: string;
+  project: string;
+  tokens: number;
 }
 
 export interface InsightsSnapshot {
@@ -642,6 +663,11 @@ export interface InsightsSnapshot {
   skills: InsightsTallyRow[];
   tools: InsightsTallyRow[];
   commands: InsightsTallyRow[];
+  toolTokenTally: InsightsTallyRow[];
+  skillTokenTally: InsightsTallyRow[];
+  cmdDurationTally: InsightsTallyRow[];
+  models: InsightsModelRow[];
+  categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>>;
   sessions: InsightsSessionCard[];
 }
 

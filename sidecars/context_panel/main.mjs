@@ -2316,12 +2316,17 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         const uuidMatch = (s.rawContent || s.preview || "").match(UUID_RE);
         const subId = uuidMatch ? uuidMatch[0] : "";
         const role = String(tc.args.Role || tc.args.TypeName || "Subagent");
+        const rawPromptVal = tc.args.Prompt;
+        const rawPromptStr = typeof rawPromptVal === "string" ? rawPromptVal.trim() : rawPromptVal && typeof rawPromptVal === "object" ? JSON.stringify(rawPromptVal, null, 2) : "";
+        const clippedPrompt = rawPromptStr.length > 4e3 ? `${rawPromptStr.slice(0, 4e3)}
+\u2026` : rawPromptStr;
         subagents.push({
           stepIndex: s.stepIndex,
           role,
           typeName: String(tc.args.TypeName || ""),
           model: String(tc.args.Model || "inherit"),
           conversationId: subId,
+          ...clippedPrompt ? { prompt: clippedPrompt } : {},
           tokens: s.tokens || s.estTokens,
           status: s.status,
           time: s.time
@@ -2591,6 +2596,12 @@ function analyzeConversation(appData, convId, options = {}) {
   const key = `${path}:${stat.mtime}:${stat.size}:${stat.ino}`;
   const hit = parseCache.get(path);
   if (hit && hit.key === key) {
+    if (options.includeLocalConfig !== false && !hit.snapshot.localConfigRef) {
+      hit.snapshot = {
+        ...hit.snapshot,
+        localConfigRef: getLocalConfigRef(inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands))
+      };
+    }
     setParseCache(path, hit);
     return hit.snapshot;
   }
@@ -2705,7 +2716,7 @@ function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPL
   }
 }
 function loadStepDetail(appData, convId, stepIndex) {
-  const snap = analyzeConversation(appData, convId);
+  const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
   if (!snap) return null;
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return null;
@@ -2837,6 +2848,36 @@ function locateAppData(appDataDirs, convId) {
   }
   return null;
 }
+function stripMessageEnvelope(raw) {
+  const text = (raw || "").trim();
+  if (!text) return "";
+  const m = /^\[Message\][^\n]*?\bcontent=([\s\S]*)$/i.exec(text);
+  if (m && m[1]) return m[1].trim();
+  const idx = text.indexOf("content=");
+  if (text.startsWith("[Message]") && idx > 0) return text.slice(idx + 8).trim();
+  return text;
+}
+function clipText(raw, maxLen = 4e3) {
+  const clean = (raw || "").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen)}
+\u2026`;
+}
+function stringifyArg(val) {
+  if (typeof val === "string") return val.trim();
+  if (val && typeof val === "object") {
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+function messageFingerprint(fromId, toId, text) {
+  const norm = text.replace(/\s+/g, " ").trim().slice(0, 72);
+  return `${fromId}->${toId}:${norm}`;
+}
 function deriveStatus(runState, hasError, killed, lastType) {
   if (killed) return "killed";
   if (runState === "RUN_STATE_RUNNING") return "running";
@@ -2932,7 +2973,17 @@ async function buildFleetSnapshot(appDataDirs, convId) {
     const isSelf = id === convId;
     const displayName = nameMap.get(id) || roleMap.get(id) || meta?.title || (isRoot ? "Root Agent" : `Subagent ${id.slice(0, 6)}`);
     const lastNode = snap && snap.nodes.length > 0 ? snap.nodes[snap.nodes.length - 1] : null;
-    const lastAnswer = snap ? [...snap.nodes].reverse().find((n) => n.cat === "assistant" && n.preview) : null;
+    const assistantNodes = snap ? [...snap.nodes].reverse().filter((n) => n.cat === "assistant" && n.preview) : [];
+    const lastAnswer = assistantNodes.find((n) => n.assistantKind === "answer") || assistantNodes[0] || null;
+    let fullLastReply = "";
+    if (appData && lastAnswer) {
+      const detail = loadStepDetail(appData, id, lastAnswer.seq);
+      const fullContent = typeof detail?.step?.content === "string" ? detail.step.content.trim() : "";
+      if (fullContent) fullLastReply = clipText(fullContent, 4e3);
+    }
+    if (!fullLastReply && lastAnswer?.assistantKind === "answer") {
+      fullLastReply = lastAnswer.preview;
+    }
     const promptTokens = snap?.summary.currentPromptTokens || 0;
     const contextWindow = snap?.summary.contextWindow || 1e6;
     const occupancyPct = contextWindow > 0 ? Math.min(100, promptTokens / contextWindow * 100) : 0;
@@ -2959,7 +3010,7 @@ async function buildFleetSnapshot(appDataDirs, convId) {
       breakdown: snap?.current || emptyBreakdown(),
       createdAt: meta?.createTime || (snap?.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : 0),
       updatedAt: meta?.updateTime || (snap?.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : 0),
-      lastReply: lastAnswer?.preview,
+      lastReply: fullLastReply || void 0,
       errorText: lastNode?.hasError ? lastNode.preview : void 0,
       hasTranscript: Boolean(snap)
     });
@@ -2967,13 +3018,23 @@ async function buildFleetSnapshot(appDataDirs, convId) {
   const agentById = new Map(agents.map((a) => [a.id, a]));
   const agentByName = new Map(agents.map((a) => [a.name.toLowerCase(), a]));
   let evtSeq = 1;
+  const seenMessages = [];
+  const pendingReports = [];
   for (const agent of agents) {
     const snap = visitedSnaps.get(agent.id);
     if (!snap) continue;
+    const agentAppData = locateAppData(appDataDirs, agent.id);
     for (const sub of snap.subagents) {
       const target = sub.conversationId ? agentById.get(sub.conversationId) : void 0;
       const toId = target?.id || sub.conversationId || `pending-${sub.stepIndex}`;
       const toName = target?.name || sub.role;
+      let fullPrompt = sub.prompt || "";
+      if (!fullPrompt && agentAppData) {
+        const stepDet = loadStepDetail(agentAppData, agent.id, sub.stepIndex);
+        const argPrompt = stringifyArg(stepDet?.matchedTool?.args?.Prompt);
+        if (argPrompt) fullPrompt = clipText(argPrompt, 4e3);
+      }
+      const descText = fullPrompt || target?.duty || "";
       events.push({
         id: `del-${agent.id}-${sub.stepIndex}`,
         seq: evtSeq++,
@@ -2983,8 +3044,8 @@ async function buildFleetSnapshot(appDataDirs, convId) {
         fromName: agent.name,
         toId,
         toName,
-        preview: `Delegated ${sub.role} (${sub.typeName || sub.model})`,
-        text: target?.duty || `Invoked ${sub.role} (${sub.typeName || "subagent"}, model: ${sub.model})`,
+        preview: oneLine(descText || `\u59D4\u6D3E\u4EFB\u52A1\u7ED9 ${sub.role}`, 180),
+        text: descText || `\u59D4\u6D3E ${sub.role} (${sub.typeName || "subagent"}, model: ${sub.model})`,
         status: target?.status || sub.status,
         convId: agent.id,
         stepIndex: sub.stepIndex
@@ -2997,24 +3058,36 @@ async function buildFleetSnapshot(appDataDirs, convId) {
         ownerName: toName,
         status: taskStatus,
         kind: "subagent",
-        description: target?.duty,
+        description: descText || void 0,
         reply: target?.lastReply,
         createdAt: sub.time
       });
     }
     for (const node of snap.nodes) {
       if (node.tool === "send_message") {
+        const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
+        const rawMsg = stringifyArg(detail?.matchedTool?.args?.Message);
+        const msgText = rawMsg ? clipText(rawMsg, 4e3) : node.preview || node.label;
+        const rawRecipient = stringifyArg(detail?.matchedTool?.args?.Recipient);
+        const resolvedByRaw = rawRecipient ? agentById.get(rawRecipient) || agentByName.get(rawRecipient.toLowerCase()) : void 0;
+        const fallbackParent = !rawRecipient ? agentById.get(agent.parentId || rootId) : void 0;
+        const recipient = resolvedByRaw || fallbackParent;
+        const toId = recipient?.id || rawRecipient || agent.parentId || rootId;
+        const toName = recipient?.name || (rawRecipient ? `Subagent ${rawRecipient.slice(0, 6)}` : "Peer");
+        const kind = agent.parentId && agent.parentId === toId ? "report" : "message";
+        const fp = messageFingerprint(agent.id, toId, msgText);
+        seenMessages.push({ fp, time: node.time });
         events.push({
           id: `msg-${agent.id}-${node.seq}`,
           seq: evtSeq++,
           time: node.time,
-          kind: "message",
+          kind,
           fromId: agent.id,
           fromName: agent.name,
-          toId: agent.parentId || rootId,
-          toName: agentById.get(agent.parentId || rootId)?.name || "Peer",
-          preview: node.preview || node.label,
-          text: node.preview || node.label,
+          toId,
+          toName,
+          preview: oneLine(msgText, 180),
+          text: msgText,
           convId: agent.id,
           stepIndex: node.seq
         });
@@ -3023,23 +3096,34 @@ async function buildFleetSnapshot(appDataDirs, convId) {
         const senderId = m?.[1] || "";
         const sender = agentById.get(senderId);
         if (sender) {
-          events.push({
+          const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
+          const rawContent = typeof detail?.step?.content === "string" && detail.step.content.trim() ? detail.step.content : node.preview;
+          const cleanBody = clipText(stripMessageEnvelope(rawContent), 4e3);
+          const kind = sender.parentId && sender.parentId === agent.id ? "report" : "message";
+          pendingReports.push({
             id: `rep-${agent.id}-${node.seq}`,
             seq: evtSeq++,
             time: node.time,
-            kind: "report",
+            kind,
             fromId: sender.id,
             fromName: sender.name,
             toId: agent.id,
             toName: agent.name,
-            preview: node.preview,
-            text: node.preview,
+            preview: oneLine(cleanBody, 180),
+            text: cleanBody,
             convId: agent.id,
             stepIndex: node.seq
           });
         }
       }
     }
+  }
+  for (const rep of pendingReports) {
+    const fp = messageFingerprint(rep.fromId, rep.toId, rep.text);
+    const dup = seenMessages.some(
+      (sm) => sm.fp === fp && (sm.time === 0 || rep.time === 0 || Math.abs(sm.time - rep.time) <= 15e3)
+    );
+    if (!dup) events.push(rep);
   }
   if (swarm) {
     const boardPath = join4(swarm.swarmDir, "board.jsonl");
@@ -3146,7 +3230,7 @@ var backfillState = {
 };
 function cacheFilePath() {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join5(tmpdir(), "agy-context");
-  return join5(dir, "insights-cache.v2.json");
+  return join5(dir, "insights-cache.v3.json");
 }
 function toLocalHourKey(ts) {
   const d = new Date(ts);
@@ -3167,7 +3251,7 @@ function loadDiskCacheOnce() {
   try {
     if (!existsSync4(p)) return;
     const parsed = JSON.parse(readFileSync3(p, "utf-8"));
-    if (parsed?.version === 2 && parsed.sessions && typeof parsed.sessions === "object") {
+    if (parsed?.version === 3 && parsed.sessions && typeof parsed.sessions === "object") {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (entry && typeof entry.mtime === "number") indexMap.set(id, entry);
       }
@@ -3182,7 +3266,7 @@ function saveDiskCache() {
     const sessions = {};
     const entries = [...indexMap.entries()].sort((a, b) => b[1].updatedAt - a[1].updatedAt).slice(0, MAX_CORPUS_SESSIONS);
     for (const [k, v] of entries) sessions[k] = v;
-    writeFileSync(p, JSON.stringify({ version: 2, sessions }), "utf-8");
+    writeFileSync(p, JSON.stringify({ version: 3, sessions }), "utf-8");
   } catch {
   }
 }
@@ -3224,11 +3308,37 @@ function indexSingleSession(appData, id, mtime, size) {
     daily[toLocalDateKey(mtime)] = { billedTokens: 0, turns: 0, toolCalls: 0 };
   }
   const skills = {};
-  for (const s of snap.skillTally) skills[s.name] = s.count;
+  const skillTokens = {};
+  for (const s of snap.skillTally) {
+    skills[s.name] = s.count;
+    if (s.tokens > 0) skillTokens[s.name] = s.tokens;
+  }
   const tools = {};
-  for (const t of snap.toolTally) tools[t.name] = t.count;
+  const toolTokens = {};
+  for (const t of snap.toolTally) {
+    tools[t.name] = t.count;
+    if (t.tokens > 0) toolTokens[t.name] = t.tokens;
+  }
   const cmds = {};
-  for (const c of snap.commandTally) cmds[c.name] = c.count;
+  for (const c of snap.commandTally) {
+    cmds[c.name] = c.count;
+  }
+  const cmdDurationMs = {};
+  for (const c of snap.commands) {
+    if (c.durationMs > 0) {
+      cmdDurationMs[c.program] = (cmdDurationMs[c.program] || 0) + c.durationMs;
+    }
+  }
+  const models = {};
+  for (const r of snap.requests) {
+    const key = r.model || "unknown";
+    const cur = models[key] || { shortName: r.shortModel || key, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
+    cur.tokens += r.total + r.outputTokens;
+    cur.outputTokens += r.outputTokens;
+    cur.llmMs += r.llmMs;
+    cur.calls += 1;
+    models[key] = cur;
+  }
   const slicesArr = billedParts({
     current: snap.current,
     billedInputTokens: snap.summary.sessionTotalPromptTokens,
@@ -3279,8 +3389,12 @@ function indexSingleSession(appData, id, mtime, size) {
     daily,
     hourly,
     skills,
+    skillTokens,
     tools,
-    cmds
+    toolTokens,
+    cmds,
+    cmdDurationMs,
+    models
   };
   indexMap.set(id, summary);
   return summary;
@@ -3547,6 +3661,8 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const skillMap = /* @__PURE__ */ new Map();
   const toolMap = /* @__PURE__ */ new Map();
   const cmdMap = /* @__PURE__ */ new Map();
+  const modelMap = /* @__PURE__ */ new Map();
+  const catSessionsMap = /* @__PURE__ */ new Map();
   const sessions = [];
   for (const s of inRange) {
     const meta = convMetaMap.get(s.id);
@@ -3572,7 +3688,13 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     llmCalls += s.llmCalls;
     compactions += s.compactions;
     for (const key of RING_ORDER) {
-      sliceTotals[key] += s.billedSlices[key] || 0;
+      const sliceVal = s.billedSlices[key] || 0;
+      sliceTotals[key] += sliceVal;
+      if (sliceVal > 0) {
+        const list = catSessionsMap.get(key) || [];
+        list.push({ id: s.id, title, project, tokens: sliceVal });
+        catSessionsMap.set(key, list);
+      }
     }
     const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
     pEntry.count += 1;
@@ -3581,22 +3703,42 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
     for (const [name, cnt] of Object.entries(s.skills)) {
-      const e = skillMap.get(name) || { name, count: 0, sessions: 0 };
+      const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
       e.count += cnt;
       e.sessions += 1;
+      e.tokens += s.skillTokens?.[name] || 0;
       skillMap.set(name, e);
     }
     for (const [name, cnt] of Object.entries(s.tools)) {
-      const e = toolMap.get(name) || { name, count: 0, sessions: 0 };
+      const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
       e.count += cnt;
       e.sessions += 1;
+      e.tokens += s.toolTokens?.[name] || 0;
       toolMap.set(name, e);
     }
     for (const [name, cnt] of Object.entries(s.cmds)) {
-      const e = cmdMap.get(name) || { name, count: 0, sessions: 0 };
+      const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
       e.count += cnt;
       e.sessions += 1;
+      e.durationMs += s.cmdDurationMs?.[name] || 0;
       cmdMap.set(name, e);
+    }
+    if (s.models) {
+      for (const [mKey, mVal] of Object.entries(s.models)) {
+        const e = modelMap.get(mKey) || {
+          model: mKey,
+          shortName: mVal.shortName,
+          tokens: 0,
+          outputTokens: 0,
+          llmMs: 0,
+          calls: 0
+        };
+        e.tokens += mVal.tokens;
+        e.outputTokens += mVal.outputTokens;
+        e.llmMs += mVal.llmMs;
+        e.calls += mVal.calls;
+        modelMap.set(mKey, e);
+      }
     }
     sessions.push({
       id: s.id,
@@ -3647,6 +3789,20 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   });
   const tools = [...toolMap.values()].sort((a, b) => b.count - a.count || b.sessions - a.sessions).slice(0, 40);
   const commands = [...cmdMap.values()].sort((a, b) => b.count - a.count || b.sessions - a.sessions).slice(0, 40);
+  const toolTokenTally = [...toolMap.values()].filter((t) => t.tokens > 0).sort((a, b) => b.tokens - a.tokens || b.count - a.count).slice(0, 15);
+  const skillTokenTally = [...skillMap.values()].filter((sk) => sk.tokens > 0).sort((a, b) => b.tokens - a.tokens || b.count - a.count).slice(0, 15).map((sk) => {
+    const cat = skillCatalog.get(sk.name);
+    return { ...sk, description: cat?.description, path: cat?.path };
+  });
+  const cmdDurationTally = [...cmdMap.values()].sort((a, b) => b.durationMs - a.durationMs || b.count - a.count).slice(0, 15);
+  const models = [...modelMap.values()].sort((a, b) => b.llmMs - a.llmMs || b.tokens - a.tokens).slice(0, 12).map((m) => ({
+    ...m,
+    tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round(m.outputTokens / (m.llmMs / 1e3) * 10) / 10 : 0
+  }));
+  const categoryTopSessions = {};
+  for (const [key, list] of catSessionsMap.entries()) {
+    categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
+  }
   return {
     range: { preset, from, to },
     backfill: {
@@ -3692,6 +3848,11 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     skills,
     tools,
     commands,
+    toolTokenTally,
+    skillTokenTally,
+    cmdDurationTally,
+    models,
+    categoryTopSessions,
     sessions
   };
 }
@@ -3822,7 +3983,22 @@ app.api(
         recentConversations
       };
     }
-    const title = resolveDisplayTitle(appData, conv);
+    let parentConversationId = meta?.parentConversationId || "";
+    let parentTitle = "";
+    let subagentRole = "";
+    if (parentConversationId && ID_RE.test(parentConversationId)) {
+      const parentAppData = locateConversationAppData(appDataDirs, parentConversationId);
+      parentTitle = resolveDisplayTitle(parentAppData, parentConversationId);
+      if (parentAppData) {
+        const parentSnap = analyzeConversation(parentAppData, parentConversationId, { includeLocalConfig: false });
+        const matchedSub = parentSnap?.subagents.find((sub) => sub.conversationId === conv);
+        if (matchedSub?.role) subagentRole = matchedSub.role;
+      }
+    }
+    let title = resolveDisplayTitle(appData, conv);
+    if (parentConversationId && (!meta?.title || title === conv.slice(0, 8))) {
+      title = subagentRole ? `\u5B50\u4EE3\u7406 \xB7 ${subagentRole}` : `\u5B50\u4EE3\u7406 \xB7 ${conv.slice(0, 8)}`;
+    }
     const running = meta?.runState === "RUN_STATE_RUNNING";
     const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
     const proj = resolveProjectDisplay(
@@ -3831,7 +4007,7 @@ app.api(
       Boolean(snap.summary.workspaceRoot)
     );
     const projectId = meta?.projectId || wsRoot || void 0;
-    const etag = `${snap.etag}|${title}|${running ? "1" : "0"}|${proj.name}|${projectId || ""}`;
+    const etag = `${snap.etag}|${title}|${running ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}`;
     if (data.etag && data.etag === etag) {
       return {
         conversationId: conv,
@@ -3851,7 +4027,9 @@ app.api(
         ...snap.summary,
         running,
         project: proj.id !== "__unlinked__" ? proj.name : void 0,
-        projectId
+        projectId,
+        ...parentConversationId ? { parentConversationId } : {},
+        ...parentTitle ? { parentTitle } : {}
       },
       recentConversations
     };

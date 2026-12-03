@@ -221,6 +221,59 @@ html, body, #root {
   color: var(--cat-assistant);
 }
 
+/* Return Banner when inspecting subagent or another session */
+.ci-return-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 5px 9px;
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--ci-primary) 10%, var(--ci-card));
+  border: 1px solid color-mix(in srgb, var(--ci-primary) 28%, transparent);
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-2);
+}
+.ci-return-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ci-return-text strong { color: var(--ci-fg); font-weight: 600; }
+.ci-return-actions {
+  flex: none;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ci-return-btn {
+  border: 1px solid color-mix(in srgb, var(--ci-primary) 42%, transparent);
+  background: color-mix(in srgb, var(--ci-primary) 14%, var(--ci-card));
+  color: var(--ci-primary);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ci-return-btn:hover {
+  background: color-mix(in srgb, var(--ci-primary) 22%, var(--ci-card));
+}
+.ci-return-btn.secondary {
+  border-color: var(--ci-border);
+  background: var(--ci-card);
+  color: var(--ci-fg-2);
+  font-weight: 500;
+}
+.ci-return-btn.secondary:hover {
+  background: var(--ci-hover);
+  color: var(--ci-fg);
+}
+
 /* Original crisp underline Tabs (unified with Fleet & Insights) */
 .ci-tabs {
   display: flex;
@@ -493,6 +546,33 @@ html, body, #root {
 .ci-dot { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 .ci-dot.round { border-radius: 50%; }
 .ci-dot.free { background: var(--ci-fill); border: 1px solid var(--ci-border); }
+
+/* Overview Input / Cache / Output Billing Bar */
+.ci-io-bar {
+  display: flex;
+  width: 100%;
+  height: 9px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--ci-fill);
+}
+.ci-io-bar > span { height: 100%; }
+.ci-io-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ci-io-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ci-io-item i { width: 7px; height: 7px; border-radius: 2px; flex: none; }
+.ci-io-item strong { color: var(--ci-fg); font-weight: 600; }
+.ci-io-item em { font-style: normal; color: var(--ci-fg-muted); font-size: 10px; }
 
 /* 4-Tile KPI Grid */
 .ci-kpi-grid {
@@ -1032,28 +1112,37 @@ html, body, #root {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.ci-tm-status {
+.ci-float-tip {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  width: min(220px, calc(100% - 16px));
+  padding: 6px 9px;
+  border-radius: var(--r-md);
+  background: var(--ci-card);
+  border: 1px solid var(--ci-card-border);
+  box-shadow: var(--lc-shadow-pop);
+  font-size: var(--text-2xs);
+  color: var(--ci-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ci-float-tip.above { transform: translateY(-100%); }
+.ci-float-tip-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 24px;
-  padding: 4px 8px;
-  border-radius: var(--r-sm);
-  background: var(--ci-field);
-  border: 1px solid var(--ci-border);
-  font-size: var(--text-2xs);
-  color: var(--ci-fg-muted);
+  gap: 5px;
   font-variant-numeric: tabular-nums;
 }
-.ci-tm-status strong { color: var(--ci-fg); flex: none; white-space: nowrap; }
-.ci-tm-status-meta { flex: none; white-space: nowrap; }
-.ci-tm-status-lbl {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.ci-float-tip-val { margin-left: auto; font-weight: 600; color: var(--ci-fg); }
+.ci-float-tip-sub {
+  color: var(--ci-fg-muted);
   font-family: var(--ci-mono);
+  word-break: break-all;
+  line-height: 1.35;
 }
+.ci-float-tip-hint { color: var(--ci-primary); font-size: 10px; }
 .ci-fold-head-inline {
   width: auto;
   flex: 0 1 auto;

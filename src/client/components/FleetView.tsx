@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { FleetAgent, FleetEvent, FleetSnapshot } from '../../shared/types.ts';
 import { CATS, pressureColorOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtPct, fmtTime, initialsOf } from '../../shared/format.ts';
-import { openHostConversation } from '../api.ts';
+import { currentHostConversationId, openHostConversation } from '../api.ts';
 import { makeT, type Locale } from '../i18n.ts';
 import { Card, IconList, IconNetwork } from './Primitives.tsx';
 
@@ -32,10 +32,25 @@ const TASK_STATUS_LABEL: Record<'in_progress' | 'pending' | 'done' | 'failed', s
 
 const EVENT_KIND_LABEL: Record<FleetEvent['kind'], string> = {
   delegation: '发起委派',
-  message: '发送消息',
-  report: '返回结果',
+  message: '追问消息',
+  report: '返回汇报',
   board: '协作板',
 };
+
+const BRIEF_LIMIT = 140;
+
+function makeBrief(text: string): { brief: string; expandable: boolean } {
+  const trimmed = text.trim();
+  const flat = trimmed.replace(/\s+/g, ' ');
+  const hasMultiline = trimmed.includes('\n') && trimmed.length > 60;
+  if (flat.length <= BRIEF_LIMIT && !hasMultiline) {
+    return { brief: flat, expandable: false };
+  }
+  return {
+    brief: flat.length > BRIEF_LIMIT ? `${flat.slice(0, BRIEF_LIMIT)}…` : flat,
+    expandable: true,
+  };
+}
 
 function layoutAgentTree(agents: readonly FleetAgent[]): { nodes: LaidAgent[]; width: number; height: number } {
   if (agents.length === 0) return { nodes: [], width: 0, height: 0 };
@@ -113,16 +128,14 @@ export function FleetView(props: {
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [filterSelectedOnly, setFilterSelectedOnly] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedAgentId(null);
-    setFilterSelectedOnly(false);
     setExpandedTaskId(null);
     setExpandedEventId(null);
-  }, [fleet?.rootId]);
+  }, [fleet?.rootId, fleet?.currentId]);
 
   const agents = fleet?.agents || [];
   const events = fleet?.events || [];
@@ -144,17 +157,22 @@ export function FleetView(props: {
   const tree = useMemo(() => layoutAgentTree(agents), [agents]);
   const posById = useMemo(() => new Map(tree.nodes.map((n) => [n.agent.id, n])), [tree.nodes]);
 
+  // Direct linkage: Root shows all delegated tasks; clicking a specific subagent filters to that subagent
   const visibleTasks = useMemo(() => {
-    if (!filterSelectedOnly || !activeAgent || activeAgent.isRoot) return tasks;
+    if (!activeAgent || activeAgent.isRoot) return tasks;
     return tasks.filter((tk) => tk.ownerId === activeAgent.id);
-  }, [tasks, filterSelectedOnly, activeAgent]);
+  }, [tasks, activeAgent]);
 
-  // Extra inter-agent messages / board posts (excluding delegation events already covered by tasks)
-  const extraEvents = useMemo(() => {
-    const base = tasks.length > 0 ? events.filter((e) => e.kind !== 'delegation') : events;
-    if (!filterSelectedOnly || !activeAgent || activeAgent.isRoot) return base;
-    return base.filter((ev) => ev.fromId === activeAgent.id || ev.toId === activeAgent.id);
-  }, [events, tasks.length, filterSelectedOnly, activeAgent]);
+  // Chronological interaction timeline (delegations, messages, reports, board posts) linked to active node
+  const timelineEvents = useMemo(() => {
+    const base =
+      !activeAgent || activeAgent.isRoot
+        ? events
+        : events.filter((ev) => ev.fromId === activeAgent.id || ev.toId === activeAgent.id);
+    return [...base].sort((a, b) => (a.time - b.time) || (a.seq - b.seq));
+  }, [events, activeAgent]);
+
+  const hostConvId = currentHostConversationId();
 
   if (loading && !fleet) {
     return (
@@ -177,6 +195,8 @@ export function FleetView(props: {
     );
   }
 
+  const isSelectedHost = Boolean(activeAgent && hostConvId && activeAgent.id === hostConvId);
+
   return (
     <div className="lc-pulse">
       {/* Compact Header */}
@@ -197,7 +217,7 @@ export function FleetView(props: {
             </span>
             <h2>{fleet.swarmTitle || '多代理拓扑'}</h2>
           </div>
-          <p className="lc-pulse-sub">点击上方节点切换查看对象，下方展示委派任务与返回结论</p>
+          <p className="lc-pulse-sub">点击节点联动下方任务与时间线：选主会话看全局，选子代理看其明细</p>
         </div>
 
         <div className="lc-pulse-stats">
@@ -220,11 +240,11 @@ export function FleetView(props: {
         </div>
       </header>
 
-      {/* 1. Agent Network Tree (clear root/subagent hierarchy, directional arrows, stable action bar) */}
+      {/* 1. Agent Network Tree */}
       <Card
         title="智能体网络"
         icon={<IconNetwork />}
-        right={<span className="lc-card-sub">点击节点选择 · 共 {agents.length} 个</span>}
+        right={<span className="lc-card-sub">点击节点联动筛选 · 共 {agents.length} 个</span>}
       >
         <div className="lc-agents-stage">
           <div className="lc-agents-canvas" style={{ width: tree.width, height: tree.height }}>
@@ -290,7 +310,7 @@ export function FleetView(props: {
                   key={agent.id}
                   type="button"
                   aria-pressed={selected}
-                  className={`lc-agent-card ${agent.isRoot ? 'lc-agent-card-root' : ''} ${selected ? 'lc-agent-card-pinned' : ''}`}
+                  className={`lc-agent-card ${agent.isRoot ? 'lc-agent-card-root' : ''} ${agent.isSelf ? 'lc-agent-card-self' : ''} ${selected ? 'lc-agent-card-pinned' : ''}`}
                   style={{ left: x, top: y, width: w, '--lc-member-hue': agent.hue } as React.CSSProperties}
                   onClick={() => setSelectedAgentId(agent.id)}
                 >
@@ -298,7 +318,12 @@ export function FleetView(props: {
                     <span className={`lc-role-pill ${agent.isRoot ? 'root' : 'sub'}`}>
                       {agent.isRoot ? '主会话' : '子代理'}
                     </span>
-                    {agent.isSelf ? <span className="lc-role-pill self">当前</span> : null}
+                    {agent.isSelf ? (
+                      <span className="lc-role-pill self">
+                        <i className="lc-self-dot" aria-hidden="true" />
+                        当前
+                      </span>
+                    ) : null}
                     <span className="spacer" />
                     <span
                       className="lc-br-tag"
@@ -354,7 +379,7 @@ export function FleetView(props: {
           </div>
         </div>
 
-        {/* Fixed-layout action bar: buttons stay pinned on the right regardless of agent name length */}
+        {/* Single-row stable action bar; hides no-op "打开会话" when already on host conversation */}
         {activeAgent ? (
           <div className="lc-agent-actions">
             <div className="lc-agent-actions-info">
@@ -377,59 +402,49 @@ export function FleetView(props: {
                   className="lc-pill-btn"
                   onClick={() => onInspectSession(activeAgent.id)}
                 >
-                  {t('fleet.inspectHere')}
+                  {activeAgent.isSelf ? '查看总览' : t('fleet.inspectHere')}
                 </button>
               ) : null}
-              <button
-                type="button"
-                className="lc-pill-btn"
-                onClick={() => {
-                  if (!openHostConversation(activeAgent.id)) {
-                    onToast('打开会话需在 Antigravity 桌面端中运行');
-                  }
-                }}
-              >
-                {t('fleet.openConv')}
-              </button>
+              {!isSelectedHost ? (
+                <button
+                  type="button"
+                  className="lc-pill-btn"
+                  onClick={() => {
+                    if (!openHostConversation(activeAgent.id)) {
+                      onToast('打开会话需在 Antigravity 桌面端中运行');
+                    }
+                  }}
+                >
+                  {t('fleet.openConv')}
+                </button>
+              ) : null}
             </div>
           </div>
         ) : null}
       </Card>
 
-      {/* 2. Content-first Delegations & Subagent Results */}
+      {/* 2. Linked Delegations & Subagent Results */}
       <Card
         title="委派任务与结果"
         icon={<IconList />}
         right={
-          activeAgent && !activeAgent.isRoot && tasks.length > 1 ? (
-            <div className="lc-gran">
-              <button
-                type="button"
-                className={`lc-gran-btn ${!filterSelectedOnly ? 'lc-gran-on' : ''}`}
-                onClick={() => setFilterSelectedOnly(false)}
-              >
-                全部 ({tasks.length})
-              </button>
-              <button
-                type="button"
-                className={`lc-gran-btn ${filterSelectedOnly ? 'lc-gran-on' : ''}`}
-                onClick={() => setFilterSelectedOnly(true)}
-              >
-                仅选中
-              </button>
-            </div>
-          ) : (
-            <span className="lc-card-sub">共 {visibleTasks.length} 项</span>
-          )
+          <span className="lc-card-sub">
+            {activeAgent && !activeAgent.isRoot
+              ? `仅看 ${activeAgent.name} · ${visibleTasks.length} 项`
+              : `全部委派 · ${visibleTasks.length} 项`}
+          </span>
         }
       >
         {visibleTasks.length === 0 ? (
-          <div className="lc-empty">暂无委派任务记录</div>
+          <div className="lc-empty">当前节点暂无委派任务记录</div>
         ) : (
           <div className="lc-task-list">
             {visibleTasks.map((tk) => {
               const owner = agentById.get(tk.ownerId);
               const isOpen = expandedTaskId === tk.id;
+              const desc = tk.description ? makeBrief(tk.description) : null;
+              const rep = tk.reply ? makeBrief(tk.reply) : null;
+              const canExpand = Boolean(desc?.expandable || rep?.expandable);
               return (
                 <div
                   key={tk.id}
@@ -439,20 +454,24 @@ export function FleetView(props: {
                   <div className="lc-task-head">
                     <span className="lc-task-subject">{tk.subject}</span>
                     <span className="lc-br-tag">{TASK_STATUS_LABEL[tk.status] || tk.status}</span>
-                    {tk.createdAt ? <span className="lc-card-sub" style={{ marginLeft: 0 }}>{fmtTime(tk.createdAt)}</span> : null}
+                    {tk.createdAt ? (
+                      <span className="lc-card-sub" style={{ marginLeft: 0 }}>
+                        {fmtTime(tk.createdAt)}
+                      </span>
+                    ) : null}
                   </div>
 
-                  {tk.description ? (
-                    <div className={`lc-task-body ${isOpen ? 'open' : ''}`}>
+                  {desc ? (
+                    <div className="lc-task-body">
                       <span className="lc-task-label">指令</span>
-                      <span>{tk.description}</span>
+                      <span className={isOpen ? 'lc-task-full' : ''}>{isOpen ? tk.description : desc.brief}</span>
                     </div>
                   ) : null}
 
-                  {tk.reply ? (
-                    <div className={`lc-task-body reply ${isOpen ? 'open' : ''}`}>
+                  {rep ? (
+                    <div className="lc-task-body reply">
                       <span className="lc-task-label">结论</span>
-                      <span>{tk.reply}</span>
+                      <span className={isOpen ? 'lc-task-full' : ''}>{isOpen ? tk.reply : rep.brief}</span>
                     </div>
                   ) : null}
 
@@ -462,14 +481,13 @@ export function FleetView(props: {
                       {owner ? ` · ${owner.shortModel} · 消耗 ${fmtCompact(owner.totalBilledTokens)}` : ''}
                     </span>
                     <span className="spacer" />
-                    {(tk.description && (tk.description.length > 48 || tk.description.includes('\n'))) ||
-                    (tk.reply && (tk.reply.length > 48 || tk.reply.includes('\n'))) ? (
+                    {canExpand ? (
                       <button
                         type="button"
                         className="lc-pill-btn muted"
                         onClick={() => setExpandedTaskId(isOpen ? null : tk.id)}
                       >
-                        {isOpen ? '收起' : '展开全文'}
+                        {isOpen ? '收起全文' : '展开全文'}
                       </button>
                     ) : null}
                     {owner?.hasTranscript ? (
@@ -489,37 +507,59 @@ export function FleetView(props: {
         )}
       </Card>
 
-      {/* 3. Extra Inter-Agent Messages / Swarm Board (only shown when non-delegation events exist) */}
-      {extraEvents.length > 0 ? (
+      {/* 3. Chronological Main <-> Subagent Interaction Timeline (with real Prompt/Message/Reply bodies) */}
+      {timelineEvents.length > 0 ? (
         <Card
-          title="消息与协作记录"
+          title="主从交互时间线"
           icon={<IconList />}
-          right={<span className="lc-card-sub">{extraEvents.length} 条</span>}
+          right={
+            <span className="lc-card-sub">
+              {activeAgent && !activeAgent.isRoot ? `${activeAgent.name} · ` : ''}
+              {timelineEvents.length} 条 · 点击展开全文
+            </span>
+          }
         >
-          <div className="lc-msg-list">
-            {extraEvents.map((ev) => {
+          <div className="lc-ft-list">
+            {timelineEvents.map((ev) => {
               const aHue = agentById.get(ev.fromId)?.hue || 'var(--lc-brand)';
               const isOpen = expandedEventId === ev.id;
+              const body = makeBrief(ev.text || ev.preview);
               return (
                 <div
                   key={ev.id}
-                  className="lc-msg-row"
+                  className="lc-ft-row"
                   style={{ '--lc-ch-a': aHue } as React.CSSProperties}
                 >
-                  <button
-                    type="button"
-                    className="lc-msg-head"
-                    aria-expanded={isOpen}
-                    onClick={() => setExpandedEventId(isOpen ? null : ev.id)}
-                  >
-                    <span className="lc-br-tag">{EVENT_KIND_LABEL[ev.kind] || ev.kind}</span>
-                    <span className="lc-msg-preview">{ev.preview}</span>
-                    <span className="lc-msg-route">
-                      {ev.fromName} → {ev.toName}
-                    </span>
-                    <span className="lc-event-at">{fmtTime(ev.time)}</span>
-                  </button>
-                  {isOpen ? <pre className="lc-ts-pre lc-msg-body">{ev.text}</pre> : null}
+                  <div className="lc-ft-axis" aria-hidden="true">
+                    <span className="lc-ft-dot" />
+                    <span className="lc-ft-line" />
+                  </div>
+                  <div className="lc-ft-card">
+                    <button
+                      type="button"
+                      className={`lc-ft-head ${body.expandable ? '' : 'static'}`}
+                      aria-expanded={body.expandable ? isOpen : undefined}
+                      onClick={() => body.expandable && setExpandedEventId(isOpen ? null : ev.id)}
+                    >
+                      <span className={`lc-ft-kind kind-${ev.kind}`}>
+                        {EVENT_KIND_LABEL[ev.kind] || ev.kind}
+                      </span>
+                      <span className="lc-ft-route">
+                        {ev.fromName} → {ev.toName}
+                      </span>
+                      <span className="spacer" />
+                      {body.expandable ? (
+                        <span className="lc-ft-toggle">{isOpen ? '收起 ▴' : '展开 ▾'}</span>
+                      ) : null}
+                      <span className="lc-event-at">{fmtTime(ev.time)}</span>
+                    </button>
+                    <div
+                      className={`lc-ft-content ${body.expandable ? 'clickable' : ''} ${isOpen ? 'open' : ''}`}
+                      onClick={() => body.expandable && setExpandedEventId(isOpen ? null : ev.id)}
+                    >
+                      {isOpen ? ev.text : body.brief}
+                    </div>
+                  </div>
                 </div>
               );
             })}

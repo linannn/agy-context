@@ -28,9 +28,12 @@ const HIDDEN_POLL_MS = 30000;
 
 export function App() {
   const [tab, setTab] = useState<ActiveTab>('overview');
-  const [manualConv, setManualConv] = useState<string>(
-    () => new URLSearchParams(location.search).get('conversationId') || '',
-  );
+  const [manualConv, setManualConv] = useState<string>(() => {
+    const param = new URLSearchParams(location.search).get('conversationId') || '';
+    const host = currentHostConversationId();
+    return param && host && param === host ? '' : param;
+  });
+  const [returnFromTab, setReturnFromTab] = useState<ActiveTab | null>(null);
 
   const [snap, setSnap] = useState<SessionSnapshot | null>(null);
   const [recent, setRecent] = useState<RecentConversationItem[]>([]);
@@ -52,7 +55,7 @@ export function App() {
 
   const etagRef = useRef('');
   const activeConvRef = useRef('');
-  const inFlightRef = useRef(false);
+  const pollSeqRef = useRef(0);
 
   useEffect(() => initHostThemeSync(), []);
 
@@ -66,15 +69,15 @@ export function App() {
 
   const pollSession = useCallback(
     async (force = false) => {
-      if (inFlightRef.current) return;
-      inFlightRef.current = true;
+      const seq = ++pollSeqRef.current;
+      const conv = targetConv();
+      if (conv !== activeConvRef.current || force) {
+        activeConvRef.current = conv;
+        etagRef.current = '';
+      }
       try {
-        const conv = targetConv();
-        if (conv !== activeConvRef.current || force) {
-          activeConvRef.current = conv;
-          etagRef.current = '';
-        }
         const res = await fetchSession(conv, etagRef.current || undefined, force);
+        if (seq !== pollSeqRef.current || conv !== activeConvRef.current) return;
         setLive(true);
         setSessionError(null);
         setInitialLoading(false);
@@ -84,14 +87,13 @@ export function App() {
           setSnap(res);
         }
       } catch (err) {
+        if (seq !== pollSeqRef.current) return;
         setLive(false);
         setInitialLoading(false);
         setSessionError({
           status: err instanceof ApiError ? err.status : undefined,
           message: err instanceof Error ? err.message : String(err),
         });
-      } finally {
-        inFlightRef.current = false;
       }
     },
     [targetConv],
@@ -190,11 +192,23 @@ export function App() {
     setInspectorJump({ filter: 'all', search: toolName, scope: 'active', nonce: Date.now() });
   }, []);
 
-  const handleInspectSession = useCallback((convId: string) => {
-    const host = currentHostConversationId();
-    setManualConv(host && convId === host ? '' : convId);
+  const handleInspectSession = useCallback(
+    (convId: string, fromTab?: ActiveTab) => {
+      const host = currentHostConversationId();
+      const isHost = Boolean(host && convId === host);
+      setManualConv(isHost ? '' : convId);
+      setReturnFromTab(isHost ? null : fromTab || null);
+      etagRef.current = '';
+      setTab('overview');
+    },
+    [],
+  );
+
+  const handleReturnToHost = useCallback((targetTab?: ActiveTab) => {
+    setManualConv('');
+    setReturnFromTab(null);
     etagRef.current = '';
-    setTab('overview');
+    if (targetTab) setTab(targetTab);
   }, []);
 
   const s = snap?.summary;
@@ -319,6 +333,7 @@ export function App() {
               value={manualConv}
               onChange={(e) => {
                 setManualConv(e.target.value);
+                setReturnFromTab(null);
                 etagRef.current = '';
               }}
             >
@@ -381,6 +396,73 @@ export function App() {
             <span className="ci-badge ci-badge-violet">{snap.counts.compactions} 次压缩</span>
           ) : null}
         </div>
+
+        {/* Return Banner when inspecting a subagent or non-host conversation */}
+        {manualConv ? (
+          (() => {
+            const matchedSnap = snap?.conversationId === manualConv ? snap : null;
+            const ms = matchedSnap?.summary;
+            return (
+              <div className="ci-return-bar" role="status">
+                <span className="ci-return-text">
+                  {!matchedSnap ? (
+                    <>正在切换会话…</>
+                  ) : ms?.parentConversationId ? (
+                    <>
+                      正在查看子代理
+                      {ms.parentTitle ? (
+                        <>
+                          {' · 所属主会话 '}
+                          <strong>{ms.parentTitle}</strong>
+                        </>
+                      ) : null}
+                    </>
+                  ) : (
+                    <>正在查看其他会话 · 可随时一键回到当前对话</>
+                  )}
+                </span>
+                <div className="ci-return-actions">
+                  {ms?.parentConversationId && ms.parentConversationId !== hostConv ? (
+                    <button
+                      type="button"
+                      className="ci-return-btn"
+                      onClick={() => handleInspectSession(ms.parentConversationId!)}
+                    >
+                      ← 返回上级会话
+                    </button>
+                  ) : null}
+                  {returnFromTab === 'insights' ? (
+                    <button
+                      type="button"
+                      className="ci-return-btn secondary"
+                      onClick={() => handleReturnToHost('insights')}
+                    >
+                      回到洞察
+                    </button>
+                  ) : null}
+                  {returnFromTab === 'fleet' && (!ms?.parentConversationId || ms.parentConversationId === hostConv) ? (
+                    <button
+                      type="button"
+                      className="ci-return-btn secondary"
+                      onClick={() => handleReturnToHost('fleet')}
+                    >
+                      回到多代理
+                    </button>
+                  ) : null}
+                  {hostConv ? (
+                    <button
+                      type="button"
+                      className="ci-return-btn"
+                      onClick={() => handleReturnToHost('overview')}
+                    >
+                      ← {ms?.parentConversationId && ms.parentConversationId === hostConv ? '返回主会话' : '返回当前会话'}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })()
+        ) : null}
 
         {/* Unified Underline Tab Bar */}
         <nav className="ci-tabs" role="tablist" aria-label="上下文视图">
@@ -460,7 +542,7 @@ export function App() {
               fleet={fleet}
               loading={fleetLoading}
               locale="zh"
-              onInspectSession={handleInspectSession}
+              onInspectSession={(id) => handleInspectSession(id, 'fleet')}
               onToast={showToast}
             />
           </div>
@@ -473,7 +555,7 @@ export function App() {
               onPresetChange={setInsightsPreset}
               onRefresh={() => loadInsightsNow(true)}
               locale="zh"
-              onInspectSession={handleInspectSession}
+              onInspectSession={(id) => handleInspectSession(id, 'insights')}
               onToast={showToast}
             />
           </div>

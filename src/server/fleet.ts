@@ -16,6 +16,7 @@ import {
 } from './conversationService.ts';
 import {
   analyzeConversation,
+  loadStepDetail,
   oneLine,
   peekConversationPromptSnippet,
   resolveTranscriptPath,
@@ -123,6 +124,39 @@ function locateAppData(appDataDirs: readonly string[], convId: string): string |
     if (resolveTranscriptPath(d, convId)) return d;
   }
   return null;
+}
+
+function stripMessageEnvelope(raw: string): string {
+  const text = (raw || '').trim();
+  if (!text) return '';
+  const m = /^\[Message\][^\n]*?\bcontent=([\s\S]*)$/i.exec(text);
+  if (m && m[1]) return m[1].trim();
+  const idx = text.indexOf('content=');
+  if (text.startsWith('[Message]') && idx > 0) return text.slice(idx + 8).trim();
+  return text;
+}
+
+function clipText(raw: string, maxLen = 4000): string {
+  const clean = (raw || '').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen)}\n…`;
+}
+
+function stringifyArg(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (val && typeof val === 'object') {
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function messageFingerprint(fromId: string, toId: string, text: string): string {
+  const norm = text.replace(/\s+/g, ' ').trim().slice(0, 72);
+  return `${fromId}->${toId}:${norm}`;
 }
 
 function deriveStatus(runState: string | undefined, hasError: boolean, killed: boolean, lastType: string): FleetAgentStatus {
@@ -242,9 +276,18 @@ export async function buildFleetSnapshot(
       (isRoot ? 'Root Agent' : `Subagent ${id.slice(0, 6)}`);
 
     const lastNode = snap && snap.nodes.length > 0 ? snap.nodes[snap.nodes.length - 1] : null;
-    const lastAnswer = snap
-      ? [...snap.nodes].reverse().find((n) => n.cat === 'assistant' && n.preview)
-      : null;
+    const assistantNodes = snap ? [...snap.nodes].reverse().filter((n) => n.cat === 'assistant' && n.preview) : [];
+    const lastAnswer = assistantNodes.find((n) => n.assistantKind === 'answer') || assistantNodes[0] || null;
+
+    let fullLastReply = '';
+    if (appData && lastAnswer) {
+      const detail = loadStepDetail(appData, id, lastAnswer.seq);
+      const fullContent = typeof detail?.step?.content === 'string' ? detail.step.content.trim() : '';
+      if (fullContent) fullLastReply = clipText(fullContent, 4000);
+    }
+    if (!fullLastReply && lastAnswer?.assistantKind === 'answer') {
+      fullLastReply = lastAnswer.preview;
+    }
 
     const promptTokens = snap?.summary.currentPromptTokens || 0;
     const contextWindow = snap?.summary.contextWindow || 1_000_000;
@@ -273,7 +316,7 @@ export async function buildFleetSnapshot(
       breakdown: snap?.current || emptyBreakdown(),
       createdAt: meta?.createTime || (snap?.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : 0),
       updatedAt: meta?.updateTime || (snap?.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : 0),
-      lastReply: lastAnswer?.preview,
+      lastReply: fullLastReply || undefined,
       errorText: lastNode?.hasError ? lastNode.preview : undefined,
       hasTranscript: Boolean(snap),
     });
@@ -282,16 +325,28 @@ export async function buildFleetSnapshot(
   const agentById = new Map(agents.map((a) => [a.id, a]));
   const agentByName = new Map(agents.map((a) => [a.name.toLowerCase(), a]));
 
-  // Derive Delegation, Relay & Report events + Subagent Tasks from transcripts
+  // Derive Delegation, Relay & Report events + Subagent Tasks with real Prompt / Message / Reply content
   let evtSeq = 1;
+  const seenMessages: Array<{ fp: string; time: number }> = [];
+  const pendingReports: FleetEvent[] = [];
+
   for (const agent of agents) {
     const snap = visitedSnaps.get(agent.id);
     if (!snap) continue;
+    const agentAppData = locateAppData(appDataDirs, agent.id);
 
     for (const sub of snap.subagents) {
       const target = sub.conversationId ? agentById.get(sub.conversationId) : undefined;
       const toId = target?.id || sub.conversationId || `pending-${sub.stepIndex}`;
       const toName = target?.name || sub.role;
+      let fullPrompt = sub.prompt || '';
+      if (!fullPrompt && agentAppData) {
+        const stepDet = loadStepDetail(agentAppData, agent.id, sub.stepIndex);
+        const argPrompt = stringifyArg(stepDet?.matchedTool?.args?.Prompt);
+        if (argPrompt) fullPrompt = clipText(argPrompt, 4000);
+      }
+      const descText = fullPrompt || target?.duty || '';
+
       events.push({
         id: `del-${agent.id}-${sub.stepIndex}`,
         seq: evtSeq++,
@@ -301,8 +356,8 @@ export async function buildFleetSnapshot(
         fromName: agent.name,
         toId,
         toName,
-        preview: `Delegated ${sub.role} (${sub.typeName || sub.model})`,
-        text: target?.duty || `Invoked ${sub.role} (${sub.typeName || 'subagent'}, model: ${sub.model})`,
+        preview: oneLine(descText || `委派任务给 ${sub.role}`, 180),
+        text: descText || `委派 ${sub.role} (${sub.typeName || 'subagent'}, model: ${sub.model})`,
         status: target?.status || sub.status,
         convId: agent.id,
         stepIndex: sub.stepIndex,
@@ -324,26 +379,41 @@ export async function buildFleetSnapshot(
         ownerName: toName,
         status: taskStatus,
         kind: 'subagent',
-        description: target?.duty,
+        description: descText || undefined,
         reply: target?.lastReply,
         createdAt: sub.time,
       });
     }
 
-    // Track send_message calls and subagent completion SYSTEM_MESSAGE reports
+    // Track send_message calls (authoritative sender side) and collect SYSTEM_MESSAGE reports for dedupe
     for (const node of snap.nodes) {
       if (node.tool === 'send_message') {
+        const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
+        const rawMsg = stringifyArg(detail?.matchedTool?.args?.Message);
+        const msgText = rawMsg ? clipText(rawMsg, 4000) : node.preview || node.label;
+        const rawRecipient = stringifyArg(detail?.matchedTool?.args?.Recipient);
+        const resolvedByRaw = rawRecipient
+          ? agentById.get(rawRecipient) || agentByName.get(rawRecipient.toLowerCase())
+          : undefined;
+        const fallbackParent = !rawRecipient ? agentById.get(agent.parentId || rootId) : undefined;
+        const recipient = resolvedByRaw || fallbackParent;
+        const toId = recipient?.id || rawRecipient || agent.parentId || rootId;
+        const toName = recipient?.name || (rawRecipient ? `Subagent ${rawRecipient.slice(0, 6)}` : 'Peer');
+        // Direction semantics: child -> parent is a report; parent -> child or peer is a message
+        const kind: FleetEvent['kind'] = agent.parentId && agent.parentId === toId ? 'report' : 'message';
+        const fp = messageFingerprint(agent.id, toId, msgText);
+        seenMessages.push({ fp, time: node.time });
         events.push({
           id: `msg-${agent.id}-${node.seq}`,
           seq: evtSeq++,
           time: node.time,
-          kind: 'message',
+          kind,
           fromId: agent.id,
           fromName: agent.name,
-          toId: agent.parentId || rootId,
-          toName: agentById.get(agent.parentId || rootId)?.name || 'Peer',
-          preview: node.preview || node.label,
-          text: node.preview || node.label,
+          toId,
+          toName,
+          preview: oneLine(msgText, 180),
+          text: msgText,
           convId: agent.id,
           stepIndex: node.seq,
         });
@@ -352,23 +422,40 @@ export async function buildFleetSnapshot(
         const senderId = m?.[1] || '';
         const sender = agentById.get(senderId);
         if (sender) {
-          events.push({
+          const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
+          const rawContent =
+            typeof detail?.step?.content === 'string' && detail.step.content.trim()
+              ? detail.step.content
+              : node.preview;
+          const cleanBody = clipText(stripMessageEnvelope(rawContent), 4000);
+          // Direction semantics: child -> parent is report, parent -> child is message
+          const kind: FleetEvent['kind'] = sender.parentId && sender.parentId === agent.id ? 'report' : 'message';
+          pendingReports.push({
             id: `rep-${agent.id}-${node.seq}`,
             seq: evtSeq++,
             time: node.time,
-            kind: 'report',
+            kind,
             fromId: sender.id,
             fromName: sender.name,
             toId: agent.id,
             toName: agent.name,
-            preview: node.preview,
-            text: node.preview,
+            preview: oneLine(cleanBody, 180),
+            text: cleanBody,
             convId: agent.id,
             stepIndex: node.seq,
           });
         }
       }
     }
+  }
+
+  // Only keep receiver-side SYSTEM_MESSAGE events that were not already captured via sender's send_message
+  for (const rep of pendingReports) {
+    const fp = messageFingerprint(rep.fromId, rep.toId, rep.text);
+    const dup = seenMessages.some(
+      (sm) => sm.fp === fp && (sm.time === 0 || rep.time === 0 || Math.abs(sm.time - rep.time) <= 15_000),
+    );
+    if (!dup) events.push(rep);
   }
 
   // Merge Native Swarm board.jsonl & view.json workstreams if present

@@ -166,6 +166,8 @@ export function Donut(props: {
   centerSub?: string;
   hoverKey?: string | null;
   onHoverKey?: (key: string | null) => void;
+  activeKey?: string | null;
+  onSelectKey?: (key: string) => void;
 }) {
   const size = props.size ?? 96;
   const nonZero = props.slices.filter((s) => s.value > 0);
@@ -195,17 +197,18 @@ export function Donut(props: {
         {arcs.map((a) => (
           <circle
             key={a.key}
-            className={`lc-donut-seg ${props.hoverKey === a.key ? 'lc-donut-seg-on' : ''}`}
+            className={`lc-donut-seg ${props.hoverKey === a.key || props.activeKey === a.key ? 'lc-donut-seg-on' : ''}`}
             cx="21"
             cy="21"
             r="15.9155"
             fill="transparent"
             stroke={a.color}
-            strokeWidth="4"
+            strokeWidth={props.activeKey === a.key ? '4.8' : '4'}
             strokeDasharray={`${a.len.toFixed(3)} ${(100 - a.len).toFixed(3)}`}
             strokeDashoffset={a.offset.toFixed(3)}
             style={{ '--lc-i': a.idx } as CSSProperties}
             onMouseEnter={() => props.onHoverKey?.(a.key)}
+            onClick={() => props.onSelectKey?.(a.key)}
           >
             <title>{`${a.label || a.key}: ${fmtNum(a.value)}`}</title>
           </circle>
@@ -225,25 +228,29 @@ export function SliceList(props: {
   total: number;
   hoverKey: string | null;
   onHoverKey: (key: string | null) => void;
+  activeKey?: string | null;
+  onSelectKey?: (key: string) => void;
 }) {
   return (
     <div className="lc-sl" onMouseLeave={() => props.onHoverKey(null)}>
       {props.items.map((it) => {
         const pct = props.total > 0 ? (it.value / props.total) * 100 : 0;
-        const on = props.hoverKey === it.key;
-        const dim = (props.hoverKey !== null && !on) || it.value <= 0;
+        const on = props.hoverKey === it.key || props.activeKey === it.key;
+        const dim = (props.hoverKey !== null && props.hoverKey !== it.key) || it.value <= 0;
         return (
-          <div
+          <button
             key={it.key}
-            className={`lc-sl-row ${on ? 'lc-sl-row-on' : ''} ${dim ? 'lc-sl-row-dim' : ''}`}
+            type="button"
+            className={`lc-sl-row ${on ? 'lc-sl-row-on' : ''} ${props.activeKey === it.key ? 'lc-sl-row-active' : ''} ${dim ? 'lc-sl-row-dim' : ''}`}
             title={`${it.label}: ${it.formatted} (${fmtPct(pct)})`}
             onMouseEnter={() => props.onHoverKey(it.key)}
+            onClick={() => props.onSelectKey?.(it.key)}
           >
             <span className="lc-sl-dot" style={{ background: it.color }} />
             <span className="lc-sl-label">{it.label}</span>
             <span className="lc-sl-val">{it.formatted}</span>
             <span className="lc-sl-pct">{fmtPct(pct, 0)}</span>
-          </div>
+          </button>
         );
       })}
     </div>

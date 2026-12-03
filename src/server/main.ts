@@ -198,7 +198,23 @@ app.api(
       };
     }
 
-    const title = resolveDisplayTitle(appData, conv);
+    let parentConversationId = meta?.parentConversationId || '';
+    let parentTitle = '';
+    let subagentRole = '';
+    if (parentConversationId && ID_RE.test(parentConversationId)) {
+      const parentAppData = locateConversationAppData(appDataDirs, parentConversationId);
+      parentTitle = resolveDisplayTitle(parentAppData, parentConversationId);
+      if (parentAppData) {
+        const parentSnap = analyzeConversation(parentAppData, parentConversationId, { includeLocalConfig: false });
+        const matchedSub = parentSnap?.subagents.find((sub) => sub.conversationId === conv);
+        if (matchedSub?.role) subagentRole = matchedSub.role;
+      }
+    }
+
+    let title = resolveDisplayTitle(appData, conv);
+    if (parentConversationId && (!meta?.title || title === conv.slice(0, 8))) {
+      title = subagentRole ? `子代理 · ${subagentRole}` : `子代理 · ${conv.slice(0, 8)}`;
+    }
     const running = meta?.runState === 'RUN_STATE_RUNNING';
     const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
     const proj = resolveProjectDisplay(
@@ -207,7 +223,7 @@ app.api(
       Boolean(snap.summary.workspaceRoot),
     );
     const projectId = meta?.projectId || wsRoot || undefined;
-    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}`;
+    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}`;
     if (data.etag && data.etag === etag) {
       return {
         conversationId: conv,
@@ -229,6 +245,8 @@ app.api(
         running,
         project: proj.id !== '__unlinked__' ? proj.name : undefined,
         projectId,
+        ...(parentConversationId ? { parentConversationId } : {}),
+        ...(parentTitle ? { parentTitle } : {}),
       },
       recentConversations,
     };
