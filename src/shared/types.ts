@@ -348,6 +348,7 @@ export interface RecentConversationItem {
   size: number;
   running?: boolean;
   project?: string;
+  projectId?: string;
 }
 
 export interface SessionSummary {
@@ -387,6 +388,8 @@ export interface SessionSummary {
   liveCallTokens: number;
   running: boolean;
   project?: string;
+  projectId?: string;
+  workspaceRoot?: string;
   hasFleet: boolean;
   subagentCount: number;
 }
@@ -550,7 +553,8 @@ export interface FleetSnapshot {
 export type InsightsPreset = 'today' | '7d' | '30d' | 'all' | 'custom';
 
 export interface InsightsDailyPoint {
-  day: string; // YYYY-MM-DD
+  day: string; // YYYY-MM-DD (hourly points set day=YYYY-MM-DD and label=HH:00)
+  label?: string;
   billedTokens: number;
   turns: number;
   sessions: number;
@@ -561,6 +565,8 @@ export interface InsightsSessionCard {
   id: string;
   title: string;
   project: string;
+  projectId?: string;
+  projectPath?: string;
   createdAt: number;
   updatedAt: number;
   running: boolean;
@@ -615,6 +621,9 @@ export interface InsightsSnapshot {
     activeSessions: number;
     archivedSessions: number;
     billedTokens: number;
+    inputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
     totalTurns: number;
     cacheHitRate: number;
     toolCalls: number;
@@ -624,6 +633,8 @@ export interface InsightsSnapshot {
     compactions: number;
   };
   daily7: InsightsDailyPoint[];
+  trend: InsightsDailyPoint[];
+  trendUnit: 'hour' | 'day' | 'week';
   heatmap56: InsightsDailyPoint[];
   tokenBreakdown: Array<{ key: BilledCategory; value: number }>;
   timing: Omit<TimingStatsData, 'spans'>;

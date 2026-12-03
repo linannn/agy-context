@@ -359,41 +359,182 @@ export function getLocalSkillCatalog(): Map<string, { name: string; description:
   return catalog;
 }
 
-function inferWorkspaceRoots(fileOps: readonly FileOpRecord[], commands: readonly CommandRecord[]): string[] {
-  const home = homedir();
-  const geminiDir = join(home, '.gemini');
-  const candidates: string[] = [];
+const PROJECT_STRONG_MARKERS = ['.git', '.agent', '.gemini', 'AGENTS.md', 'GEMINI.md'];
+const PROJECT_WEAK_MARKERS = ['package.json', 'pyproject.toml', 'go.mod', 'Cargo.toml', 'pom.xml', 'build.gradle', 'build.gradle.kts'];
+const ABS_PATH_RE = /(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:)\]}]+/g;
 
+const projectRegistry = new Map<string, { name: string; path: string; authoritative: boolean }>();
+const convWorkspaceCache = new Map<string, { mtime: number; size: number; root: string }>();
+
+function isUnderDir(path: string, prefix: string): boolean {
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+
+function isExcludedWorkspacePath(startDir: string, home: string, geminiDir: string): boolean {
+  return (
+    !startDir ||
+    startDir === home ||
+    isUnderDir(startDir, geminiDir) ||
+    isUnderDir(startDir, '/tmp') ||
+    isUnderDir(startDir, '/private/tmp') ||
+    isUnderDir(startDir, '/var')
+  );
+}
+
+export function projectNameFromWorkspaceRoot(rootPath: string): string {
+  const clean = rootPath.replace(/\/+$/, '');
+  if (!clean) return '';
+  const home = homedir().replace(/\/+$/, '');
+  const segs = clean.split('/');
+  const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === '.worktrees' || s === 'worktrees'));
+  if (wtIdx > 1) {
+    const repoPath = segs.slice(0, wtIdx).join('/');
+    if (repoPath && repoPath !== home) {
+      const repo = segs[wtIdx - 1];
+      if (repo) return repo;
+    }
+  }
+  return basename(clean) || clean;
+}
+
+export function registerProjectName(
+  projectId: string | undefined,
+  workspaceRoot: string | undefined,
+  authoritative = false,
+): void {
+  if (!projectId || !workspaceRoot) return;
+  const name = projectNameFromWorkspaceRoot(workspaceRoot);
+  if (!name) return;
+  const prev = projectRegistry.get(projectId);
+  if (!prev || (authoritative && !prev.authoritative)) {
+    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative });
+  }
+}
+
+export function resolveProjectDisplay(
+  projectId?: string,
+  workspaceRoot?: string,
+  authoritative = false,
+): { id: string; name: string; path?: string } {
+  const pid = (projectId || '').trim();
+  const root = (workspaceRoot || '').trim();
+  if (root) {
+    const name = projectNameFromWorkspaceRoot(root);
+    if (pid) registerProjectName(pid, root, authoritative);
+    if (name) return { id: pid || root, name, path: root };
+  }
+  if (pid) {
+    const hit = projectRegistry.get(pid);
+    if (hit) return { id: pid, name: hit.name, path: hit.path };
+    if (!UUID_RE.test(pid)) return { id: pid, name: pid };
+  }
+  return { id: '__unlinked__', name: '未关联工作区' };
+}
+
+function inferWorkspaceRootsFromPaths(candidates: readonly string[]): string[] {
+  const home = homedir().replace(/\/+$/, '');
+  const geminiDir = join(home, '.gemini');
+  const strongScore = new Map<string, number>();
+  const weakScore = new Map<string, number>();
+
+  for (const rawDir of candidates) {
+    const startDir = rawDir.replace(/\/+$/, '');
+    if (isExcludedWorkspacePath(startDir, home, geminiDir)) continue;
+    let cur = startDir;
+    let foundStrong = false;
+    let firstWeak = '';
+    for (let depth = 0; depth < 10; depth++) {
+      if (!cur || cur === '/' || cur === home) break;
+      if (PROJECT_STRONG_MARKERS.some((m) => existsSync(join(cur, m)))) {
+        strongScore.set(cur, (strongScore.get(cur) || 0) + 1);
+        foundStrong = true;
+        break;
+      }
+      if (!firstWeak && PROJECT_WEAK_MARKERS.some((m) => existsSync(join(cur, m)))) {
+        firstWeak = cur;
+      }
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (!foundStrong && firstWeak) {
+      weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
+    }
+  }
+
+  const chosen = strongScore.size > 0 ? strongScore : weakScore;
+  return [...chosen.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([root]) => root);
+}
+
+function inferWorkspaceRoots(fileOps: readonly FileOpRecord[], commands: readonly CommandRecord[]): string[] {
+  const candidates: string[] = [];
   for (const op of fileOps) {
     if (op.path && isAbsolute(op.path)) candidates.push(dirname(op.path));
   }
   for (const cmd of commands) {
     if (cmd.cwd && isAbsolute(cmd.cwd)) candidates.push(cmd.cwd);
   }
+  return inferWorkspaceRootsFromPaths(candidates);
+}
 
-  const rootScore = new Map<string, number>();
-  const markers = ['.git', '.agent', '.gemini', 'AGENTS.md', 'GEMINI.md'];
+export function peekConversationWorkspaceRoot(appData: string, convId: string): string {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return '';
 
-  for (const startDir of candidates) {
-    if (startDir === home || startDir.startsWith(geminiDir) || startDir.startsWith('/tmp')) continue;
-    let cur = startDir;
-    for (let depth = 0; depth < 7; depth++) {
-      if (!cur || cur === '/' || cur === home) break;
-      const hasMarker = markers.some((m) => existsSync(join(cur, m)));
-      if (hasMarker) {
-        rootScore.set(cur, (rootScore.get(cur) || 0) + 1);
-        break;
-      }
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
+  const cached = convWorkspaceCache.get(convId);
+  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
+    return cached.root;
   }
 
-  return [...rootScore.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .map(([root]) => root);
+  const hit = parseCache.get(resolved.path);
+  if (hit && hit.snapshot.summary.workspaceRoot) {
+    const root = hit.snapshot.summary.workspaceRoot;
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
+    return root;
+  }
+
+  let fd: number | undefined;
+  try {
+    fd = openSync(resolved.path, 'r');
+    const maxBytes = Math.min(resolved.stat.size, 256 * 1024);
+    if (maxBytes <= 0) return '';
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const text = buf.subarray(0, bytesRead).toString('utf-8');
+    const matches = text.match(ABS_PATH_RE);
+    const home = homedir().replace(/\/+$/, '');
+    const geminiDir = join(home, '.gemini');
+    const candidates: string[] = [];
+    const seen = new Set<string>();
+    if (matches) {
+      for (let i = 0; i < matches.length && candidates.length < 60; i++) {
+        const cleaned = matches[i].replace(/[.,;:]+$/, '');
+        if (!cleaned || isExcludedWorkspacePath(cleaned, home, geminiDir) || seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        candidates.push(cleaned);
+      }
+    }
+    const root = inferWorkspaceRootsFromPaths(candidates)[0] || '';
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
+    if (convWorkspaceCache.size > 300) {
+      const first = convWorkspaceCache.keys().next().value;
+      if (first !== undefined) convWorkspaceCache.delete(first);
+    }
+    return root;
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 export function getLocalConfigRef(workspaceRoots: readonly string[] = []): LocalConfigRef {
@@ -1874,6 +2015,10 @@ export function buildContextSnapshot(
   const sortTally = (m: Map<string, TallyItem>): TallyItem[] =>
     [...m.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens || a.name.localeCompare(b.name));
 
+  const workspaceRoots = inferWorkspaceRoots(fileOps, commands);
+  const primaryWorkspaceRoot = workspaceRoots[0];
+  if (project && primaryWorkspaceRoot) registerProjectName(project, primaryWorkspaceRoot, true);
+
   return {
     conversationId,
     found: true,
@@ -1918,6 +2063,7 @@ export function buildContextSnapshot(
       liveCallTokens,
       running,
       project,
+      workspaceRoot: primaryWorkspaceRoot,
       hasFleet: subagents.length > 0,
       subagentCount: subagents.length,
     },
@@ -1937,7 +2083,7 @@ export function buildContextSnapshot(
     skillTally: sortTally(skillGroups),
     mcpTally: sortTally(mcpGroups),
     subagents,
-    localConfigRef: includeLocalConfig ? getLocalConfigRef(inferWorkspaceRoots(fileOps, commands)) : null,
+    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots) : null,
     recentConversations: [],
   };
 }

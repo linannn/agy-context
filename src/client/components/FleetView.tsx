@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react';
-import type { FleetAgent, FleetEvent, FleetEventKind, FleetSnapshot } from '../../shared/types.ts';
+import { useEffect, useMemo, useState } from 'react';
+import type { FleetAgent, FleetEvent, FleetSnapshot } from '../../shared/types.ts';
 import { CATS, pressureColorOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtPct, fmtTime, initialsOf } from '../../shared/format.ts';
 import { openHostConversation } from '../api.ts';
 import { makeT, type Locale } from '../i18n.ts';
-import { Card, IconList, IconNetwork, SearchBox } from './Primitives.tsx';
+import { Card, IconList, IconNetwork } from './Primitives.tsx';
 
 interface LaidAgent {
   agent: FleetAgent;
@@ -14,12 +14,35 @@ interface LaidAgent {
   h: number;
 }
 
+const STATUS_LABEL: Record<FleetAgent['status'], string> = {
+  running: '运行中',
+  waiting: '等待中',
+  idle: '空闲',
+  done: '已完成',
+  failed: '失败',
+  killed: '已终止',
+};
+
+const TASK_STATUS_LABEL: Record<'in_progress' | 'pending' | 'done' | 'failed', string> = {
+  in_progress: '进行中',
+  pending: '等待中',
+  done: '已完成',
+  failed: '失败',
+};
+
+const EVENT_KIND_LABEL: Record<FleetEvent['kind'], string> = {
+  delegation: '发起委派',
+  message: '发送消息',
+  report: '返回结果',
+  board: '协作板',
+};
+
 function layoutAgentTree(agents: readonly FleetAgent[]): { nodes: LaidAgent[]; width: number; height: number } {
   if (agents.length === 0) return { nodes: [], width: 0, height: 0 };
-  const CARD_W = 204;
-  const CARD_H = 110;
+  const CARD_W = 212;
+  const CARD_H = 122;
   const GAP_X = 18;
-  const GAP_Y = 38;
+  const GAP_Y = 40;
 
   const byId = new Map(agents.map((a) => [a.id, a]));
   const children = new Map<string, FleetAgent[]>();
@@ -36,7 +59,6 @@ function layoutAgentTree(agents: readonly FleetAgent[]): { nodes: LaidAgent[]; w
   }
   if (roots.length === 0) roots.push(agents[0]);
 
-  // Group into levels via BFS
   const levels: FleetAgent[][] = [];
   const visited = new Set<string>();
   let frontier = roots;
@@ -54,7 +76,6 @@ function layoutAgentTree(agents: readonly FleetAgent[]): { nodes: LaidAgent[]; w
     if (cur.length > 0) levels.push(cur);
     frontier = next;
   }
-  // Attach any unvisited orphan agents
   const orphans = agents.filter((a) => !visited.has(a.id));
   if (orphans.length > 0) levels.push(orphans);
 
@@ -92,50 +113,48 @@ export function FleetView(props: {
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [taskPhase, setTaskPhase] = useState<'all' | 'in_progress' | 'pending' | 'done' | 'failed'>('all');
-  const [eventKind, setEventKind] = useState<'all' | FleetEventKind>('all');
-  const [eventSearch, setEventSearch] = useState('');
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const [filterSelectedOnly, setFilterSelectedOnly] = useState(false);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedAgentId(null);
+    setFilterSelectedOnly(false);
+    setExpandedTaskId(null);
+    setExpandedEventId(null);
+  }, [fleet?.rootId]);
 
   const agents = fleet?.agents || [];
   const events = fleet?.events || [];
   const tasks = fleet?.tasks || [];
 
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
-  const selectedAgent = selectedAgentId ? agentById.get(selectedAgentId) || null : null;
+
+  const activeAgent = useMemo(() => {
+    if (selectedAgentId && agentById.has(selectedAgentId)) return agentById.get(selectedAgentId)!;
+    if (fleet?.currentId && agentById.has(fleet.currentId)) return agentById.get(fleet.currentId)!;
+    return agents[0] || null;
+  }, [selectedAgentId, agentById, fleet?.currentId, agents]);
+
+  const totalFleetBilled = useMemo(
+    () => agents.reduce((acc, a) => acc + (a.totalBilledTokens || 0), 0),
+    [agents],
+  );
 
   const tree = useMemo(() => layoutAgentTree(agents), [agents]);
   const posById = useMemo(() => new Map(tree.nodes.map((n) => [n.agent.id, n])), [tree.nodes]);
 
-  const filteredTasks = useMemo(
-    () =>
-      tasks.filter((tk) => {
-        if (selectedAgentId && tk.ownerId !== selectedAgentId) return false;
-        if (taskPhase !== 'all' && tk.status !== taskPhase) return false;
-        return true;
-      }),
-    [tasks, selectedAgentId, taskPhase],
-  );
+  const visibleTasks = useMemo(() => {
+    if (!filterSelectedOnly || !activeAgent || activeAgent.isRoot) return tasks;
+    return tasks.filter((tk) => tk.ownerId === activeAgent.id);
+  }, [tasks, filterSelectedOnly, activeAgent]);
 
-  const filteredEvents = useMemo(() => {
-    const q = eventSearch.trim().toLowerCase();
-    return events.filter((ev) => {
-      if (selectedAgentId && ev.fromId !== selectedAgentId && ev.toId !== selectedAgentId) return false;
-      if (eventKind !== 'all' && ev.kind !== eventKind) return false;
-      if (q && !ev.preview.toLowerCase().includes(q) && !ev.text.toLowerCase().includes(q) && !ev.fromName.toLowerCase().includes(q) && !ev.toName.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [events, selectedAgentId, eventKind, eventSearch]);
-
-  const activeEvent: FleetEvent | null = useMemo(() => {
-    if (selectedEventId) {
-      const hit = filteredEvents.find((e) => e.id === selectedEventId);
-      if (hit) return hit;
-    }
-    return filteredEvents[0] || null;
-  }, [filteredEvents, selectedEventId]);
+  // Extra inter-agent messages / board posts (excluding delegation events already covered by tasks)
+  const extraEvents = useMemo(() => {
+    const base = tasks.length > 0 ? events.filter((e) => e.kind !== 'delegation') : events;
+    if (!filterSelectedOnly || !activeAgent || activeAgent.isRoot) return base;
+    return base.filter((ev) => ev.fromId === activeAgent.id || ev.toId === activeAgent.id);
+  }, [events, tasks.length, filterSelectedOnly, activeAgent]);
 
   if (loading && !fleet) {
     return (
@@ -160,11 +179,15 @@ export function FleetView(props: {
 
   return (
     <div className="lc-pulse">
-      {/* Pulse Hero Header */}
+      {/* Compact Header */}
       <header className="lc-pulse-header">
         <div>
           <div className="lc-pulse-eyebrow">
-            {t('fleet.eyebrow')} · {fleet.source.toUpperCase()}
+            {fleet.source === 'swarm'
+              ? 'SWARM 协作'
+              : fleet.source === 'hybrid'
+                ? 'SWARM · 子代理协作'
+                : '主会话 · 子代理拓扑'}
           </div>
           <div className="lc-pulse-title-row">
             <span className="lc-pulse-beacon" aria-hidden="true">
@@ -172,157 +195,187 @@ export function FleetView(props: {
               <i />
               <i />
             </span>
-            <h2>{fleet.swarmTitle || t('fleet.title')}</h2>
-            {selectedAgent ? (
-              <button
-                type="button"
-                className="lc-pulse-selection"
-                onClick={() => setSelectedAgentId(null)}
-              >
-                <span>{selectedAgent.name}</span>
-                <b>×</b>
-              </button>
-            ) : null}
+            <h2>{fleet.swarmTitle || '多代理拓扑'}</h2>
           </div>
-          <p className="lc-pulse-sub">{t('fleet.sub')}</p>
+          <p className="lc-pulse-sub">点击上方节点切换查看对象，下方展示委派任务与返回结论</p>
         </div>
 
         <div className="lc-pulse-stats">
           <div className="lc-pulse-stat">
-            <span>{t('fleet.agents')}</span>
+            <span>智能体</span>
             <b>{fleet.stats.agents}</b>
           </div>
           <div className="lc-pulse-stat lc-pulse-stat-run">
-            <span>{t('fleet.running')}</span>
+            <span>运行中</span>
             <b>{fleet.stats.running}</b>
           </div>
           <div className="lc-pulse-stat">
-            <span>{t('fleet.tasks')}</span>
+            <span>委派任务</span>
             <b>{fleet.stats.tasks}</b>
           </div>
           <div className="lc-pulse-stat lc-pulse-stat-msg">
-            <span>{t('fleet.messages')}</span>
-            <b>{fleet.stats.messages}</b>
+            <span>总消耗</span>
+            <b>{fmtCompact(totalFleetBilled)}</b>
           </div>
         </div>
       </header>
 
-      {/* Main Split: Agent Network | Collaboration Swimlanes + Tasks */}
-      <div className="lc-pulse-main">
-        {/* Left: Agent Network Tree */}
-        <Card
-          title={t('fleet.network')}
-          icon={<IconNetwork />}
-          right={<span className="lc-card-sub">{agents.length} agents</span>}
-        >
-          <div className="lc-agents-stage">
-            <div className="lc-agents-canvas" style={{ width: tree.width, height: tree.height }}>
-              <svg className="lc-agents-svg" width={tree.width} height={tree.height}>
-                {tree.nodes.map((node) => {
-                  const pid = node.agent.parentId;
-                  if (!pid) return null;
-                  const parent = posById.get(pid);
-                  if (!parent) return null;
-                  const x1 = parent.x + parent.w / 2;
-                  const y1 = parent.y + parent.h;
-                  const x2 = node.x + node.w / 2;
-                  const y2 = node.y;
-                  const midY = (y1 + y2) / 2;
-                  const d = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
-                  const live = node.agent.status === 'running';
-                  return (
-                    <g key={`${pid}-${node.agent.id}`}>
+      {/* 1. Agent Network Tree (clear root/subagent hierarchy, directional arrows, stable action bar) */}
+      <Card
+        title="智能体网络"
+        icon={<IconNetwork />}
+        right={<span className="lc-card-sub">点击节点选择 · 共 {agents.length} 个</span>}
+      >
+        <div className="lc-agents-stage">
+          <div className="lc-agents-canvas" style={{ width: tree.width, height: tree.height }}>
+            <svg className="lc-agents-svg" width={tree.width} height={tree.height}>
+              <defs>
+                {tree.nodes.map((node, idx) => (
+                  <marker
+                    key={`mk-${idx}`}
+                    id={`lc-arrow-${idx}`}
+                    viewBox="0 0 10 10"
+                    refX="7"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 1 1 L 9 5 L 1 9 z" fill={node.agent.hue} fillOpacity="0.8" />
+                  </marker>
+                ))}
+              </defs>
+              {tree.nodes.map((node, idx) => {
+                const pid = node.agent.parentId;
+                if (!pid) return null;
+                const parent = posById.get(pid);
+                if (!parent) return null;
+                const x1 = parent.x + parent.w / 2;
+                const y1 = parent.y + parent.h;
+                const x2 = node.x + node.w / 2;
+                const y2 = node.y - 2;
+                const midY = (y1 + y2) / 2;
+                const d = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
+                const live = node.agent.status === 'running';
+                return (
+                  <g key={`${pid}-${node.agent.id}`}>
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke={node.agent.hue}
+                      strokeWidth={live ? 2 : 1.5}
+                      strokeOpacity={live ? 0.9 : 0.55}
+                      markerEnd={`url(#lc-arrow-${idx})`}
+                    />
+                    {live ? (
                       <path
                         d={d}
                         fill="none"
-                        stroke={node.agent.hue}
-                        strokeWidth={live ? 2 : 1.5}
-                        strokeOpacity={live ? 0.85 : 0.45}
+                        stroke="var(--lc-layer-1)"
+                        strokeWidth="2"
+                        strokeDasharray="2 7"
+                        style={{ animation: 'lc-agent-flow 0.9s linear infinite' }}
                       />
-                      {live ? (
-                        <path
-                          d={d}
-                          fill="none"
-                          stroke="var(--lc-layer-1)"
-                          strokeWidth="2"
-                          strokeDasharray="2 7"
-                          style={{ animation: 'lc-agent-flow 0.9s linear infinite' }}
-                        />
-                      ) : null}
-                    </g>
-                  );
-                })}
-              </svg>
-
-              {tree.nodes.map(({ agent, x, y, w }) => {
-                const pinned = selectedAgentId === agent.id;
-                const tot = Math.max(1, agent.promptTokens);
-                return (
-                  <button
-                    key={agent.id}
-                    type="button"
-                    className={`lc-agent-card ${pinned ? 'lc-agent-card-pinned' : ''}`}
-                    style={{ left: x, top: y, width: w, '--lc-member-hue': agent.hue } as React.CSSProperties}
-                    onClick={() => setSelectedAgentId(pinned ? null : agent.id)}
-                  >
-                    <div className="lc-agent-head">
-                      <span className="lc-avatar lc-avatar-sm" style={{ '--lc-av-hue': agent.hue } as React.CSSProperties}>
-                        {initialsOf(agent.name)}
-                      </span>
-                      <span className="lc-agent-name" title={agent.name}>{agent.name}</span>
-                      <span
-                        className="lc-br-tag"
-                        style={{
-                          color:
-                            agent.status === 'running'
-                              ? 'var(--lc-success)'
-                              : agent.status === 'failed'
-                                ? 'var(--lc-error)'
-                                : 'var(--lc-fg-2)',
-                        }}
-                      >
-                        {agent.status}
-                      </span>
-                    </div>
-                    <div className="lc-agent-duty">{agent.duty}</div>
-                    <div className="lc-agent-bar">
-                      {CATS.map((c) => {
-                        const v = agent.breakdown[c.key] || 0;
-                        if (v <= 0) return null;
-                        return (
-                          <span
-                            key={c.key}
-                            style={{ width: `${(v / tot) * 100}%`, background: c.color, height: '100%' }}
-                          />
-                        );
-                      })}
-                    </div>
-                    <div className="lc-agent-meta">
-                      <span>
-                        {fmtCompact(agent.promptTokens)} · {agent.steps}s · {fmtDuration(agent.activeMs)}
-                      </span>
-                      <b style={{ color: pressureColorOf(agent.occupancyPct) }}>
-                        {fmtPct(agent.occupancyPct, 0)}
-                      </b>
-                    </div>
-                  </button>
+                    ) : null}
+                  </g>
                 );
               })}
-            </div>
-          </div>
+            </svg>
 
-          {selectedAgent ? (
-            <div className="lc-agent-actions">
-              <span style={{ fontSize: 11.5, fontWeight: 600 }}>{selectedAgent.name}</span>
-              <span className="lc-card-sub" style={{ marginLeft: 0 }}>
-                {selectedAgent.shortModel} · Billed {fmtCompact(selectedAgent.totalBilledTokens)}
-              </span>
-              <span className="spacer" />
-              {selectedAgent.hasTranscript ? (
+            {tree.nodes.map(({ agent, x, y, w }) => {
+              const selected = activeAgent?.id === agent.id;
+              const tot = Math.max(1, agent.promptTokens);
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  aria-pressed={selected}
+                  className={`lc-agent-card ${agent.isRoot ? 'lc-agent-card-root' : ''} ${selected ? 'lc-agent-card-pinned' : ''}`}
+                  style={{ left: x, top: y, width: w, '--lc-member-hue': agent.hue } as React.CSSProperties}
+                  onClick={() => setSelectedAgentId(agent.id)}
+                >
+                  <div className="lc-agent-roles">
+                    <span className={`lc-role-pill ${agent.isRoot ? 'root' : 'sub'}`}>
+                      {agent.isRoot ? '主会话' : '子代理'}
+                    </span>
+                    {agent.isSelf ? <span className="lc-role-pill self">当前</span> : null}
+                    <span className="spacer" />
+                    <span
+                      className="lc-br-tag"
+                      style={{
+                        color:
+                          agent.status === 'running'
+                            ? 'var(--lc-success)'
+                            : agent.status === 'failed'
+                              ? 'var(--lc-error)'
+                              : 'var(--lc-fg-2)',
+                      }}
+                    >
+                      {STATUS_LABEL[agent.status] || agent.status}
+                    </span>
+                  </div>
+
+                  <div className="lc-agent-head">
+                    <span className="lc-avatar lc-avatar-sm" style={{ '--lc-av-hue': agent.hue } as React.CSSProperties}>
+                      {initialsOf(agent.name)}
+                    </span>
+                    <span className="lc-agent-name" title={agent.name}>
+                      {agent.name}
+                    </span>
+                  </div>
+
+                  <div className="lc-agent-duty" title={agent.duty}>
+                    {agent.duty}
+                  </div>
+
+                  <div className="lc-agent-bar">
+                    {CATS.map((c) => {
+                      const v = agent.breakdown[c.key] || 0;
+                      if (v <= 0) return null;
+                      return (
+                        <span
+                          key={c.key}
+                          style={{ width: `${(v / tot) * 100}%`, background: c.color, height: '100%' }}
+                        />
+                      );
+                    })}
+                  </div>
+                  <div className="lc-agent-meta">
+                    <span>
+                      上下文 {fmtCompact(agent.promptTokens)} · 消耗 {fmtCompact(agent.totalBilledTokens)}
+                    </span>
+                    <b style={{ color: pressureColorOf(agent.occupancyPct) }}>
+                      {fmtPct(agent.occupancyPct, 0)}
+                    </b>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Fixed-layout action bar: buttons stay pinned on the right regardless of agent name length */}
+        {activeAgent ? (
+          <div className="lc-agent-actions">
+            <div className="lc-agent-actions-info">
+              <div className="lc-agent-actions-title">
+                <span className={`lc-role-pill ${activeAgent.isRoot ? 'root' : 'sub'}`}>
+                  {activeAgent.isRoot ? '主会话' : '子代理'}
+                </span>
+                <strong title={activeAgent.name}>{activeAgent.name}</strong>
+              </div>
+              <div className="lc-agent-actions-sub">
+                {activeAgent.shortModel || '未知模型'} · 累计消耗 {fmtCompact(activeAgent.totalBilledTokens)} ·{' '}
+                {activeAgent.steps} 步
+                {activeAgent.activeMs > 0 ? ` · ${fmtDuration(activeAgent.activeMs)}` : ''}
+              </div>
+            </div>
+            <div className="lc-agent-actions-btns">
+              {activeAgent.hasTranscript ? (
                 <button
                   type="button"
                   className="lc-pill-btn"
-                  onClick={() => onInspectSession(selectedAgent.id)}
+                  onClick={() => onInspectSession(activeAgent.id)}
                 >
                   {t('fleet.inspectHere')}
                 </button>
@@ -331,216 +384,148 @@ export function FleetView(props: {
                 type="button"
                 className="lc-pill-btn"
                 onClick={() => {
-                  if (!openHostConversation(selectedAgent.id)) {
-                    onToast('Jump to conversation works inside Antigravity desktop');
+                  if (!openHostConversation(activeAgent.id)) {
+                    onToast('打开会话需在 Antigravity 桌面端中运行');
                   }
                 }}
               >
                 {t('fleet.openConv')}
               </button>
             </div>
-          ) : null}
-        </Card>
+          </div>
+        ) : null}
+      </Card>
 
-        {/* Right Boards: Swimlanes + Delegations/Tasks */}
-        <div className="lc-pulse-boards">
-          <Card title={t('fleet.collab')} icon={<IconList />} right={<span className="lc-card-sub">{events.length}</span>}>
-            {events.length === 0 ? (
-              <div className="lc-empty">—</div>
-            ) : (
-              <div className="lc-swim">
-                {agents.map((a) => {
-                  const laneEvents = events.filter((e) => e.fromId === a.id || e.toId === a.id).slice(0, 20);
-                  const on = selectedAgentId === a.id;
-                  return (
-                    <div key={a.id} className="lc-swim-row">
-                      <div
-                        className={`lc-swim-label ${on ? 'lc-swim-label-on' : ''}`}
-                        onClick={() => setSelectedAgentId(on ? null : a.id)}
-                      >
-                        <span className="lc-avatar lc-avatar-sm" style={{ '--lc-av-hue': a.hue } as React.CSSProperties}>
-                          {initialsOf(a.name)}
-                        </span>
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontSize: 11, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {a.name}
-                          </div>
-                          <div style={{ fontSize: 9.5, color: 'var(--lc-fg-2)' }}>
-                            {fmtCompact(a.totalBilledTokens)} · {laneEvents.length} ev
-                          </div>
-                        </div>
-                      </div>
-                      <div className="lc-swim-track">
-                        {laneEvents.length === 0 ? (
-                          <span style={{ fontSize: 10.5, color: 'var(--lc-fg-3)' }}>—</span>
-                        ) : (
-                          laneEvents.map((ev) => {
-                            const fromHue = agentById.get(ev.fromId)?.hue || 'var(--lc-brand)';
-                            const outgoing = ev.fromId === a.id;
-                            return (
-                              <button
-                                key={ev.id}
-                                type="button"
-                                className={`lc-swim-node ${activeEvent?.id === ev.id ? 'lc-swim-node-on' : ''}`}
-                                style={{ '--lc-ch-a': fromHue } as React.CSSProperties}
-                                onClick={() => setSelectedEventId(ev.id)}
-                                title={ev.preview}
-                              >
-                                <span>{outgoing ? '→' : '←'}</span>
-                                <span>{outgoing ? ev.toName : ev.fromName}</span>
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </Card>
-
-          <Card
-            title={t('fleet.work')}
-            icon={<IconList />}
-            right={
-              <div className="lc-gran">
-                {(['all', 'in_progress', 'pending', 'done', 'failed'] as const).map((ph) => (
-                  <button
-                    key={ph}
-                    type="button"
-                    className={`lc-gran-btn ${taskPhase === ph ? 'lc-gran-on' : ''}`}
-                    onClick={() => setTaskPhase(ph)}
-                  >
-                    {ph === 'in_progress' ? 'Active' : ph}
-                  </button>
-                ))}
-              </div>
-            }
-          >
-            <div className="lc-task-list">
-              {filteredTasks.length === 0 ? (
-                <div className="lc-empty">—</div>
-              ) : (
-                filteredTasks.map((tk) => {
-                  const owner = agentById.get(tk.ownerId);
-                  return (
-                    <div
-                      key={tk.id}
-                      className="lc-task-item"
-                      style={{ '--lc-task-hue': owner?.hue || 'var(--lc-brand)' } as React.CSSProperties}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{ fontWeight: 600, fontSize: 12, flex: 1 }}>{tk.subject}</span>
-                        <span className="lc-br-tag">{tk.ownerName}</span>
-                        <span className="lc-br-tag">{tk.status}</span>
-                      </div>
-                      {tk.description ? (
-                        <div style={{ marginTop: 4, fontSize: 11, color: 'var(--lc-fg-2)' }}>{tk.description}</div>
-                      ) : null}
-                      {tk.reply ? (
-                        <div style={{ marginTop: 4, fontSize: 11, color: 'var(--lc-fg)', borderTop: 'var(--lc-line-dashed)', paddingTop: 4 }}>
-                          {tk.reply}
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </Card>
-        </div>
-      </div>
-
-      {/* Bottom Full-Width: Dual-Hue Event Inspection */}
+      {/* 2. Content-first Delegations & Subagent Results */}
       <Card
-        title={t('fleet.inspector')}
+        title="委派任务与结果"
         icon={<IconList />}
         right={
-          <div style={{ marginLeft: 'auto', display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-            <div className="lc-gran lc-gran-inline">
-              {(['all', 'delegation', 'message', 'report', 'board'] as const).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`lc-gran-btn ${eventKind === k ? 'lc-gran-on' : ''}`}
-                  onClick={() => setEventKind(k)}
-                >
-                  {k}
-                </button>
-              ))}
+          activeAgent && !activeAgent.isRoot && tasks.length > 1 ? (
+            <div className="lc-gran">
+              <button
+                type="button"
+                className={`lc-gran-btn ${!filterSelectedOnly ? 'lc-gran-on' : ''}`}
+                onClick={() => setFilterSelectedOnly(false)}
+              >
+                全部 ({tasks.length})
+              </button>
+              <button
+                type="button"
+                className={`lc-gran-btn ${filterSelectedOnly ? 'lc-gran-on' : ''}`}
+                onClick={() => setFilterSelectedOnly(true)}
+              >
+                仅选中
+              </button>
             </div>
-            <SearchBox value={eventSearch} onChange={setEventSearch} placeholder="Filter events…" />
-          </div>
+          ) : (
+            <span className="lc-card-sub">共 {visibleTasks.length} 项</span>
+          )
         }
       >
-        <div className="lc-pulse-ev-layout">
-          <div className="lc-comms-list">
-            {filteredEvents.length === 0 ? (
-              <div className="lc-empty">—</div>
-            ) : (
-              filteredEvents.map((ev) => {
-                const aHue = agentById.get(ev.fromId)?.hue || 'var(--lc-brand)';
-                const bHue = agentById.get(ev.toId)?.hue || 'var(--color-teal-500)';
-                const on = activeEvent?.id === ev.id;
-                return (
-                  <button
-                    key={ev.id}
-                    type="button"
-                    className={`lc-comms-card ${on ? 'lc-comms-card-on' : ''}`}
-                    style={{ '--lc-ch-a': aHue, '--lc-ch-b': bHue } as React.CSSProperties}
-                    onClick={() => setSelectedEventId(ev.id)}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
-                      <b>{ev.fromName}</b>
-                      <span style={{ color: 'var(--lc-fg-2)' }}>→</span>
-                      <b>{ev.toName}</b>
-                      <span className="lc-br-tag" style={{ marginLeft: 'auto' }}>{ev.kind}</span>
-                      <span className="lc-event-at">{fmtTime(ev.time)}</span>
-                    </div>
-                    <div style={{ marginTop: 3, fontSize: 11, color: 'var(--lc-fg-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {ev.preview}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
+        {visibleTasks.length === 0 ? (
+          <div className="lc-empty">暂无委派任务记录</div>
+        ) : (
+          <div className="lc-task-list">
+            {visibleTasks.map((tk) => {
+              const owner = agentById.get(tk.ownerId);
+              const isOpen = expandedTaskId === tk.id;
+              return (
+                <div
+                  key={tk.id}
+                  className="lc-task-item"
+                  style={{ '--lc-task-hue': owner?.hue || 'var(--lc-brand)' } as React.CSSProperties}
+                >
+                  <div className="lc-task-head">
+                    <span className="lc-task-subject">{tk.subject}</span>
+                    <span className="lc-br-tag">{TASK_STATUS_LABEL[tk.status] || tk.status}</span>
+                    {tk.createdAt ? <span className="lc-card-sub" style={{ marginLeft: 0 }}>{fmtTime(tk.createdAt)}</span> : null}
+                  </div>
 
-          <div className="lc-comms-inspector">
-            {!activeEvent ? (
-              <div className="lc-empty">Select an event to inspect details</div>
-            ) : (
-              <>
-                <div className="lc-comms-people">
-                  <div
-                    className="lc-comms-person"
-                    style={{ '--lc-p-hue': agentById.get(activeEvent.fromId)?.hue || 'var(--lc-brand)' } as React.CSSProperties}
-                  >
-                    <div style={{ fontSize: 9.5, fontWeight: 700, color: 'var(--lc-fg-2)', letterSpacing: '0.08em' }}>SENDER</div>
-                    <div style={{ fontWeight: 600, fontSize: 12, marginTop: 2 }}>{activeEvent.fromName}</div>
-                  </div>
-                  <div
-                    className="lc-comms-person"
-                    style={{ '--lc-p-hue': agentById.get(activeEvent.toId)?.hue || 'var(--color-teal-500)' } as React.CSSProperties}
-                  >
-                    <div style={{ fontSize: 9.5, fontWeight: 700, color: 'var(--lc-fg-2)', letterSpacing: '0.08em' }}>RECIPIENT</div>
-                    <div style={{ fontWeight: 600, fontSize: 12, marginTop: 2 }}>{activeEvent.toName}</div>
-                  </div>
-                </div>
-                <div className="lc-ts-card">
-                  <div className="lc-ts-card-head">
-                    <span>{activeEvent.kind.toUpperCase()}</span>
+                  {tk.description ? (
+                    <div className={`lc-task-body ${isOpen ? 'open' : ''}`}>
+                      <span className="lc-task-label">指令</span>
+                      <span>{tk.description}</span>
+                    </div>
+                  ) : null}
+
+                  {tk.reply ? (
+                    <div className={`lc-task-body reply ${isOpen ? 'open' : ''}`}>
+                      <span className="lc-task-label">结论</span>
+                      <span>{tk.reply}</span>
+                    </div>
+                  ) : null}
+
+                  <div className="lc-task-foot">
+                    <span className="lc-card-sub" style={{ marginLeft: 0 }}>
+                      执行者：{tk.ownerName}
+                      {owner ? ` · ${owner.shortModel} · 消耗 ${fmtCompact(owner.totalBilledTokens)}` : ''}
+                    </span>
                     <span className="spacer" />
-                    <span>{fmtTime(activeEvent.time)}</span>
+                    {(tk.description && (tk.description.length > 48 || tk.description.includes('\n'))) ||
+                    (tk.reply && (tk.reply.length > 48 || tk.reply.includes('\n'))) ? (
+                      <button
+                        type="button"
+                        className="lc-pill-btn muted"
+                        onClick={() => setExpandedTaskId(isOpen ? null : tk.id)}
+                      >
+                        {isOpen ? '收起' : '展开全文'}
+                      </button>
+                    ) : null}
+                    {owner?.hasTranscript ? (
+                      <button
+                        type="button"
+                        className="lc-pill-btn"
+                        onClick={() => onInspectSession(owner.id)}
+                      >
+                        查看上下文
+                      </button>
+                    ) : null}
                   </div>
-                  <pre className="lc-ts-pre">{activeEvent.text}</pre>
                 </div>
-              </>
-            )}
+              );
+            })}
           </div>
-        </div>
+        )}
       </Card>
+
+      {/* 3. Extra Inter-Agent Messages / Swarm Board (only shown when non-delegation events exist) */}
+      {extraEvents.length > 0 ? (
+        <Card
+          title="消息与协作记录"
+          icon={<IconList />}
+          right={<span className="lc-card-sub">{extraEvents.length} 条</span>}
+        >
+          <div className="lc-msg-list">
+            {extraEvents.map((ev) => {
+              const aHue = agentById.get(ev.fromId)?.hue || 'var(--lc-brand)';
+              const isOpen = expandedEventId === ev.id;
+              return (
+                <div
+                  key={ev.id}
+                  className="lc-msg-row"
+                  style={{ '--lc-ch-a': aHue } as React.CSSProperties}
+                >
+                  <button
+                    type="button"
+                    className="lc-msg-head"
+                    aria-expanded={isOpen}
+                    onClick={() => setExpandedEventId(isOpen ? null : ev.id)}
+                  >
+                    <span className="lc-br-tag">{EVENT_KIND_LABEL[ev.kind] || ev.kind}</span>
+                    <span className="lc-msg-preview">{ev.preview}</span>
+                    <span className="lc-msg-route">
+                      {ev.fromName} → {ev.toName}
+                    </span>
+                    <span className="lc-event-at">{fmtTime(ev.time)}</span>
+                  </button>
+                  {isOpen ? <pre className="lc-ts-pre lc-msg-body">{ev.text}</pre> : null}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      ) : null}
     </div>
   );
 }

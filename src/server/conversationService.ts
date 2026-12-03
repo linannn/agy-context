@@ -23,7 +23,12 @@ const LIST_TTL_MS = 10000;
 
 const metaCache = new Map<string, ConvMeta>();
 const inFlightConv = new Set<string>();
-const listState = { fetchedAt: 0, inFlight: false };
+const topLevelIds = new Set<string>();
+const listState: { fetchedAt: number; inFlight: Promise<void> | null; loaded: boolean } = {
+  fetchedAt: 0,
+  inFlight: null,
+  loaded: false,
+};
 
 function safeReaddir(path: string): string[] {
   try {
@@ -124,17 +129,21 @@ export function refreshConversationMeta(convId: string): void {
     });
 }
 
-export function refreshConversationList(): void {
+export function refreshConversationList(force = false): Promise<void> {
   const now = Date.now();
-  if (listState.inFlight || now - listState.fetchedAt < LIST_TTL_MS) return;
-  listState.inFlight = true;
-  callConversationService('ListConversations', { pageSize: 100, includeArchived: true })
+  if (listState.inFlight) return listState.inFlight;
+  if (!force && listState.loaded && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
+  if (!force && !listState.loaded && now - listState.fetchedAt < 2000) return Promise.resolve();
+  const req = callConversationService('ListConversations', { pageSize: 100, includeArchived: true })
     .then((res) => {
       listState.fetchedAt = Date.now();
-      const convs = Array.isArray(res?.conversations) ? res.conversations : [];
-      for (const item of convs) {
+      if (!res || !Array.isArray(res.conversations)) return;
+      listState.loaded = true;
+      topLevelIds.clear();
+      for (const item of res.conversations) {
         const parsed = parseMeta(item);
         if (!parsed) continue;
+        if (!parsed.parentConversationId) topLevelIds.add(parsed.id);
         const prev = metaCache.get(parsed.id);
         metaCache.set(parsed.id, {
           ...parsed,
@@ -143,8 +152,38 @@ export function refreshConversationList(): void {
       }
     })
     .finally(() => {
-      listState.inFlight = false;
+      listState.inFlight = null;
     });
+  listState.inFlight = req;
+  return req;
+}
+
+export async function ensureConversationList(force = false, timeoutMs = 800): Promise<void> {
+  const p = refreshConversationList(force);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      p,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export function peekCachedConvMeta(convId: string): ConvMeta | null {
+  if (!convId || !ID_RE.test(convId)) return null;
+  return metaCache.get(convId) || null;
+}
+
+export function isTopLevelListLoaded(): boolean {
+  return listState.loaded;
+}
+
+export function isKnownTopLevelConversation(id: string): boolean {
+  return topLevelIds.has(id);
 }
 
 export async function listChildConversations(parentId: string): Promise<ConvMeta[]> {

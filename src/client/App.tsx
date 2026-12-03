@@ -3,7 +3,6 @@ import type {
   FleetSnapshot,
   InsightsPreset,
   InsightsSnapshot,
-  InspectorSettings,
   RecentConversationItem,
   SessionSnapshot,
 } from '../shared/types.ts';
@@ -14,7 +13,7 @@ import {
   fetchInsights,
   fetchSession,
 } from './api.ts';
-import { initHostThemeSync, loadSettings, saveSettings } from './settings.ts';
+import { initHostThemeSync } from './settings.ts';
 import { OverviewTab, type OverviewBucketKey } from './components/OverviewTab.tsx';
 import { TimelineTab } from './components/TimelineTab.tsx';
 import { HotspotsTab } from './components/HotspotsTab.tsx';
@@ -28,7 +27,6 @@ const ACTIVE_POLL_MS = 2000;
 const HIDDEN_POLL_MS = 30000;
 
 export function App() {
-  const [settings, setSettings] = useState<InspectorSettings>(() => loadSettings());
   const [tab, setTab] = useState<ActiveTab>('overview');
   const [manualConv, setManualConv] = useState<string>(
     () => new URLSearchParams(location.search).get('conversationId') || '',
@@ -62,14 +60,6 @@ export function App() {
     setToast(msg);
     window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
-  }, []);
-
-  const updateSettings = useCallback((patch: Partial<InspectorSettings>) => {
-    setSettings((prev) => {
-      const next = { ...prev, ...patch };
-      saveSettings(next);
-      return next;
-    });
   }, []);
 
   const targetConv = useCallback(() => manualConv || currentHostConversationId(), [manualConv]);
@@ -201,16 +191,14 @@ export function App() {
   }, []);
 
   const handleInspectSession = useCallback((convId: string) => {
-    setManualConv(convId);
+    const host = currentHostConversationId();
+    setManualConv(host && convId === host ? '' : convId);
     etagRef.current = '';
     setTab('overview');
   }, []);
 
   const s = snap?.summary;
-  const effectiveWindow =
-    settings.windowOverride !== 'auto'
-      ? Number(settings.windowOverride)
-      : s?.contextWindow || 1_000_000;
+  const effectiveWindow = s?.contextWindow || 1_000_000;
 
   const hotspotCount = useMemo(() => {
     if (!snap?.found) return 0;
@@ -227,6 +215,44 @@ export function App() {
       ? `当前会话: ${snap.title}`
       : `跟随当前会话 (${hostConv.slice(0, 8)})`
     : '自动跟随当前会话';
+
+  const groupedRecent = useMemo(() => {
+    const curProjId = s?.projectId || '';
+    const curProjName = s?.project || '';
+    const list = recent.filter((c) => !hostConv || c.id !== hostConv);
+    const hasManualInList = Boolean(manualConv && list.some((c) => c.id === manualConv));
+    if (!curProjId && !curProjName) {
+      return {
+        sameProject: [] as RecentConversationItem[],
+        otherProjects: list,
+        projectLabel: '',
+        hasManualInList,
+      };
+    }
+    const sameProject: RecentConversationItem[] = [];
+    const otherProjects: RecentConversationItem[] = [];
+    for (const item of list) {
+      let isSame = false;
+      const itemProjId = item.projectId || '';
+      const bothUuidIds =
+        Boolean(curProjId && itemProjId) && !curProjId.startsWith('/') && !itemProjId.startsWith('/');
+      if (bothUuidIds) {
+        isSame = itemProjId === curProjId;
+      } else if (curProjId && itemProjId && curProjId === itemProjId) {
+        isSame = true;
+      } else if (curProjName && item.project) {
+        isSame = item.project === curProjName;
+      }
+      if (isSame) sameProject.push(item);
+      else otherProjects.push(item);
+    }
+    return {
+      sameProject,
+      otherProjects,
+      projectLabel: curProjName,
+      hasManualInList,
+    };
+  }, [recent, hostConv, manualConv, s?.projectId, s?.project]);
 
   const displayTitle =
     snap?.title || (snap?.conversationId ? `会话 ${snap.conversationId.slice(0, 8)}` : 'Agy Context');
@@ -287,71 +313,74 @@ export function App() {
         </div>
 
         <div className="ci-meta-bar">
-            <span className="ci-select-wrap" title="切换要查看的本地会话">
-              <select
-                aria-label="选择会话"
-                value={manualConv}
-                onChange={(e) => {
-                  setManualConv(e.target.value);
-                  etagRef.current = '';
-                }}
-              >
-                <option value="">{defaultConvLabel}</option>
-                {recent.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.running ? '● ' : ''}
-                    {c.title || c.id.slice(0, 8)} ({c.id.slice(0, 8)})
-                  </option>
-                ))}
-              </select>
+          <span className="ci-select-wrap" title="切换要查看的本地会话（按当前项目优先分组）">
+            <select
+              aria-label="选择会话"
+              value={manualConv}
+              onChange={(e) => {
+                setManualConv(e.target.value);
+                etagRef.current = '';
+              }}
+            >
+              <option value="">{defaultConvLabel}</option>
+              {manualConv && !groupedRecent.hasManualInList ? (
+                <option value={manualConv}>
+                  查看中: {snap?.conversationId === manualConv && snap?.title ? snap.title : manualConv.slice(0, 8)}
+                </option>
+              ) : null}
+              {groupedRecent.sameProject.length > 0 ? (
+                <optgroup label={groupedRecent.projectLabel ? `当前项目 · ${groupedRecent.projectLabel}` : '当前项目'}>
+                  {groupedRecent.sameProject.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.running ? '● ' : ''}
+                      {c.title || c.id.slice(0, 8)}
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+              {groupedRecent.otherProjects.length > 0 ? (
+                groupedRecent.sameProject.length > 0 ? (
+                  <optgroup label="其他项目">
+                    {groupedRecent.otherProjects.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.running ? '● ' : ''}
+                        {c.title || c.id.slice(0, 8)}
+                        {c.project ? ` [${c.project}]` : ''}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : (
+                  groupedRecent.otherProjects.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.running ? '● ' : ''}
+                      {c.title || c.id.slice(0, 8)}
+                      {c.project ? ` [${c.project}]` : ''}
+                    </option>
+                  ))
+                )
+              ) : null}
+            </select>
+          </span>
+
+          {s?.model ? (
+            <span className="ci-badge mono" title={s.model}>
+              {s.shortModel || s.model}
             </span>
+          ) : null}
 
-            {s?.model ? (
-              <span className="ci-badge mono" title={s.model}>
-                {s.shortModel || s.model}
-              </span>
-            ) : null}
-
-            {s?.isMultiModel && snap && snap.models.length > 1 ? (
-              <span
-                className="ci-badge ci-badge-blue"
-                title={snap.models.map((m) => m.shortName).join(' + ')}
-              >
-                多模型 ({snap.models.length})
-              </span>
-            ) : null}
-
-            <span className="ci-select-wrap" title="调整模型上下文窗口上限以估算占用比例">
-              <select
-                aria-label="上下文窗口上限"
-                value={settings.windowOverride}
-                onChange={(e) =>
-                  updateSettings({
-                    windowOverride: e.target.value as InspectorSettings['windowOverride'],
-                  })
-                }
-              >
-                <option value="auto">窗口: Auto</option>
-                <option value="200000">窗口: 200K</option>
-                <option value="500000">窗口: 500K</option>
-                <option value="1000000">窗口: 1M</option>
-                <option value="2000000">窗口: 2M</option>
-              </select>
+          {s?.isMultiModel && snap && snap.models.length > 1 ? (
+            <span
+              className="ci-badge ci-badge-blue"
+              title={snap.models.map((m) => m.shortName).join(' + ')}
+            >
+              多模型 ({snap.models.length})
             </span>
+          ) : null}
 
-            {snap?.found && s ? (
-              <span
-                className="ci-badge"
-                title={`会话累计 Cache: ${(s.sessionCacheHitRate * 100).toFixed(1)}% · 活跃窗口: ${(s.activeCacheHitRate * 100).toFixed(1)}% · 最近一轮: ${(s.latestCacheHitRate * 100).toFixed(1)}%`}
-              >
-                累计 Cache {(s.sessionCacheHitRate * 100).toFixed(1)}%
-              </span>
-            ) : null}
-
-            {snap?.found && snap.counts.compactions > 0 ? (
-              <span className="ci-badge ci-badge-violet">{snap.counts.compactions} 次压缩</span>
-            ) : null}
-          </div>
+          {snap?.found && snap.counts.compactions > 0 ? (
+            <span className="ci-badge ci-badge-violet">{snap.counts.compactions} 次压缩</span>
+          ) : null}
+        </div>
 
         {/* Unified Underline Tab Bar */}
         <nav className="ci-tabs" role="tablist" aria-label="上下文视图">

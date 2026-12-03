@@ -219,7 +219,7 @@ export function Donut(props: {
   );
 }
 
-/* ---------- Linked SliceList ---------- */
+/* ---------- Linked SliceList (compact single-line rows) ---------- */
 export function SliceList(props: {
   items: Array<{ key: string; label: string; color: string; value: number; formatted: string }>;
   total: number;
@@ -236,14 +236,13 @@ export function SliceList(props: {
           <div
             key={it.key}
             className={`lc-sl-row ${on ? 'lc-sl-row-on' : ''} ${dim ? 'lc-sl-row-dim' : ''}`}
+            title={`${it.label}: ${it.formatted} (${fmtPct(pct)})`}
             onMouseEnter={() => props.onHoverKey(it.key)}
           >
-            <div className="lc-sl-main">
-              <span className="lc-sl-dot" style={{ background: it.color }} />
-              <span className="lc-sl-label" title={it.label}>{it.label}</span>
-              <span className="lc-sl-pct">{fmtPct(pct, 0)}</span>
-            </div>
-            <div className="lc-sl-sub">{it.formatted}</div>
+            <span className="lc-sl-dot" style={{ background: it.color }} />
+            <span className="lc-sl-label">{it.label}</span>
+            <span className="lc-sl-val">{it.formatted}</span>
+            <span className="lc-sl-pct">{fmtPct(pct, 0)}</span>
           </div>
         );
       })}

@@ -10,9 +10,13 @@ import { Response, SidecarApp } from 'sidecar_sdk';
 import type { InsightsPreset, RecentConversationItem } from '../shared/types.ts';
 import { computeStepDelta } from '../shared/assemble.ts';
 import {
+  ensureConversationList,
   findAppDataDirs,
   getCachedConvMeta,
   ID_RE,
+  isKnownTopLevelConversation,
+  isTopLevelListLoaded,
+  peekCachedConvMeta,
   refreshConversationList,
 } from './conversationService.ts';
 import { buildFleetSnapshot } from './fleet.ts';
@@ -23,6 +27,9 @@ import {
   loadRuleDetail,
   loadStepDetail,
   peekConversationPromptSnippet,
+  peekConversationWorkspaceRoot,
+  registerProjectName,
+  resolveProjectDisplay,
   resolveTranscriptPath,
 } from './transcript.ts';
 
@@ -47,8 +54,8 @@ function getPromptSnippet(appData: string, conv: string, mtime = 0): string {
   return snippet;
 }
 
-function resolveDisplayTitle(appData: string | null, conv: string, mtime = 0): string {
-  const meta = getCachedConvMeta(conv);
+function resolveDisplayTitle(appData: string | null, conv: string, mtime = 0, allowFetch = true): string {
+  const meta = allowFetch ? getCachedConvMeta(conv) : peekCachedConvMeta(conv);
   if (meta?.title) return meta.title;
   if (appData) {
     const snippet = getPromptSnippet(appData, conv, mtime);
@@ -65,33 +72,69 @@ function locateConversationAppData(appDataDirs: readonly string[], conv: string)
   return null;
 }
 
-const RECENT_LIST_TTL_MS = 60_000;
-let recentListCache: { key: string; fetchedAt: number; items: RecentConversationItem[] } | null = null;
+const RECENT_LIST_TTL_MS = 30_000;
+const RECENT_LIST_UNREADY_TTL_MS = 3_000;
+let recentListCache: {
+  key: string;
+  fetchedAt: number;
+  ready: boolean;
+  items: RecentConversationItem[];
+} | null = null;
 
-function buildRecentList(appDataDirs: readonly string[], forceRefresh = false): RecentConversationItem[] {
+async function buildRecentList(
+  appDataDirs: readonly string[],
+  forceRefresh = false,
+): Promise<RecentConversationItem[]> {
   const now = Date.now();
   const key = appDataDirs.join('|');
   if (
     !forceRefresh &&
     recentListCache &&
     recentListCache.key === key &&
-    now - recentListCache.fetchedAt < RECENT_LIST_TTL_MS
+    now - recentListCache.fetchedAt < (recentListCache.ready ? RECENT_LIST_TTL_MS : RECENT_LIST_UNREADY_TTL_MS)
   ) {
     return recentListCache.items;
   }
-  refreshConversationList();
-  const items = listRecentConversations(appDataDirs, 20).map((item) => {
-    const meta = getCachedConvMeta(item.id);
+  await ensureConversationList(forceRefresh);
+  const topReady = isTopLevelListLoaded();
+
+  const discovered = listRecentConversations(appDataDirs, 120);
+  const filtered: Array<{
+    id: string;
+    appData: string;
+    mtime: number;
+    size: number;
+    meta: ReturnType<typeof peekCachedConvMeta>;
+    wsRoot: string;
+  }> = [];
+
+  for (const item of discovered) {
+    // Use non-fetching cache peek to avoid spawning GetConversation RPC storms for discarded subagents
+    const meta = peekCachedConvMeta(item.id);
+    if (meta?.archived) continue;
+    if (meta?.parentConversationId) continue;
+    if (topReady && !isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
+      continue;
+    }
+    const wsRoot = peekConversationWorkspaceRoot(item.appData, item.id);
+    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
+    filtered.push({ ...item, meta, wsRoot });
+    if (filtered.length >= 30) break;
+  }
+
+  const items: RecentConversationItem[] = filtered.map((entry) => {
+    const proj = resolveProjectDisplay(entry.meta?.projectId, entry.wsRoot, false);
     return {
-      id: item.id,
-      title: resolveDisplayTitle(item.appData, item.id, item.mtime),
-      mtime: item.mtime,
-      size: item.size,
-      running: meta?.runState === 'RUN_STATE_RUNNING',
-      project: meta?.projectId || undefined,
+      id: entry.id,
+      title: resolveDisplayTitle(entry.appData, entry.id, entry.mtime, false),
+      mtime: entry.mtime,
+      size: entry.size,
+      running: entry.meta?.runState === 'RUN_STATE_RUNNING',
+      project: proj.id !== '__unlinked__' ? proj.name : undefined,
+      projectId: entry.meta?.projectId || entry.wsRoot || undefined,
     };
   });
-  recentListCache = { key, fetchedAt: now, items };
+  recentListCache = { key, fetchedAt: now, ready: topReady, items };
   return items;
 }
 
@@ -116,11 +159,11 @@ for (const [route, [file, contentType]] of Object.entries(STATIC_ROUTES)) {
 
 app.api(
   '/api/session',
-  (data: Record<string, unknown>) => {
+  async (data: Record<string, unknown>) => {
     const conv = String(data.conversationId || app.config.conversationId || '').trim();
     const appDataDirs = findAppDataDirs();
     const forceRefresh = data.refresh === '1' || data.refresh === 'true';
-    const recentConversations = buildRecentList(appDataDirs, forceRefresh);
+    const recentConversations = await buildRecentList(appDataDirs, forceRefresh);
 
     if (!conv || !ID_RE.test(conv)) {
       return {
@@ -157,7 +200,14 @@ app.api(
 
     const title = resolveDisplayTitle(appData, conv);
     const running = meta?.runState === 'RUN_STATE_RUNNING';
-    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}`;
+    const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
+    const proj = resolveProjectDisplay(
+      meta?.projectId || snap.summary.project,
+      wsRoot,
+      Boolean(snap.summary.workspaceRoot),
+    );
+    const projectId = meta?.projectId || wsRoot || undefined;
+    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}`;
     if (data.etag && data.etag === etag) {
       return {
         conversationId: conv,
@@ -177,7 +227,8 @@ app.api(
       summary: {
         ...snap.summary,
         running,
-        project: meta?.projectId || snap.summary.project,
+        project: proj.id !== '__unlinked__' ? proj.name : undefined,
+        projectId,
       },
       recentConversations,
     };
@@ -256,7 +307,7 @@ app.api(
 
 app.api(
   '/api/insights',
-  (data: Record<string, unknown>) => {
+  async (data: Record<string, unknown>) => {
     const appDataDirs = findAppDataDirs();
     const rawPreset = String(data.preset || '7d');
     const preset: InsightsPreset =
@@ -264,12 +315,14 @@ app.api(
         ? rawPreset
         : '7d';
     const currentConvId = String(data.conversationId || app.config.conversationId || '').trim();
+    const forceRefresh = data.refresh === '1' || data.refresh === 'true';
+    await ensureConversationList(forceRefresh);
     return buildInsightsSnapshot(appDataDirs, {
       preset,
       from: typeof data.from === 'string' ? data.from : undefined,
       to: typeof data.to === 'string' ? data.to : undefined,
       currentConvId,
-      forceRefresh: data.refresh === '1' || data.refresh === 'true',
+      forceRefresh,
     });
   },
   'GET',

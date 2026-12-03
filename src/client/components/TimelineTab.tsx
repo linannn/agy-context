@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { CheckpointRecord, RequestRecord, SessionSnapshot } from '../../shared/types.ts';
 import { CATS } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtSigned, fmtTime } from '../../shared/format.ts';
@@ -29,6 +29,12 @@ export function TimelineTab(props: {
   const [activeOnly, setActiveOnly] = useState(false);
   const [modelFilter, setModelFilter] = useState('all');
   const [pinnedSeq, setPinnedSeq] = useState<number | null>(null);
+  const [listOpen, setListOpen] = useState(false);
+
+  useEffect(() => {
+    setModelFilter('all');
+    setPinnedSeq(null);
+  }, [snap.conversationId]);
 
   const modelColors = useMemo(() => {
     const map = new Map<string, string>();
@@ -116,6 +122,18 @@ export function TimelineTab(props: {
                 </button>
               </div>
             ) : null}
+            {s.isMultiModel && snap.models.length > 1 ? (
+              <span className="ci-select-wrap">
+                <select aria-label="按模型筛选" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)}>
+                  <option value="all">全部模型</option>
+                  {snap.models.map((m) => (
+                    <option key={m.model} value={m.model}>
+                      {m.shortName} ({m.turns})
+                    </option>
+                  ))}
+                </select>
+              </span>
+            ) : null}
             <button
               type="button"
               className="ci-pill-xs"
@@ -140,7 +158,6 @@ export function TimelineTab(props: {
             resetNonce={resetNonce}
             onSelectSeq={(seq) => {
               setPinnedSeq((prev) => (prev === seq ? null : seq));
-              document.getElementById(`tl-step-${seq}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
             }}
           />
         )}
@@ -182,11 +199,11 @@ export function TimelineTab(props: {
                 Step #{focusedReq.globalStep} (Turn {focusedReq.turn})
               </strong>
               <span className="ci-card-sub">{focusedReq.shortModel}</span>
-              <span className="ci-card-sub" title={`总 ${fmtNum(focusedReq.total)} tokens`}>
-                总 {fmtCompact(focusedReq.total)}
+              <span className="ci-card-sub" title={`本步输入 ${fmtNum(focusedReq.total)} tokens · 输出 ${fmtNum(focusedReq.outputTokens)} tokens`}>
+                输入 {fmtCompact(focusedReq.total)} · 输出 {fmtCompact(focusedReq.outputTokens)}
               </span>
               <span className="ci-card-sub">
-                增量 {fmtSigned(focusedReq.deltaTokens)} · Cache {(focusedReq.cacheHitRate * 100).toFixed(1)}%
+                增量 {fmtSigned(focusedReq.deltaTokens)} · Cache 命中 {(focusedReq.cacheHitRate * 100).toFixed(1)}%
                 {focusedReq.activeMs > 0 ? ` · ${fmtDuration(focusedReq.activeMs)}` : ''}
               </span>
               <span className="spacer" />
@@ -257,130 +274,133 @@ export function TimelineTab(props: {
         ) : null}
       </section>
 
-      {/* 2. Original Filter Toolbar */}
-      <div className="ci-toolbar-inline">
-        <label className="ci-switch">
-          <input type="checkbox" checked={newestFirst} onChange={(e) => setNewestFirst(e.target.checked)} />
-          <span>最新请求在前</span>
-        </label>
-        <label className="ci-switch">
-          <input type="checkbox" checked={activeOnly} onChange={(e) => setActiveOnly(e.target.checked)} />
-          <span>仅看当前活跃窗口</span>
-        </label>
-        {s.isMultiModel && snap.models.length > 1 ? (
-          <span className="ci-select-wrap">
-            <select aria-label="按模型筛选" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)}>
-              <option value="all">全部模型</option>
-              {snap.models.map((m) => (
-                <option key={m.model} value={m.model}>
-                  {m.shortName} ({m.turns})
-                </option>
-              ))}
-            </select>
+      {/* 2. Collapsible Model Request Detail List (collapsed by default since chart card shows step details) */}
+      <section className="ci-card">
+        <button
+          type="button"
+          className="ci-fold-head"
+          aria-expanded={listOpen}
+          onClick={() => setListOpen((v) => !v)}
+        >
+          <span className={`ci-chevron ${listOpen ? 'open' : ''}`}>▸</span>
+          <h2 className="ci-card-title">模型请求明细</h2>
+          <span className="spacer" />
+          <span className="ci-card-sub">
+            {modelFilter === 'all' ? `共 ${filteredRequests.length} 次` : `已筛选 ${filteredRequests.length} 次`}
+            {listOpen ? '' : ' · 点击展开'}
           </span>
-        ) : null}
-        <span className="spacer" />
-        <span className="ci-card-sub">
-          {modelFilter === 'all' ? `共 ${filteredRequests.length} 次模型请求` : `筛选模型共 ${filteredRequests.length} 次`}
-        </span>
-      </div>
+        </button>
 
-      {/* 3. Original Turn/Step Detail Cards */}
-      <div className="ci-tl-list">
-        {listItems.map((item) => {
-          if (item.kind === 'checkpoint') {
-            const cp = item.cp;
-            return (
-              <div
-                key={`cp-${cp.stepIndex}`}
-                className={`ci-tl-item checkpoint ${cp.isActive ? '' : 'inactive'}`}
-              >
-                <div className="ci-tl-head">
-                  <span className="ci-tl-turn" style={{ color: COMPACT_LINE_COLOR }}>
-                    触发上下文压缩 (Step #{cp.stepIndex})
-                  </span>
-                  <span className="ci-tl-time">{fmtTime(cp.createdAt)}</span>
-                  {cp.savedTokens > 0 ? <span className="ci-delta-pill">释放 {fmtCompact(cp.savedTokens)}</span> : null}
-                  <span className="spacer" />
-                  <button type="button" className="ci-ghost-btn" onClick={() => onJumpStep(cp.stepIndex)}>
-                    查看摘要
-                  </button>
-                </div>
-              </div>
-            );
-          }
-
-          const r = item.req;
-          const mColor = modelColors.get(r.model) || 'var(--ci-primary)';
-          const deltaSign = fmtSigned(r.deltaTokens);
-          const deltaCls = r.deltaTokens >= 25000 ? 'spike' : r.deltaTokens >= 10000 ? 'warn' : '';
-
-          return (
-            <div
-              key={r.seq}
-              id={`tl-step-${r.seq}`}
-              className={`ci-tl-item ${r.inActiveWindow ? '' : 'inactive'} ${pinnedSeq === r.seq ? 'highlight' : ''}`}
-              onClick={() => setPinnedSeq(r.seq)}
-            >
-              <div className="ci-tl-head">
-                <span className="ci-tl-turn">#{r.globalStep}</span>
-                {s.isMultiModel ? (
-                  <span className="ci-model-pill" style={{ ['--mc' as string]: mColor }} title={r.model}>
-                    {r.shortModel || r.model}
-                  </span>
-                ) : null}
-                <span className="ci-tl-time">{fmtTime(r.createdAt)}</span>
-
-                {r.modelSwitched ? (
-                  <>
-                    <span className="ci-switch-pill">
-                      切换 {r.prevShortModel} → {r.shortModel}
-                    </span>
-                    {r.sameModelDeltaTokens !== null ? (
-                      <span className="ci-delta-pill" title="对比上一次调用同一模型的上下文增量">
-                        同模型 {fmtSigned(r.sameModelDeltaTokens)}
-                      </span>
-                    ) : null}
-                    {r.switchColdPrefillTokens >= 10000 ? (
-                      <span className="ci-delta-pill warn" title="跨模型切换导致的缓存冷启动重算估算">
-                        冷启动 ~{fmtCompact(r.switchColdPrefillTokens)}
-                      </span>
-                    ) : null}
-                  </>
-                ) : (
-                  <span className={`ci-delta-pill ${deltaCls}`}>
-                    {r.isPostCheckpoint ? '压缩后首步 ' : ''}
-                    {deltaSign}
-                  </span>
-                )}
-
-                <span className="spacer" />
-                <span className="ci-tl-stats">
-                  总 <strong>{fmtCompact(r.total)}</strong> · Cache {(r.cacheHitRate * 100).toFixed(0)}% · 出{' '}
-                  {fmtCompact(r.outputTokens)}
-                </span>
-              </div>
-
-              {r.brief.inputs.length > 0 ? (
-                <div className="ci-chip-row" onClick={(e) => e.stopPropagation()}>
-                  {r.brief.inputs.map((t) => (
-                    <button
-                      key={t.seq}
-                      type="button"
-                      className={`ci-tool-chip ${t.err ? 'err' : ''}`}
-                      title={`点击查看 Step #${t.seq}`}
-                      onClick={() => onJumpStep(t.seq)}
-                    >
-                      <span>{t.label}</span>
-                      <span>{fmtCompact(t.tokens)}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+        {listOpen ? (
+          <>
+            <div className="ci-toolbar-inline">
+              <label className="ci-switch">
+                <input type="checkbox" checked={newestFirst} onChange={(e) => setNewestFirst(e.target.checked)} />
+                <span>最新请求在前</span>
+              </label>
+              <label className="ci-switch">
+                <input type="checkbox" checked={activeOnly} onChange={(e) => setActiveOnly(e.target.checked)} />
+                <span>仅看当前活跃窗口</span>
+              </label>
             </div>
-          );
-        })}
-      </div>
+
+            <div className="ci-tl-list">
+              {listItems.map((item) => {
+                if (item.kind === 'checkpoint') {
+                  const cp = item.cp;
+                  return (
+                    <div
+                      key={`cp-${cp.stepIndex}`}
+                      className={`ci-tl-item checkpoint ${cp.isActive ? '' : 'inactive'}`}
+                    >
+                      <div className="ci-tl-head">
+                        <span className="ci-tl-turn" style={{ color: COMPACT_LINE_COLOR }}>
+                          触发上下文压缩 (Step #{cp.stepIndex})
+                        </span>
+                        <span className="ci-tl-time">{fmtTime(cp.createdAt)}</span>
+                        {cp.savedTokens > 0 ? <span className="ci-delta-pill">释放 {fmtCompact(cp.savedTokens)}</span> : null}
+                        <span className="spacer" />
+                        <button type="button" className="ci-ghost-btn" onClick={() => onJumpStep(cp.stepIndex)}>
+                          查看摘要
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                const r = item.req;
+                const mColor = modelColors.get(r.model) || 'var(--ci-primary)';
+                const deltaSign = fmtSigned(r.deltaTokens);
+                const deltaCls = r.deltaTokens >= 25000 ? 'spike' : r.deltaTokens >= 10000 ? 'warn' : '';
+
+                return (
+                  <div
+                    key={r.seq}
+                    className={`ci-tl-item ${r.inActiveWindow ? '' : 'inactive'} ${pinnedSeq === r.seq ? 'highlight' : ''}`}
+                    onClick={() => setPinnedSeq(r.seq)}
+                  >
+                    <div className="ci-tl-head">
+                      <span className="ci-tl-turn">#{r.globalStep}</span>
+                      {s.isMultiModel ? (
+                        <span className="ci-model-pill" style={{ ['--mc' as string]: mColor }} title={r.model}>
+                          {r.shortModel || r.model}
+                        </span>
+                      ) : null}
+                      <span className="ci-tl-time">{fmtTime(r.createdAt)}</span>
+
+                      {r.modelSwitched ? (
+                        <>
+                          <span className="ci-switch-pill">
+                            切换 {r.prevShortModel} → {r.shortModel}
+                          </span>
+                          {r.sameModelDeltaTokens !== null ? (
+                            <span className="ci-delta-pill" title="对比上一次调用同一模型的上下文增量">
+                              同模型 {fmtSigned(r.sameModelDeltaTokens)}
+                            </span>
+                          ) : null}
+                          {r.switchColdPrefillTokens >= 10000 ? (
+                            <span className="ci-delta-pill warn" title="跨模型切换导致的缓存冷启动重算估算">
+                              冷启动 ~{fmtCompact(r.switchColdPrefillTokens)}
+                            </span>
+                          ) : null}
+                        </>
+                      ) : (
+                        <span className={`ci-delta-pill ${deltaCls}`}>
+                          {r.isPostCheckpoint ? '压缩后首步 ' : ''}
+                          {deltaSign}
+                        </span>
+                      )}
+
+                      <span className="spacer" />
+                      <span className="ci-tl-stats">
+                        输入 <strong>{fmtCompact(r.total)}</strong> · Cache 命中 {(r.cacheHitRate * 100).toFixed(0)}% · 输出{' '}
+                        {fmtCompact(r.outputTokens)}
+                      </span>
+                    </div>
+
+                    {r.brief.inputs.length > 0 ? (
+                      <div className="ci-chip-row" onClick={(e) => e.stopPropagation()}>
+                        {r.brief.inputs.map((t) => (
+                          <button
+                            key={t.seq}
+                            type="button"
+                            className={`ci-tool-chip ${t.err ? 'err' : ''}`}
+                            title={`点击查看 Step #${t.seq}`}
+                            onClick={() => onJumpStep(t.seq)}
+                          >
+                            <span>{t.label}</span>
+                            <span>{fmtCompact(t.tokens)}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        ) : null}
+      </section>
     </div>
   );
 }

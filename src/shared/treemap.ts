@@ -2,8 +2,9 @@ import type { AssembledView } from './assemble.ts';
 import type { ContextCategory } from './types.ts';
 import { MESSAGE_CATS } from './categories.ts';
 
-const MAX_BLOCKS = 12;
+const MAX_BLOCKS = 8;
 const TOP_BLOCKS = MAX_BLOCKS - 1;
+const MIN_BLOCK_SHARE = 0.035;
 
 export interface MapBlock {
   key: string;
@@ -35,12 +36,24 @@ export interface Laid<T> {
 function pushCat(cats: MapCat[], cat: ContextCategory, blocks: MapBlock[], othersLabel: (n: number) => string): void {
   if (blocks.length === 0) return;
   blocks.sort((a, b) => b.tokens - a.tokens);
+  const catTotal = blocks.reduce((acc, b) => acc + b.tokens, 0);
+  if (catTotal <= 0) return;
+
+  // Fold tiny slivers (< 3.5% of category) or overflow beyond MAX_BLOCKS into a single "others" block
+  let cutIdx = Math.min(blocks.length, TOP_BLOCKS);
+  for (let i = 1; i < cutIdx; i++) {
+    if (blocks[i].tokens / catTotal < MIN_BLOCK_SHARE) {
+      cutIdx = i;
+      break;
+    }
+  }
+
   let folded = blocks;
-  if (blocks.length > MAX_BLOCKS) {
-    const rest = blocks.slice(TOP_BLOCKS);
+  if (blocks.length - cutIdx >= 2) {
+    const rest = blocks.slice(cutIdx);
     const tokens = rest.reduce((acc, b) => acc + b.tokens, 0);
     folded = [
-      ...blocks.slice(0, TOP_BLOCKS),
+      ...blocks.slice(0, cutIdx),
       { key: `~${cat}`, label: othersLabel(rest.length), tokens, count: rest.length },
     ];
   }

@@ -10,8 +10,11 @@ import {
   getLocalConfigRef,
   loadRuleDetail,
   parseTranscriptBuffer,
+  projectNameFromWorkspaceRoot,
   readStepDetail,
+  resolveProjectDisplay,
 } from '../src/server/transcript.ts';
+import { fmtDuration } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { assembleAt, computeStepDelta, dnaOf, timelineBandsOf } from '../src/shared/assemble.ts';
@@ -347,11 +350,47 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
     const insights = buildInsightsSnapshot([root], { preset: '7d', currentConvId: c1 });
     assert.equal(insights.kpis.sessions, 2);
     assert.equal(insights.daily7.length, 7);
+    assert.equal(insights.trend.length, 7);
+    assert.equal(insights.trendUnit, 'day');
     assert.equal(insights.heatmap56.length, 56);
     assert.ok(insights.kpis.billedTokens >= 28000);
+    assert.equal(
+      insights.kpis.inputTokens + insights.kpis.cacheReadTokens + insights.kpis.outputTokens,
+      insights.kpis.billedTokens,
+    );
+
+    const todayInsights = buildInsightsSnapshot([root], { preset: 'today', currentConvId: c1 });
+    assert.equal(todayInsights.trendUnit, 'hour');
+    assert.equal(todayInsights.trend.length, 24);
+
+    const monthInsights = buildInsightsSnapshot([root], { preset: '30d', currentConvId: c1 });
+    assert.equal(monthInsights.trendUnit, 'day');
+    assert.equal(monthInsights.trend.length, 30);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('fmtDuration rounds >= 1m cleanly and project display resolves workspace & worktree names without raw UUIDs', () => {
+  assert.equal(fmtDuration(500), '500ms');
+  assert.equal(fmtDuration(9_400), '9.4s');
+  assert.equal(fmtDuration(59_600), '1m');
+  assert.equal(fmtDuration(239_000), '4m'); // 3m 59s -> 4m
+  assert.equal(fmtDuration(3_600_000), '1h');
+  assert.equal(fmtDuration(3_900_000), '1h 5m');
+
+  assert.equal(projectNameFromWorkspaceRoot('/Users/li/code/ai/agy-context'), 'agy-context');
+  assert.equal(projectNameFromWorkspaceRoot('/Users/li/code/ai/agy-context/.worktrees/feat-x'), 'agy-context');
+
+  const uuid = '7b69421c-7bd3-4e38-966a-b018e2bc6010';
+  const resolvedWithWs = resolveProjectDisplay(uuid, '/Users/li/code/ai/agy-context');
+  assert.equal(resolvedWithWs.name, 'agy-context');
+  // Sibling conversation sharing the same projectId reuses the resolved workspace name
+  const sibling = resolveProjectDisplay(uuid, '');
+  assert.equal(sibling.name, 'agy-context');
+  // Unseen UUID falls back cleanly without exposing raw UUID
+  const unknown = resolveProjectDisplay('99999999-8888-7777-6666-555555555555', '');
+  assert.equal(unknown.name, '未关联工作区');
 });
 
 test('getLocalConfigRef discovers workspace rules and loadRuleDetail enforces strict allowlist', () => {

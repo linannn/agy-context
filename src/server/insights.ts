@@ -18,6 +18,9 @@ import {
   getLocalSkillCatalog,
   listRecentConversations,
   peekConversationPromptSnippet,
+  peekConversationWorkspaceRoot,
+  registerProjectName,
+  resolveProjectDisplay,
 } from './transcript.ts';
 
 interface IndexedDayData {
@@ -56,14 +59,16 @@ interface IndexedSessionSummary {
   billedSlices: Record<BilledCategory, number>;
   lastUser: string;
   firstSnippet: string;
+  workspaceRoot?: string;
   daily: Record<string, IndexedDayData>;
+  hourly?: Record<string, IndexedDayData>;
   skills: Record<string, number>;
   tools: Record<string, number>;
   cmds: Record<string, number>;
 }
 
 interface DiskCachePayload {
-  version: 1;
+  version: 2;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -81,7 +86,21 @@ const backfillState = {
 
 function cacheFilePath(): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(tmpdir(), 'agy-context');
-  return join(dir, 'insights-cache.v1.json');
+  return join(dir, 'insights-cache.v2.json');
+}
+
+function toLocalHourKey(ts: number): string {
+  const d = new Date(ts);
+  const h = String(d.getHours()).padStart(2, '0');
+  return `${toLocalDateKey(ts)} ${h}`;
+}
+
+function weekStartOf(dayStr: string): string {
+  const d = new Date(`${dayStr}T00:00:00`);
+  if (!Number.isFinite(d.getTime())) return dayStr;
+  const wd = (d.getDay() + 6) % 7; // Monday = 0
+  d.setDate(d.getDate() - wd);
+  return toLocalDateKey(d.getTime());
 }
 
 function loadDiskCacheOnce(): void {
@@ -91,7 +110,7 @@ function loadDiskCacheOnce(): void {
   try {
     if (!existsSync(p)) return;
     const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 1 && parsed.sessions && typeof parsed.sessions === 'object') {
+    if (parsed?.version === 2 && parsed.sessions && typeof parsed.sessions === 'object') {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (entry && typeof entry.mtime === 'number') indexMap.set(id, entry);
       }
@@ -110,7 +129,7 @@ function saveDiskCache(): void {
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
       .slice(0, MAX_CORPUS_SESSIONS);
     for (const [k, v] of entries) sessions[k] = v;
-    writeFileSync(p, JSON.stringify({ version: 1, sessions }), 'utf-8');
+    writeFileSync(p, JSON.stringify({ version: 2, sessions }), 'utf-8');
   } catch {
     // ignore cache write failure
   }
@@ -126,19 +145,33 @@ function indexSingleSession(appData: string, id: string, mtime: number, size: nu
   if (!snap) return null;
 
   const daily: Record<string, IndexedDayData> = {};
+  const hourly: Record<string, IndexedDayData> = {};
   for (const r of snap.requests) {
-    const day = toLocalDateKey(r.time || mtime);
+    const ts = r.time || mtime;
+    const day = toLocalDateKey(ts);
     const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
     cur.billedTokens += r.total + r.outputTokens;
     cur.turns += 1;
     daily[day] = cur;
+
+    const hr = toLocalHourKey(ts);
+    const hCur = hourly[hr] || { billedTokens: 0, turns: 0, toolCalls: 0 };
+    hCur.billedTokens += r.total + r.outputTokens;
+    hCur.turns += 1;
+    hourly[hr] = hCur;
   }
   for (const n of snap.nodes) {
     if (n.type !== 'GENERIC') continue;
-    const day = toLocalDateKey(n.time || mtime);
+    const ts = n.time || mtime;
+    const day = toLocalDateKey(ts);
     const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
     cur.toolCalls += 1;
     daily[day] = cur;
+
+    const hr = toLocalHourKey(ts);
+    const hCur = hourly[hr] || { billedTokens: 0, turns: 0, toolCalls: 0 };
+    hCur.toolCalls += 1;
+    hourly[hr] = hCur;
   }
   if (Object.keys(daily).length === 0) {
     daily[toLocalDateKey(mtime)] = { billedTokens: 0, turns: 0, toolCalls: 0 };
@@ -199,7 +232,9 @@ function indexSingleSession(appData: string, id: string, mtime: number, size: nu
     billedSlices,
     lastUser: lastUserNode?.preview || '',
     firstSnippet: peekConversationPromptSnippet(appData, id),
+    workspaceRoot: snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || undefined,
     daily,
+    hourly,
     skills,
     tools,
     cmds,
@@ -312,8 +347,18 @@ export function buildInsightsSnapshot(
     if (hasOverlap) inRange.push(s);
   }
 
-  // Build 56-day heatmap (aligned to 8 full weeks ending today) & 7-day chart
+  // Pre-register workspace roots for every indexed session so siblings sharing a projectId resolve cleanly
+  for (const [id, s] of indexMap.entries()) {
+    if (!discoveredIds.has(id)) continue;
+    const meta = convMetaMap.get(id);
+    if (meta?.projectId && s.workspaceRoot) {
+      registerProjectName(meta.projectId, s.workspaceRoot, false);
+    }
+  }
+
+  // Build 56-day heatmap (aligned to 8 full weeks ending today), 7-day chart & range-aware trend
   const dayAgg = new Map<string, { billedTokens: number; turns: number; sessions: Set<string>; toolCalls: number }>();
+  const hourAgg = new Map<string, { billedTokens: number; turns: number; sessions: Set<string>; toolCalls: number }>();
   for (const [id, s] of indexMap.entries()) {
     if (!discoveredIds.has(id)) continue;
     for (const [day, d] of Object.entries(s.daily)) {
@@ -327,6 +372,19 @@ export function buildInsightsSnapshot(
       bucket.toolCalls += d.toolCalls;
       bucket.sessions.add(id);
     }
+    if (s.hourly) {
+      for (const [hr, d] of Object.entries(s.hourly)) {
+        let hBucket = hourAgg.get(hr);
+        if (!hBucket) {
+          hBucket = { billedTokens: 0, turns: 0, sessions: new Set(), toolCalls: 0 };
+          hourAgg.set(hr, hBucket);
+        }
+        hBucket.billedTokens += d.billedTokens;
+        hBucket.turns += d.turns;
+        hBucket.toolCalls += d.toolCalls;
+        hBucket.sessions.add(id);
+      }
+    }
   }
 
   const daily7: InsightsDailyPoint[] = [];
@@ -335,11 +393,106 @@ export function buildInsightsSnapshot(
     const b = dayAgg.get(day);
     daily7.push({
       day,
+      label: day.slice(5),
       billedTokens: b?.billedTokens || 0,
       turns: b?.turns || 0,
       sessions: b?.sessions.size || 0,
       toolCalls: b?.toolCalls || 0,
     });
+  }
+
+  let trendUnit: 'hour' | 'day' | 'week' = 'day';
+  let trend: InsightsDailyPoint[] = [];
+  if (preset === 'today') {
+    trendUnit = 'hour';
+    const today = dateDaysAgo(0);
+    for (let h = 0; h < 24; h++) {
+      const hh = String(h).padStart(2, '0');
+      const key = `${today} ${hh}`;
+      const b = hourAgg.get(key);
+      trend.push({
+        day: today,
+        label: `${hh}:00`,
+        billedTokens: b?.billedTokens || 0,
+        turns: b?.turns || 0,
+        sessions: b?.sessions.size || 0,
+        toolCalls: b?.toolCalls || 0,
+      });
+    }
+  } else if (preset === '7d') {
+    trendUnit = 'day';
+    trend = daily7;
+  } else if (preset === '30d') {
+    trendUnit = 'day';
+    for (let i = 29; i >= 0; i--) {
+      const day = dateDaysAgo(i);
+      const b = dayAgg.get(day);
+      trend.push({
+        day,
+        label: day.slice(5),
+        billedTokens: b?.billedTokens || 0,
+        turns: b?.turns || 0,
+        sessions: b?.sessions.size || 0,
+        toolCalls: b?.toolCalls || 0,
+      });
+    }
+  } else {
+    // 'all' or 'custom': use daily if <= 31 days span, otherwise aggregate by week
+    const activeDays = [...dayAgg.keys()].filter((d) => d >= from && d <= to).sort();
+    const earliest = activeDays[0] || dateDaysAgo(6);
+    const latest = activeDays[activeDays.length - 1] || to;
+    const spanDays = Math.max(
+      1,
+      Math.round((Date.parse(`${latest}T00:00:00`) - Date.parse(`${earliest}T00:00:00`)) / 86_400_000) + 1,
+    );
+    if (spanDays <= 31) {
+      trendUnit = 'day';
+      const totalDays = Math.max(7, spanDays);
+      const startDate = new Date(`${latest}T00:00:00`);
+      startDate.setDate(startDate.getDate() - (totalDays - 1));
+      for (let i = 0; i < totalDays; i++) {
+        const cur = new Date(startDate);
+        cur.setDate(startDate.getDate() + i);
+        const day = toLocalDateKey(cur.getTime());
+        const b = dayAgg.get(day);
+        trend.push({
+          day,
+          label: day.slice(5),
+          billedTokens: b?.billedTokens || 0,
+          turns: b?.turns || 0,
+          sessions: b?.sessions.size || 0,
+          toolCalls: b?.toolCalls || 0,
+        });
+      }
+    } else {
+      trendUnit = 'week';
+      const weekAgg = new Map<string, { billedTokens: number; turns: number; sessions: Set<string>; toolCalls: number }>();
+      for (const [day, b] of dayAgg.entries()) {
+        if (day < from || day > to) continue;
+        const wk = weekStartOf(day);
+        let wb = weekAgg.get(wk);
+        if (!wb) {
+          wb = { billedTokens: 0, turns: 0, sessions: new Set(), toolCalls: 0 };
+          weekAgg.set(wk, wb);
+        }
+        wb.billedTokens += b.billedTokens;
+        wb.turns += b.turns;
+        wb.toolCalls += b.toolCalls;
+        for (const sid of b.sessions) wb.sessions.add(sid);
+      }
+      const weeks = [...weekAgg.keys()].sort().slice(-16);
+      for (const wk of weeks) {
+        const wb = weekAgg.get(wk)!;
+        trend.push({
+          day: wk,
+          label: wk.slice(5),
+          billedTokens: wb.billedTokens,
+          turns: wb.turns,
+          sessions: wb.sessions.size,
+          toolCalls: wb.toolCalls,
+        });
+      }
+    }
   }
 
   const heatmap56: InsightsDailyPoint[] = [];
@@ -384,7 +537,7 @@ export function buildInsightsSnapshot(
     answers: 0,
   };
 
-  const projMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
+  const projMap = new Map<string, { name: string; count: number; sessions: number; tokens: number; path?: string }>();
   const skillMap = new Map<string, { name: string; count: number; sessions: number }>();
   const toolMap = new Map<string, { name: string; count: number; sessions: number }>();
   const cmdMap = new Map<string, { name: string; count: number; sessions: number }>();
@@ -395,7 +548,8 @@ export function buildInsightsSnapshot(
     const meta = convMetaMap.get(s.id);
     const running = meta?.runState === 'RUN_STATE_RUNNING';
     const archived = meta?.archived === true;
-    const project = meta?.projectId || 'default-workspace';
+    const proj = resolveProjectDisplay(meta?.projectId, s.workspaceRoot);
+    const project = proj.name;
     const title = meta?.title || s.firstSnippet.slice(0, 80) || s.id.slice(0, 8);
 
     if (archived) archivedSessions++;
@@ -420,10 +574,11 @@ export function buildInsightsSnapshot(
       sliceTotals[key] += s.billedSlices[key] || 0;
     }
 
-    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0 };
+    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
     pEntry.count += 1;
     pEntry.sessions += 1;
     pEntry.tokens += s.billedTokens;
+    if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
 
     for (const [name, cnt] of Object.entries(s.skills)) {
@@ -449,6 +604,8 @@ export function buildInsightsSnapshot(
       id: s.id,
       title,
       project,
+      projectId: meta?.projectId || s.workspaceRoot || undefined,
+      projectPath: proj.path,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       running,
@@ -521,6 +678,9 @@ export function buildInsightsSnapshot(
       activeSessions,
       archivedSessions,
       billedTokens,
+      inputTokens: totalInput,
+      cacheReadTokens: totalCacheRead,
+      outputTokens: totalOutput,
       totalTurns,
       cacheHitRate,
       toolCalls,
@@ -530,6 +690,8 @@ export function buildInsightsSnapshot(
       compactions,
     },
     daily7,
+    trend,
+    trendUnit,
     heatmap56,
     tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
     timing: {

@@ -431,6 +431,38 @@ html, body, #root {
   cursor: pointer;
 }
 .ci-grid-cell.dim { opacity: 0.22; }
+.ci-grid-fold-btn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  width: 100%;
+  margin-top: -4px;
+  padding: 4px 8px;
+  border: 1px dashed var(--ci-border);
+  border-radius: var(--r-sm);
+  background: var(--ci-field);
+  color: var(--ci-fg-muted);
+  font-size: var(--text-2xs);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.ci-grid-fold-btn:hover {
+  background: var(--ci-fill);
+  border-color: color-mix(in srgb, var(--ci-fg) 18%, transparent);
+  color: var(--ci-fg);
+}
+.ci-grid-fold-action {
+  flex: none;
+  margin-left: auto;
+  font-weight: 500;
+  color: var(--ci-fg-2);
+}
+.ci-grid-fold-btn:hover .ci-grid-fold-action {
+  color: var(--ci-primary);
+}
 
 .ci-legend-row {
   display: flex;
@@ -993,11 +1025,38 @@ html, body, #root {
   background: color-mix(in srgb, var(--tm-col) 52%, var(--ci-card));
   z-index: 2;
 }
+.ci-tm-leaf.static { cursor: default; }
 .ci-tm-leaf-txt {
   display: block;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.ci-tm-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  background: var(--ci-field);
+  border: 1px solid var(--ci-border);
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ci-tm-status strong { color: var(--ci-fg); flex: none; white-space: nowrap; }
+.ci-tm-status-meta { flex: none; white-space: nowrap; }
+.ci-tm-status-lbl {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ci-mono);
+}
+.ci-fold-head-inline {
+  width: auto;
+  flex: 0 1 auto;
 }
 
 /* Inspector */

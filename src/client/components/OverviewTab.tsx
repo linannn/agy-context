@@ -1,10 +1,13 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ContextCategory, RuleScope, SessionSnapshot } from '../../shared/types.ts';
 import { CATS, pressureColorOf, reserveGeometry } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
 import { openHostConversation, openWorkspaceFile } from '../api.ts';
 
-const TOTAL_CELLS = 200;
+const GRID_COLS = 20;
+const GRID_ROWS = 10;
+const TOTAL_CELLS = GRID_COLS * GRID_ROWS;
+const MIN_VISIBLE_ROWS = 2;
 
 export type OverviewBucketKey = ContextCategory | 'rules';
 
@@ -78,9 +81,14 @@ export function OverviewTab(props: {
 }) {
   const { snap, windowCap, onJumpStep, onJumpCategory, onJumpRule, onOpenFleet, onToast } = props;
   const [hoverCat, setHoverCat] = useState<OverviewBucketKey | null>(null);
+  const [gridExpandedConvId, setGridExpandedConvId] = useState<string | null>(null);
   const [breakdownOpen, setBreakdownOpen] = useState(true);
   const [modelsOpen, setModelsOpen] = useState(true);
   const [resourcesOpen, setResourcesOpen] = useState(false);
+
+  useEffect(() => {
+    setGridExpandedConvId((prev) => (prev === snap.conversationId ? prev : null));
+  }, [snap.conversationId]);
 
   const s = snap.summary;
   const c = snap.counts;
@@ -142,7 +150,7 @@ export function OverviewTab(props: {
     };
   }, [snap.requests, pct, s.activeSwitchColdPrefillTokens, s.activeModelSwitches]);
 
-  const gridCells = useMemo(() => {
+  const gridState = useMemo(() => {
     const filledCells = Math.min(TOTAL_CELLS, Math.round((used / cap) * TOTAL_CELLS));
     const nonZero = parts.filter((p) => p.value > 0);
     const counts = distributeCells(
@@ -161,8 +169,19 @@ export function OverviewTab(props: {
     while (cells.length < TOTAL_CELLS) {
       cells.push({ key: 'free', color: '', tip: freeTip });
     }
-    return cells;
+    const usedRows = filledCells > 0 ? Math.ceil(filledCells / GRID_COLS) : 0;
+    const rawVisibleRows = Math.min(GRID_ROWS, Math.max(MIN_VISIBLE_ROWS, usedRows + 1));
+    // Avoid collapsing a single trailing row since the fold bar takes similar vertical height
+    const collapsedRows = GRID_ROWS - rawVisibleRows <= 1 ? GRID_ROWS : rawVisibleRows;
+    return { cells, collapsedRows };
   }, [parts, used, cap, free]);
+
+  const gridExpanded = gridExpandedConvId === snap.conversationId;
+  const canCollapseGrid = gridState.collapsedRows < GRID_ROWS;
+  const visibleRows = gridExpanded ? GRID_ROWS : gridState.collapsedRows;
+  const hiddenRows = GRID_ROWS - visibleRows;
+  const visibleCells =
+    visibleRows < GRID_ROWS ? gridState.cells.slice(0, visibleRows * GRID_COLS) : gridState.cells;
 
   const activeFiles = useMemo(() => {
     const map = new Map<
@@ -303,14 +322,17 @@ export function OverviewTab(props: {
         </div>
       </section>
 
-      {/* 2. Iconic 20x10 Proportional Occupancy Grid */}
+      {/* 2. Iconic 20x10 Proportional Occupancy Grid (folds trailing empty rows dynamically) */}
       <section className="ci-card">
         <div className="ci-card-head">
           <h2 className="ci-card-title">上下文分布网格 (20×10)</h2>
-          <span className="ci-card-sub">每格 ≈ {fmtCompact(Math.round(cap / TOTAL_CELLS))}</span>
+          <span className="ci-card-sub">
+            {hiddenRows > 0 ? `显示 ${visibleRows}/${GRID_ROWS} 行 · ` : ''}
+            每格 ≈ {fmtCompact(Math.round(cap / TOTAL_CELLS))}
+          </span>
         </div>
         <div className="ci-ctx-grid" role="img" aria-label="20x10 上下文分类分布网格">
-          {gridCells.map((cell, idx) => {
+          {visibleCells.map((cell, idx) => {
             const isFilled = cell.key !== 'free';
             const isDim = hoverCat !== null && cell.key !== hoverCat;
             return (
@@ -326,6 +348,23 @@ export function OverviewTab(props: {
             );
           })}
         </div>
+        {canCollapseGrid ? (
+          <button
+            type="button"
+            className="ci-grid-fold-btn"
+            aria-expanded={gridExpanded}
+            onClick={() => setGridExpandedConvId(gridExpanded ? null : snap.conversationId)}
+          >
+            <span>
+              {gridExpanded
+                ? `已展开全部 ${GRID_ROWS} 行`
+                : `已折叠 ${hiddenRows} 行空闲 · 约 ${fmtCompact(Math.round((hiddenRows * cap) / GRID_ROWS))} (${hiddenRows * 10}%)`}
+            </span>
+            <span className="ci-grid-fold-action">
+              {gridExpanded ? `收起 ${GRID_ROWS - gridState.collapsedRows} 行空闲 ▴` : '展开全部 ▾'}
+            </span>
+          </button>
+        ) : null}
         <div className="ci-legend-row">
           {parts
             .filter((p) => p.value > 0)
@@ -354,11 +393,14 @@ export function OverviewTab(props: {
 
       {/* 3. Concise 4-Tile KPI Scorecard */}
       <section className="ci-kpi-grid">
-        <div className="ci-kpi-card" title={`当前活跃上下文 ${fmtNum(used)} / ${fmtNum(cap)} tokens`}>
-          <span className="ci-label-sm">当前上下文</span>
-          <span className="ci-kpi-val">{fmtCompact(used)}</span>
+        <div
+          className="ci-kpi-card"
+          title={`会话累计总消耗 ${fmtNum(s.totalBilledTokens)} tokens（新输入 ${fmtNum(s.sessionInputTokens)} + Cache ${fmtNum(s.sessionCacheReadTokens)} + 输出 ${fmtNum(s.totalOutputTokens)}）`}
+        >
+          <span className="ci-label-sm">会话累计消耗</span>
+          <span className="ci-kpi-val">{fmtCompact(s.totalBilledTokens)}</span>
           <span className="ci-kpi-sub">
-            占 {fmtPct(pct)} · 剩余 {fmtCompact(free)}
+            新输入 {fmtCompact(s.sessionInputTokens)} · Cache {fmtCompact(s.sessionCacheReadTokens)}
           </span>
         </div>
         <div
@@ -371,13 +413,22 @@ export function OverviewTab(props: {
             最近 {lastHit}%{coldNote}
           </span>
         </div>
-        <div className="ci-kpi-card" title={`累计输出 ${fmtNum(s.totalOutputTokens)} · 最新 ${fmtNum(s.latestOutputTokens)}`}>
+        <div
+          className="ci-kpi-card"
+          title={`累计输出 ${fmtNum(s.totalOutputTokens)} tokens · 最近一次输出 ${fmtNum(s.latestOutputTokens)} tokens`}
+        >
           <span className="ci-label-sm">累计输出</span>
           <span className="ci-kpi-val">{fmtCompact(s.totalOutputTokens)}</span>
           <span className="ci-kpi-sub">
-            最新 {fmtCompact(s.latestOutputTokens)}
-            {snap.timing.activeMs > 0 ? ` · 活跃 ${fmtDuration(snap.timing.activeMs)}` : ''}
-            {snap.timing.tps > 0 ? ` · ${snap.timing.tps.toFixed(0)} tok/s` : ''}
+            {snap.timing.activeMs > 0 || snap.timing.tps > 0 ? (
+              <>
+                {snap.timing.activeMs > 0 ? `活跃 ${fmtDuration(snap.timing.activeMs)}` : ''}
+                {snap.timing.activeMs > 0 && snap.timing.tps > 0 ? ' · ' : ''}
+                {snap.timing.tps > 0 ? `${snap.timing.tps.toFixed(0)} tok/s` : ''}
+              </>
+            ) : (
+              `共 ${c.steps} 次模型回复`
+            )}
           </span>
         </div>
         <div className="ci-kpi-card" title={`共 ${c.totalSteps} 步 · 活跃 ${c.activeSteps} 步 · ${c.turns} 轮用户对话`}>

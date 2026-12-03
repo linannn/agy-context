@@ -146,26 +146,27 @@
 .lc-sl {
   flex: 1 1 auto;
   min-width: 0;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(138px, 100%), 1fr));
-  gap: 3px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .lc-sl-row {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  align-items: center;
+  gap: 6px;
   padding: 2px 5px;
-  border-radius: 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.35;
   cursor: pointer;
   transition: background-color 0.14s ease, opacity 0.14s ease;
 }
 .lc-sl-row:hover, .lc-sl-row-on { background: var(--lc-hover); }
-.lc-sl-row-dim { opacity: 0.48; }
-.lc-sl-main { display: flex; align-items: center; gap: 6px; font-size: 11.5px; min-width: 0; }
-.lc-sl-dot { width: 8px; height: 8px; border-radius: 2px; flex: none; }
-.lc-sl-label { flex: 1 1 auto; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.lc-sl-pct { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; }
-.lc-sl-sub { margin-left: 14px; font-size: 10.5px; color: var(--lc-fg-2); font-variant-numeric: tabular-nums; }
+.lc-sl-row-dim { opacity: 0.45; }
+.lc-sl-dot { width: 7px; height: 7px; border-radius: 2px; flex: none; }
+.lc-sl-label { flex: 1 1 auto; min-width: 0; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lc-sl-val { flex: none; font-size: 10.5px; color: var(--lc-fg-2); font-variant-numeric: tabular-nums; }
+.lc-sl-pct { flex: none; min-width: 28px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* Multi-model comparison strip inside Token Stats */
 .lc-mm-strip {

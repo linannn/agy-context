@@ -262,7 +262,12 @@ var META_TTL_MS = 5e3;
 var LIST_TTL_MS = 1e4;
 var metaCache = /* @__PURE__ */ new Map();
 var inFlightConv = /* @__PURE__ */ new Set();
-var listState = { fetchedAt: 0, inFlight: false };
+var topLevelIds = /* @__PURE__ */ new Set();
+var listState = {
+  fetchedAt: 0,
+  inFlight: null,
+  loaded: false
+};
 function safeReaddir(path) {
   try {
     return readdirSync(path);
@@ -347,16 +352,20 @@ function refreshConversationMeta(convId) {
     inFlightConv.delete(convId);
   });
 }
-function refreshConversationList() {
+function refreshConversationList(force = false) {
   const now = Date.now();
-  if (listState.inFlight || now - listState.fetchedAt < LIST_TTL_MS) return;
-  listState.inFlight = true;
-  callConversationService("ListConversations", { pageSize: 100, includeArchived: true }).then((res) => {
+  if (listState.inFlight) return listState.inFlight;
+  if (!force && listState.loaded && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
+  if (!force && !listState.loaded && now - listState.fetchedAt < 2e3) return Promise.resolve();
+  const req = callConversationService("ListConversations", { pageSize: 100, includeArchived: true }).then((res) => {
     listState.fetchedAt = Date.now();
-    const convs = Array.isArray(res?.conversations) ? res.conversations : [];
-    for (const item of convs) {
+    if (!res || !Array.isArray(res.conversations)) return;
+    listState.loaded = true;
+    topLevelIds.clear();
+    for (const item of res.conversations) {
       const parsed = parseMeta(item);
       if (!parsed) continue;
+      if (!parsed.parentConversationId) topLevelIds.add(parsed.id);
       const prev = metaCache.get(parsed.id);
       metaCache.set(parsed.id, {
         ...parsed,
@@ -364,8 +373,34 @@ function refreshConversationList() {
       });
     }
   }).finally(() => {
-    listState.inFlight = false;
+    listState.inFlight = null;
   });
+  listState.inFlight = req;
+  return req;
+}
+async function ensureConversationList(force = false, timeoutMs = 800) {
+  const p = refreshConversationList(force);
+  let timer;
+  try {
+    await Promise.race([
+      p,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
+}
+function peekCachedConvMeta(convId) {
+  if (!convId || !ID_RE.test(convId)) return null;
+  return metaCache.get(convId) || null;
+}
+function isTopLevelListLoaded() {
+  return listState.loaded;
+}
+function isKnownTopLevelConversation(id) {
+  return topLevelIds.has(id);
 }
 async function listChildConversations(parentId) {
   if (!parentId || !ID_RE.test(parentId)) return [];
@@ -1065,9 +1100,89 @@ function getLocalSkillCatalog() {
   skillCatalogCache = { builtAt: now, data: catalog };
   return catalog;
 }
-function inferWorkspaceRoots(fileOps, commands) {
-  const home = homedir2();
+var PROJECT_STRONG_MARKERS = [".git", ".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
+var PROJECT_WEAK_MARKERS = ["package.json", "pyproject.toml", "go.mod", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
+var ABS_PATH_RE = /(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:)\]}]+/g;
+var projectRegistry = /* @__PURE__ */ new Map();
+var convWorkspaceCache = /* @__PURE__ */ new Map();
+function isUnderDir(path, prefix) {
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+function isExcludedWorkspacePath(startDir, home, geminiDir) {
+  return !startDir || startDir === home || isUnderDir(startDir, geminiDir) || isUnderDir(startDir, "/tmp") || isUnderDir(startDir, "/private/tmp") || isUnderDir(startDir, "/var");
+}
+function projectNameFromWorkspaceRoot(rootPath) {
+  const clean = rootPath.replace(/\/+$/, "");
+  if (!clean) return "";
+  const home = homedir2().replace(/\/+$/, "");
+  const segs = clean.split("/");
+  const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === ".worktrees" || s === "worktrees"));
+  if (wtIdx > 1) {
+    const repoPath = segs.slice(0, wtIdx).join("/");
+    if (repoPath && repoPath !== home) {
+      const repo = segs[wtIdx - 1];
+      if (repo) return repo;
+    }
+  }
+  return basename3(clean) || clean;
+}
+function registerProjectName(projectId, workspaceRoot, authoritative = false) {
+  if (!projectId || !workspaceRoot) return;
+  const name = projectNameFromWorkspaceRoot(workspaceRoot);
+  if (!name) return;
+  const prev = projectRegistry.get(projectId);
+  if (!prev || authoritative && !prev.authoritative) {
+    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative });
+  }
+}
+function resolveProjectDisplay(projectId, workspaceRoot, authoritative = false) {
+  const pid = (projectId || "").trim();
+  const root = (workspaceRoot || "").trim();
+  if (root) {
+    const name = projectNameFromWorkspaceRoot(root);
+    if (pid) registerProjectName(pid, root, authoritative);
+    if (name) return { id: pid || root, name, path: root };
+  }
+  if (pid) {
+    const hit = projectRegistry.get(pid);
+    if (hit) return { id: pid, name: hit.name, path: hit.path };
+    if (!UUID_RE.test(pid)) return { id: pid, name: pid };
+  }
+  return { id: "__unlinked__", name: "\u672A\u5173\u8054\u5DE5\u4F5C\u533A" };
+}
+function inferWorkspaceRootsFromPaths(candidates) {
+  const home = homedir2().replace(/\/+$/, "");
   const geminiDir = join3(home, ".gemini");
+  const strongScore = /* @__PURE__ */ new Map();
+  const weakScore = /* @__PURE__ */ new Map();
+  for (const rawDir of candidates) {
+    const startDir = rawDir.replace(/\/+$/, "");
+    if (isExcludedWorkspacePath(startDir, home, geminiDir)) continue;
+    let cur = startDir;
+    let foundStrong = false;
+    let firstWeak = "";
+    for (let depth = 0; depth < 10; depth++) {
+      if (!cur || cur === "/" || cur === home) break;
+      if (PROJECT_STRONG_MARKERS.some((m) => existsSync2(join3(cur, m)))) {
+        strongScore.set(cur, (strongScore.get(cur) || 0) + 1);
+        foundStrong = true;
+        break;
+      }
+      if (!firstWeak && PROJECT_WEAK_MARKERS.some((m) => existsSync2(join3(cur, m)))) {
+        firstWeak = cur;
+      }
+      const parent = dirname2(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (!foundStrong && firstWeak) {
+      weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
+    }
+  }
+  const chosen = strongScore.size > 0 ? strongScore : weakScore;
+  return [...chosen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([root]) => root);
+}
+function inferWorkspaceRoots(fileOps, commands) {
   const candidates = [];
   for (const op of fileOps) {
     if (op.path && isAbsolute2(op.path)) candidates.push(dirname2(op.path));
@@ -1075,24 +1190,59 @@ function inferWorkspaceRoots(fileOps, commands) {
   for (const cmd of commands) {
     if (cmd.cwd && isAbsolute2(cmd.cwd)) candidates.push(cmd.cwd);
   }
-  const rootScore = /* @__PURE__ */ new Map();
-  const markers = [".git", ".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
-  for (const startDir of candidates) {
-    if (startDir === home || startDir.startsWith(geminiDir) || startDir.startsWith("/tmp")) continue;
-    let cur = startDir;
-    for (let depth = 0; depth < 7; depth++) {
-      if (!cur || cur === "/" || cur === home) break;
-      const hasMarker = markers.some((m) => existsSync2(join3(cur, m)));
-      if (hasMarker) {
-        rootScore.set(cur, (rootScore.get(cur) || 0) + 1);
-        break;
+  return inferWorkspaceRootsFromPaths(candidates);
+}
+function peekConversationWorkspaceRoot(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return "";
+  const cached = convWorkspaceCache.get(convId);
+  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
+    return cached.root;
+  }
+  const hit = parseCache.get(resolved.path);
+  if (hit && hit.snapshot.summary.workspaceRoot) {
+    const root = hit.snapshot.summary.workspaceRoot;
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
+    return root;
+  }
+  let fd;
+  try {
+    fd = openSync(resolved.path, "r");
+    const maxBytes = Math.min(resolved.stat.size, 256 * 1024);
+    if (maxBytes <= 0) return "";
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const text = buf.subarray(0, bytesRead).toString("utf-8");
+    const matches = text.match(ABS_PATH_RE);
+    const home = homedir2().replace(/\/+$/, "");
+    const geminiDir = join3(home, ".gemini");
+    const candidates = [];
+    const seen = /* @__PURE__ */ new Set();
+    if (matches) {
+      for (let i = 0; i < matches.length && candidates.length < 60; i++) {
+        const cleaned = matches[i].replace(/[.,;:]+$/, "");
+        if (!cleaned || isExcludedWorkspacePath(cleaned, home, geminiDir) || seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        candidates.push(cleaned);
       }
-      const parent = dirname2(cur);
-      if (parent === cur) break;
-      cur = parent;
+    }
+    const root = inferWorkspaceRootsFromPaths(candidates)[0] || "";
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
+    if (convWorkspaceCache.size > 300) {
+      const first = convWorkspaceCache.keys().next().value;
+      if (first !== void 0) convWorkspaceCache.delete(first);
+    }
+    return root;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
     }
   }
-  return [...rootScore.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([root]) => root);
 }
 function getLocalConfigRef(workspaceRoots = []) {
   const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute2(r)))].sort();
@@ -2355,6 +2505,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     spans: timingSpans
   };
   const sortTally = (m) => [...m.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens || a.name.localeCompare(b.name));
+  const workspaceRoots = inferWorkspaceRoots(fileOps, commands);
+  const primaryWorkspaceRoot = workspaceRoots[0];
+  if (project && primaryWorkspaceRoot) registerProjectName(project, primaryWorkspaceRoot, true);
   return {
     conversationId,
     found: true,
@@ -2399,6 +2552,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       liveCallTokens,
       running,
       project,
+      workspaceRoot: primaryWorkspaceRoot,
       hasFleet: subagents.length > 0,
       subagentCount: subagents.length
     },
@@ -2418,7 +2572,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     skillTally: sortTally(skillGroups),
     mcpTally: sortTally(mcpGroups),
     subagents,
-    localConfigRef: includeLocalConfig ? getLocalConfigRef(inferWorkspaceRoots(fileOps, commands)) : null,
+    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots) : null,
     recentConversations: []
   };
 }
@@ -2992,7 +3146,19 @@ var backfillState = {
 };
 function cacheFilePath() {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join5(tmpdir(), "agy-context");
-  return join5(dir, "insights-cache.v1.json");
+  return join5(dir, "insights-cache.v2.json");
+}
+function toLocalHourKey(ts) {
+  const d = new Date(ts);
+  const h = String(d.getHours()).padStart(2, "0");
+  return `${toLocalDateKey(ts)} ${h}`;
+}
+function weekStartOf(dayStr) {
+  const d = /* @__PURE__ */ new Date(`${dayStr}T00:00:00`);
+  if (!Number.isFinite(d.getTime())) return dayStr;
+  const wd = (d.getDay() + 6) % 7;
+  d.setDate(d.getDate() - wd);
+  return toLocalDateKey(d.getTime());
 }
 function loadDiskCacheOnce() {
   if (backfillState.loadedDisk) return;
@@ -3001,7 +3167,7 @@ function loadDiskCacheOnce() {
   try {
     if (!existsSync4(p)) return;
     const parsed = JSON.parse(readFileSync3(p, "utf-8"));
-    if (parsed?.version === 1 && parsed.sessions && typeof parsed.sessions === "object") {
+    if (parsed?.version === 2 && parsed.sessions && typeof parsed.sessions === "object") {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (entry && typeof entry.mtime === "number") indexMap.set(id, entry);
       }
@@ -3016,7 +3182,7 @@ function saveDiskCache() {
     const sessions = {};
     const entries = [...indexMap.entries()].sort((a, b) => b[1].updatedAt - a[1].updatedAt).slice(0, MAX_CORPUS_SESSIONS);
     for (const [k, v] of entries) sessions[k] = v;
-    writeFileSync(p, JSON.stringify({ version: 1, sessions }), "utf-8");
+    writeFileSync(p, JSON.stringify({ version: 2, sessions }), "utf-8");
   } catch {
   }
 }
@@ -3028,19 +3194,31 @@ function indexSingleSession(appData, id, mtime, size) {
   const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
   if (!snap) return null;
   const daily = {};
+  const hourly = {};
   for (const r of snap.requests) {
-    const day = toLocalDateKey(r.time || mtime);
+    const ts = r.time || mtime;
+    const day = toLocalDateKey(ts);
     const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
     cur.billedTokens += r.total + r.outputTokens;
     cur.turns += 1;
     daily[day] = cur;
+    const hr = toLocalHourKey(ts);
+    const hCur = hourly[hr] || { billedTokens: 0, turns: 0, toolCalls: 0 };
+    hCur.billedTokens += r.total + r.outputTokens;
+    hCur.turns += 1;
+    hourly[hr] = hCur;
   }
   for (const n of snap.nodes) {
     if (n.type !== "GENERIC") continue;
-    const day = toLocalDateKey(n.time || mtime);
+    const ts = n.time || mtime;
+    const day = toLocalDateKey(ts);
     const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
     cur.toolCalls += 1;
     daily[day] = cur;
+    const hr = toLocalHourKey(ts);
+    const hCur = hourly[hr] || { billedTokens: 0, turns: 0, toolCalls: 0 };
+    hCur.toolCalls += 1;
+    hourly[hr] = hCur;
   }
   if (Object.keys(daily).length === 0) {
     daily[toLocalDateKey(mtime)] = { billedTokens: 0, turns: 0, toolCalls: 0 };
@@ -3097,7 +3275,9 @@ function indexSingleSession(appData, id, mtime, size) {
     billedSlices,
     lastUser: lastUserNode?.preview || "",
     firstSnippet: peekConversationPromptSnippet(appData, id),
+    workspaceRoot: snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0,
     daily,
+    hourly,
     skills,
     tools,
     cmds
@@ -3184,7 +3364,15 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const hasOverlap = preset === "all" || days.some((d) => d >= from && d <= to) || toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to;
     if (hasOverlap) inRange.push(s);
   }
+  for (const [id, s] of indexMap.entries()) {
+    if (!discoveredIds.has(id)) continue;
+    const meta = convMetaMap.get(id);
+    if (meta?.projectId && s.workspaceRoot) {
+      registerProjectName(meta.projectId, s.workspaceRoot, false);
+    }
+  }
   const dayAgg = /* @__PURE__ */ new Map();
+  const hourAgg = /* @__PURE__ */ new Map();
   for (const [id, s] of indexMap.entries()) {
     if (!discoveredIds.has(id)) continue;
     for (const [day, d] of Object.entries(s.daily)) {
@@ -3198,6 +3386,19 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       bucket.toolCalls += d.toolCalls;
       bucket.sessions.add(id);
     }
+    if (s.hourly) {
+      for (const [hr, d] of Object.entries(s.hourly)) {
+        let hBucket = hourAgg.get(hr);
+        if (!hBucket) {
+          hBucket = { billedTokens: 0, turns: 0, sessions: /* @__PURE__ */ new Set(), toolCalls: 0 };
+          hourAgg.set(hr, hBucket);
+        }
+        hBucket.billedTokens += d.billedTokens;
+        hBucket.turns += d.turns;
+        hBucket.toolCalls += d.toolCalls;
+        hBucket.sessions.add(id);
+      }
+    }
   }
   const daily7 = [];
   for (let i = 6; i >= 0; i--) {
@@ -3205,11 +3406,104 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const b = dayAgg.get(day);
     daily7.push({
       day,
+      label: day.slice(5),
       billedTokens: b?.billedTokens || 0,
       turns: b?.turns || 0,
       sessions: b?.sessions.size || 0,
       toolCalls: b?.toolCalls || 0
     });
+  }
+  let trendUnit = "day";
+  let trend = [];
+  if (preset === "today") {
+    trendUnit = "hour";
+    const today = dateDaysAgo(0);
+    for (let h = 0; h < 24; h++) {
+      const hh = String(h).padStart(2, "0");
+      const key = `${today} ${hh}`;
+      const b = hourAgg.get(key);
+      trend.push({
+        day: today,
+        label: `${hh}:00`,
+        billedTokens: b?.billedTokens || 0,
+        turns: b?.turns || 0,
+        sessions: b?.sessions.size || 0,
+        toolCalls: b?.toolCalls || 0
+      });
+    }
+  } else if (preset === "7d") {
+    trendUnit = "day";
+    trend = daily7;
+  } else if (preset === "30d") {
+    trendUnit = "day";
+    for (let i = 29; i >= 0; i--) {
+      const day = dateDaysAgo(i);
+      const b = dayAgg.get(day);
+      trend.push({
+        day,
+        label: day.slice(5),
+        billedTokens: b?.billedTokens || 0,
+        turns: b?.turns || 0,
+        sessions: b?.sessions.size || 0,
+        toolCalls: b?.toolCalls || 0
+      });
+    }
+  } else {
+    const activeDays = [...dayAgg.keys()].filter((d) => d >= from && d <= to).sort();
+    const earliest = activeDays[0] || dateDaysAgo(6);
+    const latest = activeDays[activeDays.length - 1] || to;
+    const spanDays = Math.max(
+      1,
+      Math.round((Date.parse(`${latest}T00:00:00`) - Date.parse(`${earliest}T00:00:00`)) / 864e5) + 1
+    );
+    if (spanDays <= 31) {
+      trendUnit = "day";
+      const totalDays = Math.max(7, spanDays);
+      const startDate = /* @__PURE__ */ new Date(`${latest}T00:00:00`);
+      startDate.setDate(startDate.getDate() - (totalDays - 1));
+      for (let i = 0; i < totalDays; i++) {
+        const cur = new Date(startDate);
+        cur.setDate(startDate.getDate() + i);
+        const day = toLocalDateKey(cur.getTime());
+        const b = dayAgg.get(day);
+        trend.push({
+          day,
+          label: day.slice(5),
+          billedTokens: b?.billedTokens || 0,
+          turns: b?.turns || 0,
+          sessions: b?.sessions.size || 0,
+          toolCalls: b?.toolCalls || 0
+        });
+      }
+    } else {
+      trendUnit = "week";
+      const weekAgg = /* @__PURE__ */ new Map();
+      for (const [day, b] of dayAgg.entries()) {
+        if (day < from || day > to) continue;
+        const wk = weekStartOf(day);
+        let wb = weekAgg.get(wk);
+        if (!wb) {
+          wb = { billedTokens: 0, turns: 0, sessions: /* @__PURE__ */ new Set(), toolCalls: 0 };
+          weekAgg.set(wk, wb);
+        }
+        wb.billedTokens += b.billedTokens;
+        wb.turns += b.turns;
+        wb.toolCalls += b.toolCalls;
+        for (const sid of b.sessions) wb.sessions.add(sid);
+      }
+      const weeks = [...weekAgg.keys()].sort().slice(-16);
+      for (const wk of weeks) {
+        const wb = weekAgg.get(wk);
+        trend.push({
+          day: wk,
+          label: wk.slice(5),
+          billedTokens: wb.billedTokens,
+          turns: wb.turns,
+          sessions: wb.sessions.size,
+          toolCalls: wb.toolCalls
+        });
+      }
+    }
   }
   const heatmap56 = [];
   for (let i = 55; i >= 0; i--) {
@@ -3258,7 +3552,8 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const meta = convMetaMap.get(s.id);
     const running = meta?.runState === "RUN_STATE_RUNNING";
     const archived = meta?.archived === true;
-    const project = meta?.projectId || "default-workspace";
+    const proj = resolveProjectDisplay(meta?.projectId, s.workspaceRoot);
+    const project = proj.name;
     const title = meta?.title || s.firstSnippet.slice(0, 80) || s.id.slice(0, 8);
     if (archived) archivedSessions++;
     else activeSessions++;
@@ -3279,10 +3574,11 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     for (const key of RING_ORDER) {
       sliceTotals[key] += s.billedSlices[key] || 0;
     }
-    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0 };
+    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
     pEntry.count += 1;
     pEntry.sessions += 1;
     pEntry.tokens += s.billedTokens;
+    if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
     for (const [name, cnt] of Object.entries(s.skills)) {
       const e = skillMap.get(name) || { name, count: 0, sessions: 0 };
@@ -3306,6 +3602,8 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       id: s.id,
       title,
       project,
+      projectId: meta?.projectId || s.workspaceRoot || void 0,
+      projectPath: proj.path,
       createdAt: s.createdAt,
       updatedAt: s.updatedAt,
       running,
@@ -3362,6 +3660,9 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       activeSessions,
       archivedSessions,
       billedTokens,
+      inputTokens: totalInput,
+      cacheReadTokens: totalCacheRead,
+      outputTokens: totalOutput,
       totalTurns,
       cacheHitRate,
       toolCalls,
@@ -3371,6 +3672,8 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       compactions
     },
     daily7,
+    trend,
+    trendUnit,
     heatmap56,
     tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
     timing: {
@@ -3411,8 +3714,8 @@ function getPromptSnippet(appData, conv, mtime = 0) {
   }
   return snippet;
 }
-function resolveDisplayTitle(appData, conv, mtime = 0) {
-  const meta = getCachedConvMeta(conv);
+function resolveDisplayTitle(appData, conv, mtime = 0, allowFetch = true) {
+  const meta = allowFetch ? getCachedConvMeta(conv) : peekCachedConvMeta(conv);
   if (meta?.title) return meta.title;
   if (appData) {
     const snippet = getPromptSnippet(appData, conv, mtime);
@@ -3427,27 +3730,44 @@ function locateConversationAppData(appDataDirs, conv) {
   }
   return null;
 }
-var RECENT_LIST_TTL_MS = 6e4;
+var RECENT_LIST_TTL_MS = 3e4;
+var RECENT_LIST_UNREADY_TTL_MS = 3e3;
 var recentListCache = null;
-function buildRecentList(appDataDirs, forceRefresh = false) {
+async function buildRecentList(appDataDirs, forceRefresh = false) {
   const now = Date.now();
   const key = appDataDirs.join("|");
-  if (!forceRefresh && recentListCache && recentListCache.key === key && now - recentListCache.fetchedAt < RECENT_LIST_TTL_MS) {
+  if (!forceRefresh && recentListCache && recentListCache.key === key && now - recentListCache.fetchedAt < (recentListCache.ready ? RECENT_LIST_TTL_MS : RECENT_LIST_UNREADY_TTL_MS)) {
     return recentListCache.items;
   }
-  refreshConversationList();
-  const items = listRecentConversations(appDataDirs, 20).map((item) => {
-    const meta = getCachedConvMeta(item.id);
+  await ensureConversationList(forceRefresh);
+  const topReady = isTopLevelListLoaded();
+  const discovered = listRecentConversations(appDataDirs, 120);
+  const filtered = [];
+  for (const item of discovered) {
+    const meta = peekCachedConvMeta(item.id);
+    if (meta?.archived) continue;
+    if (meta?.parentConversationId) continue;
+    if (topReady && !isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
+      continue;
+    }
+    const wsRoot = peekConversationWorkspaceRoot(item.appData, item.id);
+    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
+    filtered.push({ ...item, meta, wsRoot });
+    if (filtered.length >= 30) break;
+  }
+  const items = filtered.map((entry) => {
+    const proj = resolveProjectDisplay(entry.meta?.projectId, entry.wsRoot, false);
     return {
-      id: item.id,
-      title: resolveDisplayTitle(item.appData, item.id, item.mtime),
-      mtime: item.mtime,
-      size: item.size,
-      running: meta?.runState === "RUN_STATE_RUNNING",
-      project: meta?.projectId || void 0
+      id: entry.id,
+      title: resolveDisplayTitle(entry.appData, entry.id, entry.mtime, false),
+      mtime: entry.mtime,
+      size: entry.size,
+      running: entry.meta?.runState === "RUN_STATE_RUNNING",
+      project: proj.id !== "__unlinked__" ? proj.name : void 0,
+      projectId: entry.meta?.projectId || entry.wsRoot || void 0
     };
   });
-  recentListCache = { key, fetchedAt: now, items };
+  recentListCache = { key, fetchedAt: now, ready: topReady, items };
   return items;
 }
 function jsonError(status, message) {
@@ -3467,11 +3787,11 @@ for (const [route, [file, contentType]] of Object.entries(STATIC_ROUTES)) {
 }
 app.api(
   "/api/session",
-  (data) => {
+  async (data) => {
     const conv = String(data.conversationId || app.config.conversationId || "").trim();
     const appDataDirs = findAppDataDirs();
     const forceRefresh = data.refresh === "1" || data.refresh === "true";
-    const recentConversations = buildRecentList(appDataDirs, forceRefresh);
+    const recentConversations = await buildRecentList(appDataDirs, forceRefresh);
     if (!conv || !ID_RE.test(conv)) {
       return {
         conversationId: conv || "",
@@ -3504,7 +3824,14 @@ app.api(
     }
     const title = resolveDisplayTitle(appData, conv);
     const running = meta?.runState === "RUN_STATE_RUNNING";
-    const etag = `${snap.etag}|${title}|${running ? "1" : "0"}`;
+    const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
+    const proj = resolveProjectDisplay(
+      meta?.projectId || snap.summary.project,
+      wsRoot,
+      Boolean(snap.summary.workspaceRoot)
+    );
+    const projectId = meta?.projectId || wsRoot || void 0;
+    const etag = `${snap.etag}|${title}|${running ? "1" : "0"}|${proj.name}|${projectId || ""}`;
     if (data.etag && data.etag === etag) {
       return {
         conversationId: conv,
@@ -3523,7 +3850,8 @@ app.api(
       summary: {
         ...snap.summary,
         running,
-        project: meta?.projectId || snap.summary.project
+        project: proj.id !== "__unlinked__" ? proj.name : void 0,
+        projectId
       },
       recentConversations
     };
@@ -3595,17 +3923,19 @@ app.api(
 );
 app.api(
   "/api/insights",
-  (data) => {
+  async (data) => {
     const appDataDirs = findAppDataDirs();
     const rawPreset = String(data.preset || "7d");
     const preset = rawPreset === "today" || rawPreset === "7d" || rawPreset === "30d" || rawPreset === "all" || rawPreset === "custom" ? rawPreset : "7d";
     const currentConvId = String(data.conversationId || app.config.conversationId || "").trim();
+    const forceRefresh = data.refresh === "1" || data.refresh === "true";
+    await ensureConversationList(forceRefresh);
     return buildInsightsSnapshot(appDataDirs, {
       preset,
       from: typeof data.from === "string" ? data.from : void 0,
       to: typeof data.to === "string" ? data.to : void 0,
       currentConvId,
-      forceRefresh: data.refresh === "1" || data.refresh === "true"
+      forceRefresh
     });
   },
   "GET"
