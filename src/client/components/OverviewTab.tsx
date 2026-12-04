@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ContextCategory, SessionSnapshot } from '../../shared/types.ts';
-import { CATS, defaultCompactionThreshold, pressureColorOf } from '../../shared/categories.ts';
+import { CATS, defaultCompactionThreshold, distributeInteger, pressureColorOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
 import { OverviewResourcesCard, SCOPE_LABEL } from './OverviewResourcesCard.tsx';
 import { Donut, SliceList } from './Primitives.tsx';
@@ -75,19 +75,6 @@ const BUCKET_TAG: Record<OverviewBucketKey, string> = {
 
 const RULES_COLOR = 'var(--cat-rules)';
 const MODEL_PALETTE = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ec4899'];
-
-function distributeCells(totalCells: number, tokensArr: number[]): number[] {
-  const sum = tokensArr.reduce((a, b) => a + b, 0);
-  if (sum <= 0 || totalCells <= 0) return tokensArr.map(() => 0);
-  const floors = tokensArr.map((t) => Math.floor((t * totalCells) / sum));
-  const rems = tokensArr.map((t, idx) => ({ idx, frac: (t * totalCells) / sum - floors[idx] }));
-  const left = totalCells - floors.reduce((a, b) => a + b, 0);
-  rems.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
-  for (let i = 0; i < left && i < rems.length; i++) {
-    floors[rems[i].idx] += 1;
-  }
-  return floors;
-}
 
 export function OverviewTab(props: {
   snap: SessionSnapshot;
@@ -230,7 +217,7 @@ export function OverviewTab(props: {
   const gridCells = useMemo(() => {
     const filledCells = Math.min(TOTAL_CELLS, Math.round((used / effectiveBudget) * TOTAL_CELLS));
     const nonZero = parts.filter((p) => p.value > 0);
-    const counts = distributeCells(
+    const counts = distributeInteger(
       filledCells,
       nonZero.map((p) => p.value),
     );

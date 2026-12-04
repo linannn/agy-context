@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -19,15 +19,16 @@ import {
   readStepDetail,
   resolveProjectDisplay,
 } from '../src/server/transcript.ts';
-import { fmtDuration } from '../src/shared/format.ts';
+import { extractUserPreview, normalizeArgs } from '../src/server/transcriptIO.ts';
+import { fmtCompact, fmtDuration, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { assembleAt, computeStepDelta, dnaOf, timelineBandsOf } from '../src/shared/assemble.ts';
-import { billedParts, defaultCompactionThreshold, reserveGeometry } from '../src/shared/categories.ts';
+import { anchoredParts, billedParts, defaultCompactionThreshold, emptyBreakdown, reserveGeometry } from '../src/shared/categories.ts';
 import { mapOf, squarify } from '../src/shared/treemap.ts';
 import { buildFleetSnapshot } from '../src/server/fleet.ts';
 import { listChildConversations } from '../src/server/conversationService.ts';
-import { buildInsightsSnapshot } from '../src/server/insights.ts';
+import { buildInsightsSnapshot, resetInsightsStateForTests } from '../src/server/insights.ts';
 
 test('estimateTextTokens and distributeInteger invariants', () => {
   assert.equal(estimateTextTokens(''), 0);
@@ -297,7 +298,11 @@ test('parseTranscriptBuffer skips torn final line and readStepDetail truncates o
 
 test('Fleet and Insights work against synthetic brain + swarm directory', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ctx-brain-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   try {
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
     const c1 = '11111111-1111-1111-1111-111111111111';
     const c2 = '22222222-2222-2222-2222-222222222222';
     const logs1 = join(root, 'brain', c1, '.system_generated', 'logs');
@@ -406,6 +411,9 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
     assert.equal(monthInsights.trendUnit, 'day');
     assert.equal(monthInsights.trend.length, 30);
   } finally {
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -747,6 +755,8 @@ test('buildInsightsSnapshot builds Monday-aligned dynamic heatmap clamped to [26
   const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   try {
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
     const cRecent = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
     const recentDir = join(root, 'brain', cRecent, '.system_generated', 'logs');
     mkdirSync(recentDir, { recursive: true });
@@ -809,8 +819,397 @@ test('buildInsightsSnapshot builds Monday-aligned dynamic heatmap clamped to [26
     assert.ok(snapMax.heatmap.length >= 51 * 7 + 1 && snapMax.heatmap.length <= 52 * 7);
     assert.equal(new Date(`${snapMax.heatmap[0].day}T00:00:00`).getDay(), 1);
   } finally {
+    resetInsightsStateForTests();
     if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P0-3: workspace rules reject symlink escapes outside workspace while allowing in-workspace symlinks', () => {
+  const outer = mkdtempSync(join(tmpdir(), 'ctx-sec-outer-'));
+  const ws = mkdtempSync(join(tmpdir(), 'ctx-sec-ws-'));
+  try {
+    const secretFile = join(outer, 'id_rsa');
+    writeFileSync(secretFile, 'PRIVATE KEY SECRET', 'utf-8');
+    mkdirSync(join(ws, '.agent', 'rules'), { recursive: true });
+    const realRule = join(ws, '.agent', 'rules', 'real.md');
+    writeFileSync(realRule, '# Real internal rule\nSafe content.', 'utf-8');
+
+    const escapeAgents = join(ws, 'AGENTS.md');
+    const escapeSubRule = join(ws, '.agent', 'rules', 'escape.md');
+    const safeLink = join(ws, 'GEMINI.md');
+    symlinkSync(secretFile, escapeAgents);
+    symlinkSync(secretFile, escapeSubRule);
+    symlinkSync(realRule, safeLink);
+
+    const ref = getLocalConfigRef([ws], true);
+    const wsRules = ref.rules.filter((r) => r.scope === 'workspace');
+    assert.ok(!wsRules.some((r) => r.path === escapeAgents));
+    assert.ok(!wsRules.some((r) => r.path === escapeSubRule));
+    assert.equal(loadRuleDetail(escapeAgents, [ws]), null);
+    assert.equal(loadRuleDetail(escapeSubRule, [ws]), null);
+    assert.equal(loadRuleDetail(secretFile, [ws]), null);
+
+    // Internal symlink stays within workspace root and resolves cleanly
+    assert.ok(wsRules.some((r) => r.path === safeLink || r.path === realRule));
+    const loaded = loadRuleDetail(realRule, [ws]);
+    assert.ok(loaded && loaded.found && loaded.content.includes('Safe content.'));
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('P0-4 & P0-5: blocks prototype pollution, prototype-key collisions, and extractUserPreview ReDoS', () => {
+  const norm = normalizeArgs(JSON.parse('{"__proto__":{"polluted":true},"Path":"/tmp/a.ts"}'));
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+  assert.equal(norm.Path, '/tmp/a.ts');
+
+  const t0 = performance.now();
+  const prev = extractUserPreview(`<USER_REQUEST>${' '.repeat(12_000)}`);
+  assert.ok(performance.now() - t0 < 100, 'extractUserPreview must run in linear time');
+  assert.ok(prev.includes('<USER_REQUEST>'));
+  assert.equal(extractUserPreview('prefix <USER_REQUEST>  hello   world  </USER_REQUEST> suffix'), 'hello world');
+
+  const root = mkdtempSync(join(tmpdir(), 'ctx-proto-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const convId = 'dddddddd-dddd-dddd-dddd-dddddddddddd';
+    const logs = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(logs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'hi' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+          model: '__proto__', input_tokens: 5000, cache_read_tokens: 0, output_tokens: 100,
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'toString --help' } }],
+        }),
+        JSON.stringify({
+          step_index: 2, type: 'GENERIC', status: 'DONE', created_at: nowIso,
+          content: `Created At: ${nowIso}\nCompleted At: ${new Date(Date.now() + 500).toISOString()}\nCommand exited with code 0`,
+        }),
+      ].join('\n'),
+    );
+
+    const insights = buildInsightsSnapshot([root], { preset: '7d', forceRefresh: true });
+    assert.equal(({} as Record<string, unknown>).tokens, undefined);
+    assert.equal(({} as Record<string, unknown>).calls, undefined);
+    const toStrRow = insights.cmdDurationTally?.find((c) => c.name === 'toString');
+    assert.ok(toStrRow && typeof toStrRow.durationMs === 'number' && Number.isFinite(toStrRow.durationMs) && toStrRow.durationMs >= 400);
+  } finally {
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P0-2, P1-1, P1-2, P1-3, P1-4 & P2-11: conservation, off-by-one delta, liveReasoning, failed checkpoint & negative tokens', () => {
+  const rawSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-01T00:00:00Z', content: 'turn 1' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T00:00:02Z',
+      model: 'gemini-2.5-pro', input_tokens: 10000, cache_read_tokens: -50, output_tokens: 400,
+      thinking: 'x'.repeat(20_000), content: 'short reply',
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/foo.ts' } }],
+    },
+    { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-12-01T00:00:03Z', content: 'file body '.repeat(50) },
+    // Failed CHECKPOINT must NOT split epochs or mark earlier steps gone
+    { step_index: 3, type: 'CHECKPOINT', status: 'ERROR', created_at: '2026-12-01T00:00:04Z', error: 'timeout', content: '' },
+    {
+      step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T00:00:06Z',
+      model: 'gemini-2.5-pro', input_tokens: 2000, cache_read_tokens: 10000, output_tokens: 200,
+      content: 'final answer',
+    },
+  ];
+  const snap = buildContextSnapshot(rawSteps, { conversationId: 'conv-invariants', includeLocalConfig: false });
+
+  // P0-2: buildContextSnapshot must not inject recentConversations: []
+  assert.equal('recentConversations' in snap, false);
+  // P2-11: failed checkpoint does not create compaction or wipe step 0
+  assert.equal(snap.checkpoints.length, 0);
+  assert.equal(snap.nodes.find((n) => n.seq === 0)?.gone, undefined);
+  assert.equal(snap.requests[0]?.cacheReadTokens, 0);
+  // P1-3: liveReasoning stays 0 (thinking only counted in generatedReasoning)
+  assert.equal(snap.summary.liveReasoning, 0);
+  assert.ok(snap.summary.generatedReasoning > 0);
+  // P1-1: assembleAt for request excludes request's own seq; delta between req 4 and req 1 adds [1, 2, 3], not 4
+  const at1 = assembleAt(snap.nodes, snap.requests, snap.current, 1);
+  assert.ok(at1.nodes.some((n) => n.seq === 0));
+  assert.ok(!at1.nodes.some((n) => n.seq === 1));
+  const at4 = assembleAt(snap.nodes, snap.requests, snap.current, 4);
+  assert.ok(at4.nodes.some((n) => n.seq === 1));
+  assert.ok(at4.nodes.some((n) => n.seq === 2));
+  assert.ok(!at4.nodes.some((n) => n.seq === 4));
+  const delta = computeStepDelta(snap.nodes, snap.requests, snap.current, 4, 1);
+  assert.ok(delta.addedSeqs.includes(1) && delta.addedSeqs.includes(2));
+  assert.ok(!delta.addedSeqs.includes(4));
+
+  // P1-2: anchoredParts strict conservation on small target & NaN; billedParts fallback when current is all 0
+  const sevenEqual = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((key) => ({ key, color: '#000', value: 10 }));
+  const anchored = anchoredParts(sevenEqual, 4);
+  assert.equal(anchored.reduce((s, p) => s + p.value, 0), 4);
+  const billedEmpty = billedParts({
+    current: emptyBreakdown(),
+    billedInputTokens: 50_000,
+    outputTokens: 500,
+    liveReasoning: 0,
+    liveAnswers: 0,
+    liveCalls: 0,
+    genReasoning: 200,
+    genAnswers: 300,
+    genCalls: 0,
+  });
+  assert.equal(billedEmpty.reduce((s, p) => s + p.value, 0), 50_500);
+
+  // P1-4: actualFive === 0 && targetFive > 0 attributes remainder to system without fabricating 5 buckets
+  const onlyPlanner = buildContextSnapshot(
+    [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'm1', input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 0 },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'm2', input_tokens: 12_000, cache_read_tokens: 0, output_tokens: 0 },
+    ],
+    { conversationId: 'conv-p14', includeLocalConfig: false },
+  );
+  assert.equal(onlyPlanner.requests[1]?.system, 12_000);
+  assert.equal(onlyPlanner.requests[1]?.user, 0);
+  assert.equal(onlyPlanner.requests[1]?.tool, 0);
+
+  // P1-4: model switch shrinking prompt below baseline scales proportionally without zeroing message categories
+  const shrinkSwitch = buildContextSnapshot(
+    [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'hello '.repeat(200) },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'high-tok-model', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 200, content: 'answer '.repeat(100) },
+      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'low-tok-model', input_tokens: 18_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok' },
+    ],
+    { conversationId: 'conv-p14-shrink', includeLocalConfig: false },
+  );
+  const reqShrink = shrinkSwitch.requests[1]!;
+  assert.ok(reqShrink.user > 0 && reqShrink.system > 0);
+  assert.equal(
+    reqShrink.system + reqShrink.checkpoint + reqShrink.user + reqShrink.inject + reqShrink.skill + reqShrink.assistant + reqShrink.tool,
+    18_000,
+  );
+});
+
+test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range, and recovers from malformed cache', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-v4-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    const cacheDir = join(root, 'cache');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    // Seed malformed v4 disk cache entries (null hourly value, missing numeric fields, __proto__ key)
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'insights-cache.v4.json'),
+      JSON.stringify({
+        version: 4,
+        sessions: {
+          bad: { id: 'bad', mtime: 1 },
+          badHourly: {
+            id: 'badHourly', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x',
+            daily: {},
+            hourly: { '2026-12-04 12': null },
+            skills: {}, tools: {}, cmds: {},
+          },
+          __proto__: { hacked: true },
+        },
+      }),
+    );
+
+    const convId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+    const logs = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+
+    const todayDate = new Date();
+    const twoDaysAgo = new Date(todayDate);
+    twoDaysAgo.setDate(twoDaysAgo.getDate() - 2);
+    const oldIso = twoDaysAgo.toISOString();
+    const nowIso = todayDate.toISOString();
+
+    writeFileSync(
+      join(logs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: oldIso, content: 'day -2' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: oldIso,
+          model: 'gemini-2.5-pro', input_tokens: 90_000, cache_read_tokens: 10_000, output_tokens: 500, content: 'old reply',
+        }),
+        JSON.stringify({ step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'today followup' }),
+        JSON.stringify({
+          step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+          model: 'gemini-2.5-flash', input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 100, content: 'new reply',
+        }),
+      ].join('\n'),
+    );
+
+    const todaySnap = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    // Only 1 session exists -> synchronously refreshed, so backfill.running must be false (no double-indexing)
+    assert.equal(todaySnap.backfill.running, false);
+    assert.equal(todaySnap.kpis.billedTokens, 5_100);
+    assert.equal(todaySnap.kpis.totalTurns, 1);
+    assert.equal(todaySnap.models.length, 1);
+    assert.equal(todaySnap.models[0]?.model, 'gemini-2.5-flash');
+    assert.equal(
+      todaySnap.tokenBreakdown.reduce((a, b) => a + b.value, 0),
+      todaySnap.kpis.billedTokens,
+    );
+    assert.equal(
+      todaySnap.trend.reduce((a, b) => a + b.billedTokens, 0),
+      todaySnap.kpis.billedTokens,
+    );
+
+    const allSnap = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(allSnap.kpis.billedTokens, 105_600);
+    assert.equal(allSnap.kpis.totalTurns, 2);
+    assert.equal(allSnap.models.length, 2);
+
+    // Custom 2-day range strictly clamped to [from, to]
+    const yestDate = new Date(todayDate);
+    yestDate.setDate(yestDate.getDate() - 1);
+    const yestKey = toLocalDateKey(yestDate.getTime());
+    const todayKey = toLocalDateKey(todayDate.getTime());
+    const customSnap = buildInsightsSnapshot([root], { preset: 'custom', from: yestKey, to: todayKey });
+    assert.equal(customSnap.trend.length, 2);
+    assert.equal(customSnap.trend[0]?.day, yestKey);
+    assert.equal(customSnap.trend[1]?.day, todayKey);
+    assert.equal(customSnap.kpis.billedTokens, 5_100);
+
+    // Invalid custom dates safely fall back without NaN
+    const badCustom = buildInsightsSnapshot([root], { preset: 'custom', from: 'not-a-date', to: 'also-bad' });
+    assert.equal(badCustom.kpis.billedTokens, 105_600);
+  } finally {
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('P1-7, P2-2, P2-3 & P3-2: worker swarm refresh, commandParser, fileOpsParser, formatters & treemap bounds', async () => {
+  // P1-7: worker view immediately picks up members.json updates within 5s scan cache window
+  const root = mkdtempSync(join(tmpdir(), 'ctx-sw-'));
+  try {
+    const coord = '12121212-1212-1212-1212-121212121212';
+    const w1 = '34343434-3434-3434-3434-343434343434';
+    const w2 = '56565656-5656-5656-5656-565656565656';
+    const swarmDir = join(root, 'brain', coord, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    for (const id of [coord, w1, w2]) {
+      const logs = join(root, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      writeFileSync(
+        join(logs, 'transcript_full.jsonl'),
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: `agent ${id}` }),
+      );
+    }
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm 1',
+        members: { coordinator: { conversation_id: coord, role: 'coordinator' }, a: { conversation_id: w1, role: 'worker' } },
+      }),
+    );
+    const snap1 = await buildFleetSnapshot([root], w1);
+    assert.equal(snap1.agents.length, 2);
+
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm 1',
+        members: {
+          coordinator: { conversation_id: coord, role: 'coordinator' },
+          a: { conversation_id: w1, role: 'worker' },
+          b: { conversation_id: w2, role: 'worker' },
+        },
+      }),
+    );
+    const snap2 = await buildFleetSnapshot([root], w1);
+    assert.equal(snap2.agents.length, 3);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // P2-2: stdout mentioning "unterminated" or "sigterm" on DONE exit-0 / omitted-exitCode must NOT be marked killed
+  const okCmd = extractCommandRecords({
+    seq: 1, turn: 1, step: 1, time: 1, toolName: 'run_command',
+    args: { CommandLine: 'rg unterminated src/' },
+    output: 'Created At: 2026-12-01T00:00:00Z\nCompleted At: 2026-12-01T00:00:02Z\nCommand exited with code 0\nmatch: unterminated string',
+    error: '', status: 'DONE', tokens: 50, chars: 100, inActiveWindow: true,
+  });
+  assert.equal(okCmd[0]?.status, 'completed');
+
+  const okSigtermStdout = extractCommandRecords({
+    seq: 1, turn: 1, step: 1, time: 1, toolName: 'run_command',
+    args: { CommandLine: 'rg sigterm src/' },
+    output: 'src/server/commandParser.ts:211: sigterm match',
+    error: '', status: 'DONE', tokens: 50, chars: 100, inActiveWindow: true,
+  });
+  assert.equal(okSigtermStdout[0]?.status, 'completed');
+
+  const batchCmds = extractCommandRecords({
+    seq: 2, turn: 1, step: 1, time: 1, toolName: 'mcp_agy-fast_fast_run_checks',
+    args: { commands: [{ command: 'echo a' }, { command: 'echo b' }, { command: 'echo c' }, { command: 'echo d' }] },
+    output: 'Created At: 2026-12-01T00:00:00Z\nCompleted At: 2026-12-01T00:00:04Z\nOK',
+    error: '', status: 'DONE', tokens: 100, chars: 100, inActiveWindow: true,
+  });
+  assert.equal(batchCmds.length, 4);
+  assert.equal(batchCmds.reduce((s, c) => s + c.durationMs, 0), 4000);
+
+  // P2-3: edit_file Edits array & fast_read_slices lineRanges
+  const editOps = extractFileOps({
+    seq: 3, turn: 1, step: 1, time: 1, toolName: 'edit_file',
+    args: { Path: '/tmp/a.ts', Edits: [{ Target: 'a\nb', Replacement: 'a\nb\nc' }, { Target: 'x', Replacement: 'y\nz' }] },
+    err: false, tokens: 40, inActiveWindow: true,
+  });
+  assert.equal(editOps[0]?.added, 5);
+  assert.equal(editOps[0]?.removed, 3);
+
+  const sliceOps = extractFileOps({
+    seq: 4, turn: 1, step: 1, time: 1, toolName: 'mcp_agy-fast_fast_read_slices',
+    args: { cwd: '/tmp', lineRanges: ['foo.ts:10-20,30-40'] },
+    err: false, tokens: 30, inActiveWindow: true,
+  });
+  assert.equal(sliceOps.length, 1);
+  assert.equal(sliceOps[0]?.path, '/tmp/foo.ts');
+  assert.equal(sliceOps[0]?.readRange, 'L10-L20,L30-L40');
+
+  // P3-2: formatter & treemap boundaries
+  assert.equal(fmtCompact(999_600), '1M');
+  assert.equal(fmtCompact(999.6), '1k');
+  assert.equal(fmtCompact(-0.1), '0');
+  assert.equal(fmtPct(0.05, 0), '<1%');
+  assert.equal(fmtPct(0.2, 0), '<1%');
+  assert.equal(fmtDuration(9_960), '10s');
+  assert.equal(toLocalDateKey(NaN), '');
+  assert.equal(initialsOf('😀🚀'), '😀🚀');
+
+  const laid = squarify(
+    [{ tokens: 100 }, { tokens: NaN }, { tokens: Infinity }, { tokens: 33 }, { tokens: 17 }],
+    { x: 0, y: 0, w: 100, h: 100 },
+  );
+  assert.equal(laid.length, 3);
+  for (const l of laid) {
+    assert.ok(l.rect.w >= 0 && l.rect.h >= 0);
+    assert.ok(l.rect.x + l.rect.w <= 100.0001);
+    assert.ok(l.rect.y + l.rect.h <= 100.0001);
   }
 });

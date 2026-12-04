@@ -4,7 +4,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const target = process.env.AGY_PLUGIN_TARGET || join(homedir(), '.gemini', 'config', 'plugins', 'agy-context');
+const target = resolve(process.env.AGY_PLUGIN_TARGET || join(homedir(), '.gemini', 'config', 'plugins', 'agy-context'));
+if (target === root) {
+  console.error('[sync-plugin] Refusing to sync onto the repository root itself.');
+  process.exit(1);
+}
 
 const required = [
   'plugin.json',

@@ -71,11 +71,31 @@ export function InspectorTab(props: {
   const [deltaBaseKind, setDeltaBaseKind] = useState<'step' | 'turn'>('step');
   const lastJumpNonceRef = useRef<number>(0);
 
+  const convIdRef = useRef(snap.conversationId);
+  convIdRef.current = snap.conversationId;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const expandedRulesRef = useRef(expandedRules);
+  expandedRulesRef.current = expandedRules;
+  const stepReqSeqRef = useRef<Map<number, number>>(new Map());
+  const ruleReqSeqRef = useRef<Map<string, number>>(new Map());
+  const nextReqSeqRef = useRef(0);
+
   const rulesList = snap.localConfigRef?.rules || [];
 
   useEffect(() => {
-    setExpanded(new Map());
-    setExpandedRules(new Map());
+    const emptySteps = new Map<number, LoadedDetail>();
+    const emptyRules = new Map<string, LoadedRuleDetail>();
+    expandedRef.current = emptySteps;
+    expandedRulesRef.current = emptyRules;
+    stepReqSeqRef.current.clear();
+    ruleReqSeqRef.current.clear();
+    setExpanded(emptySteps);
+    setExpandedRules(emptyRules);
+    setScope('active');
+    setSort('order-desc');
+    setFilterType('all');
+    setSearch('');
     setLimit(PAGE_SIZE);
     setDeltaMode(false);
     setDeltaTargetSeq(null);
@@ -83,39 +103,66 @@ export function InspectorTab(props: {
 
   const loadStep = useCallback(
     async (stepIndex: number, forceOpen = false) => {
-      let shouldFetch = false;
-      setExpanded((prev) => {
-        const next = new Map(prev);
-        if (!forceOpen && next.has(stepIndex)) {
-          next.delete(stepIndex);
-          return next;
-        }
-        const existing = next.get(stepIndex);
-        if (existing?.data && !existing.loading) {
-          return prev;
-        }
-        shouldFetch = true;
-        next.set(stepIndex, { loading: true, renderMode: 'raw' });
-        return next;
-      });
-      if (!shouldFetch) return;
-      try {
-        const data = await fetchStepDetail(snap.conversationId, stepIndex);
+      const convId = snap.conversationId;
+      const existing = expandedRef.current.get(stepIndex);
+      if (!forceOpen && existing) {
+        stepReqSeqRef.current.delete(stepIndex);
+        const nextSnap = new Map(expandedRef.current);
+        nextSnap.delete(stepIndex);
+        expandedRef.current = nextSnap;
         setExpanded((prev) => {
           if (!prev.has(stepIndex)) return prev;
           const next = new Map(prev);
-          next.set(stepIndex, { loading: false, data, renderMode: 'raw' });
+          next.delete(stepIndex);
+          return next;
+        });
+        return;
+      }
+      if (existing?.data && !existing.loading) {
+        return;
+      }
+      const reqSeq = ++nextReqSeqRef.current;
+      stepReqSeqRef.current.set(stepIndex, reqSeq);
+      const loadingEntry: LoadedDetail = { loading: true, renderMode: 'raw' };
+      const nextSnap = new Map(expandedRef.current);
+      nextSnap.set(stepIndex, loadingEntry);
+      expandedRef.current = nextSnap;
+      setExpanded((prev) => {
+        const next = new Map(prev);
+        next.set(stepIndex, loadingEntry);
+        return next;
+      });
+      try {
+        const data = await fetchStepDetail(convId, stepIndex);
+        if (convIdRef.current !== convId || stepReqSeqRef.current.get(stepIndex) !== reqSeq) return;
+        const doneEntry: LoadedDetail = { loading: false, data, renderMode: 'raw' };
+        if (expandedRef.current.has(stepIndex)) {
+          const updated = new Map(expandedRef.current);
+          updated.set(stepIndex, doneEntry);
+          expandedRef.current = updated;
+        }
+        setExpanded((prev) => {
+          if (!prev.has(stepIndex)) return prev;
+          const next = new Map(prev);
+          next.set(stepIndex, doneEntry);
           return next;
         });
       } catch (err) {
+        if (convIdRef.current !== convId || stepReqSeqRef.current.get(stepIndex) !== reqSeq) return;
+        const errEntry: LoadedDetail = {
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          renderMode: 'raw',
+        };
+        if (expandedRef.current.has(stepIndex)) {
+          const updated = new Map(expandedRef.current);
+          updated.set(stepIndex, errEntry);
+          expandedRef.current = updated;
+        }
         setExpanded((prev) => {
           if (!prev.has(stepIndex)) return prev;
           const next = new Map(prev);
-          next.set(stepIndex, {
-            loading: false,
-            error: err instanceof Error ? err.message : String(err),
-            renderMode: 'raw',
-          });
+          next.set(stepIndex, errEntry);
           return next;
         });
       }
@@ -125,39 +172,66 @@ export function InspectorTab(props: {
 
   const loadRule = useCallback(
     async (rulePath: string, forceOpen = false) => {
-      let shouldFetch = false;
-      setExpandedRules((prev) => {
-        const next = new Map(prev);
-        if (!forceOpen && next.has(rulePath)) {
-          next.delete(rulePath);
-          return next;
-        }
-        const existing = next.get(rulePath);
-        if (existing?.data && !existing.loading) {
-          return prev;
-        }
-        shouldFetch = true;
-        next.set(rulePath, { loading: true, renderMode: 'md' });
-        return next;
-      });
-      if (!shouldFetch) return;
-      try {
-        const data = await fetchRuleDetail(snap.conversationId, rulePath);
+      const convId = snap.conversationId;
+      const existing = expandedRulesRef.current.get(rulePath);
+      if (!forceOpen && existing) {
+        ruleReqSeqRef.current.delete(rulePath);
+        const nextSnap = new Map(expandedRulesRef.current);
+        nextSnap.delete(rulePath);
+        expandedRulesRef.current = nextSnap;
         setExpandedRules((prev) => {
           if (!prev.has(rulePath)) return prev;
           const next = new Map(prev);
-          next.set(rulePath, { loading: false, data, renderMode: 'md' });
+          next.delete(rulePath);
+          return next;
+        });
+        return;
+      }
+      if (existing?.data && !existing.loading) {
+        return;
+      }
+      const reqSeq = ++nextReqSeqRef.current;
+      ruleReqSeqRef.current.set(rulePath, reqSeq);
+      const loadingEntry: LoadedRuleDetail = { loading: true, renderMode: 'md' };
+      const nextSnap = new Map(expandedRulesRef.current);
+      nextSnap.set(rulePath, loadingEntry);
+      expandedRulesRef.current = nextSnap;
+      setExpandedRules((prev) => {
+        const next = new Map(prev);
+        next.set(rulePath, loadingEntry);
+        return next;
+      });
+      try {
+        const data = await fetchRuleDetail(convId, rulePath);
+        if (convIdRef.current !== convId || ruleReqSeqRef.current.get(rulePath) !== reqSeq) return;
+        const doneEntry: LoadedRuleDetail = { loading: false, data, renderMode: 'md' };
+        if (expandedRulesRef.current.has(rulePath)) {
+          const updated = new Map(expandedRulesRef.current);
+          updated.set(rulePath, doneEntry);
+          expandedRulesRef.current = updated;
+        }
+        setExpandedRules((prev) => {
+          if (!prev.has(rulePath)) return prev;
+          const next = new Map(prev);
+          next.set(rulePath, doneEntry);
           return next;
         });
       } catch (err) {
+        if (convIdRef.current !== convId || ruleReqSeqRef.current.get(rulePath) !== reqSeq) return;
+        const errEntry: LoadedRuleDetail = {
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          renderMode: 'md',
+        };
+        if (expandedRulesRef.current.has(rulePath)) {
+          const updated = new Map(expandedRulesRef.current);
+          updated.set(rulePath, errEntry);
+          expandedRulesRef.current = updated;
+        }
         setExpandedRules((prev) => {
           if (!prev.has(rulePath)) return prev;
           const next = new Map(prev);
-          next.set(rulePath, {
-            loading: false,
-            error: err instanceof Error ? err.message : String(err),
-            renderMode: 'md',
-          });
+          next.set(rulePath, errEntry);
           return next;
         });
       }
@@ -315,7 +389,7 @@ export function InspectorTab(props: {
         if (n.cat !== filterType) return false;
       }
       if (q) {
-        const hay = `${n.seq} ${n.label} ${n.tool || ''} ${n.skill || ''} ${n.preview}`.toLowerCase();
+        const hay = `${n.seq} ${n.type} ${n.form || ''} ${n.label} ${n.tool || ''} ${n.skill || ''} ${n.preview}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -396,11 +470,9 @@ export function InspectorTab(props: {
             disabled={snap.requests.length === 0}
             title="对比某次模型请求相对上次请求或上轮结束的新增与释放内容"
             onClick={() => {
-              setDeltaMode((v) => {
-                const next = !v;
-                if (next && filterType === 'rules') setFilterType('all');
-                return next;
-              });
+              const next = !deltaMode;
+              setDeltaMode(next);
+              if (next && filterType === 'rules') setFilterType('all');
             }}
           >
             Δ 增量对比

@@ -7,7 +7,7 @@
 **Live Context Window Observatory, Apache ECharts Evolution Timeline, Treemap Hotspots, Workspace Rules Inspector, Multi-Agent Fleet & Cross-Session Insights for Google Antigravity**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#installation)
+[![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux-lightgrey.svg)](#installation)
 [![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Sidecar%20Plugin-3b82f6.svg)](https://antigravity.google/docs/plugins)
 
 English | [简体中文](./README.zh-CN.md)
@@ -22,29 +22,29 @@ Long coding sessions with AI agents quickly accumulate tool outputs, workspace r
 
 **Agy Context** embeds a read-only observability sidecar directly inside Antigravity's Auxiliary Pane—with **zero extra LLM token cost** and **zero MCP tool schema overhead**:
 
-- **200-Cell Context Grid & Strict Token Conservation (`Overview`)**:
-  - Visualizes live window occupancy as a 20×10 grid alongside a 4-card KPI strip, automatic alerts (context pressure `>= 70%`, single-step spikes, and multi-model cold-prefill cost), 80% compaction threshold geometry, and output reserve.
+- **100-Cell Context Grid & Strict Token Conservation (`Overview`)**:
+  - Visualizes live window occupancy as a collapsible 20×5 grid alongside a 4-card KPI strip, automatic alerts (context pressure `>= 85% / 95%`, single-step spikes, and multi-model cold-prefill cost), and calibrated compaction budget thresholds.
   - Breaks down active prompt tokens into **7 conserved categories** (`System & Tools`, `Checkpoint`, `User`, `Inject`, `Skill`, `Assistant`, `Tool Results`) plus an estimated **Local Rules** slice split from the system baseline, multi-model Orchestrator comparisons, and clickable active-window resources (Rules, Skills, Files, Commands).
 - **Interactive Apache ECharts Timeline (`Timeline`)**:
-  - Smooth continuous zoom (trackpad pinch, wheel, and overview DataZoom slider) with `Total` vs. `Delta` metrics, `Cache Hit vs. New Input` and `7-Category` stacked coloring, compaction milestone markers showing freed tokens, clickable bars to pin step details, and a filterable turn/checkpoint stream.
+  - Smooth continuous zoom (trackpad pinch, drag-to-zoom brush, quick range presets, and overview DataZoom slider) with `Total` vs. `Delta` metrics, `Cache Hit vs. New Input` and `7-Category` stacked coloring, compaction milestone markers showing freed tokens, clickable bars to pin step details, and a filterable turn/checkpoint stream.
 - **Hotspot Rankings & Two-Level Squarify Treemap (`Hotspots`)**:
   - Switch between ranked tool groups / Top 30 heaviest calls / active commands and a proportional two-level **Squarify Treemap** of the active window—click any block to jump straight to its full payload in Inspector.
 - **Step Browser, Delta Diff & Workspace Rules (`Inspector`)**:
   - Filter by category (`All`, `Rules`, `User`, `Assistant`, `Tool`, `Skill`, `Inject`, `Checkpoint`, `Error`), toggle active-window vs. full-history scope, search across steps, compare step-to-step or cross-compaction **Delta (`Δ`)**, and lazy-load full payloads with Raw / Markdown rendering and one-click copy.
   - Automatically discovers global, plugin, and project Rules (`AGENTS.md`, `GEMINI.md`, `.agent/rules/*.md`, `.gemini/rules/*.md`) for read-only inspection and one-click jump into Antigravity's file viewer.
 - **Multi-Agent Fleet (`Fleet`)**:
-  - Unifies Antigravity native **Subagents** and **Native Swarm** (`members.json` / `board.jsonl`) into an interactive Agent Network hierarchy, task phase filters, and cross-agent event inspector.
+  - Unifies Antigravity native **Subagents** and **Native Swarm** (`members.json` / `board.jsonl`) into an interactive Agent Network hierarchy, linked task/timeline folding, and cross-agent event inspector.
 - **Cross-Session Insights (`Insights`)**:
-  - Incrementally scans `~/.gemini/antigravity/brain` with local disk caching, rendering date-range presets, 7-day trends, an 8-week activity heatmap, 8-slice billed token & active-duration donuts (automatically excluding `>= 2 min` idle gaps and computing parallel tool busy-interval unions), plus Projects, Skills, Tools, and Commands leaderboards.
+  - Incrementally scans `~/.gemini/antigravity/brain` with local disk caching, rendering date-range presets, adaptive hourly/daily/weekly trends, a Monday-aligned 26–52 week activity heatmap, 8-slice billed token & active-duration donuts (automatically excluding `>= 2 min` idle gaps and computing parallel tool busy-interval unions), plus Projects, Skills, Tools, and Commands leaderboards.
 - **Built for Narrow Side Panes & Native Theme Sync**:
-  - Designed for Antigravity's right-hand auxiliary pane (~420–480px) with automatic light/dark theme sync from host CSS variables and live 2-second ETag-validated polling.
+  - Designed for Antigravity's right-hand auxiliary pane (~420–480px) with automatic light/dark theme sync from host CSS variables and adaptive ETag-validated polling (`3s` running / `15s` idle / `30s` background).
 
 ---
 
 ## Screenshots
 
 <p align="center">
-  <img src="./assets/screenshots/overview-dark.png" width="265" alt="Overview: 200-cell context grid, KPI cards, 8-bucket breakdown with local Rules, and multi-model comparison" />
+  <img src="./assets/screenshots/overview-dark.png" width="265" alt="Overview: 100-cell context grid, KPI cards, 8-bucket breakdown with local Rules, and multi-model comparison" />
   &nbsp;
   <img src="./assets/screenshots/timeline-dark.png" width="265" alt="Timeline: Apache ECharts continuous-zoom stacked bars with cache hit tracking and compaction markers" />
   &nbsp;
@@ -86,12 +86,12 @@ pnpm run install-plugin
 
 | View | What It Shows | Key Interactions |
 | --- | --- | --- |
-| **Overview** | 200-cell token grid, 4 KPIs, alerts, 7-category + Rules breakdown, multi-model cost, active resources | Click any category, alert spike, rule, or file to jump to Inspector or Antigravity file viewer |
+| **Overview** | 100-cell token grid, 4 KPIs, alerts, 7-category + Rules breakdown, multi-model cost, active resources | Click any category, alert spike, rule, or file to jump to Inspector or Antigravity file viewer |
 | **Timeline** | Apache ECharts continuous-zoom turn/step chart + chronological request & compaction feed | Toggle `Total / Delta` and `Cache / Categories`, pinch or drag slider to zoom, click bars to pin |
 | **Hotspots** | Tool group rankings, Top 30 heaviest calls, active commands, and two-level Squarify Treemap | Switch `List / Treemap`, filter Inspector by tool, jump straight to heavy steps |
 | **Inspector** | Full step stream, category pills, Delta diff (`Δ`), and discovered workspace/global Rules | Lazy-load step & rule contents, toggle Raw / Markdown, copy payloads, open rules in editor |
 | **Fleet** | Native Subagents & Swarm topology tree, agent token budgets, tasks, and board/delegation events | Click any subagent or swarm member to filter events or inspect its session |
-| **Insights** | Cross-session KPIs, 7-day trend, 8-week heatmap, billed/timing donuts, and resource leaderboards | Filter by date preset, heatmap day, project, skill, tool, or command |
+| **Insights** | Cross-session KPIs, adaptive trend, 26–52 week heatmap, billed/timing donuts, and resource leaderboards | Filter by date preset, heatmap day, project, skill, tool, or command |
 
 ---
 

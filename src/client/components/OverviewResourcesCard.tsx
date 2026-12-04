@@ -67,6 +67,36 @@ export function OverviewResourcesCard(props: {
     return [...map.values()].sort((a, b) => b.tokens - a.tokens || b.reads + b.writes - (a.reads + a.writes));
   }, [snap.fileOps]);
 
+  const activeSkills = useMemo(() => {
+    const pathByName = new Map(snap.skillTally.map((sk) => [sk.name, sk.path]));
+    const map = new Map<string, { name: string; count: number; tokens: number; path?: string }>();
+    for (const n of snap.nodes) {
+      if (!n.inActiveWindow || n.cat !== 'skill' || !n.skill) continue;
+      const cur = map.get(n.skill) || { name: n.skill, count: 0, tokens: 0, path: pathByName.get(n.skill) };
+      cur.count += 1;
+      cur.tokens += n.tokens || n.estTokens;
+      map.set(n.skill, cur);
+    }
+    return [...map.values()].sort((a, b) => b.tokens - a.tokens || b.count - a.count);
+  }, [snap.nodes, snap.skillTally]);
+
+  const activeMcp = useMemo(() => {
+    const map = new Map<string, { name: string; count: number; tokens: number; errors: number }>();
+    for (const n of snap.nodes) {
+      if (!n.inActiveWindow || !n.mcpServer) continue;
+      const name =
+        n.tool === 'call_mcp_tool'
+          ? n.label.replace(/^call_mcp_tool\s+/, '') || n.mcpServer
+          : n.tool || n.mcpServer;
+      const cur = map.get(name) || { name, count: 0, tokens: 0, errors: 0 };
+      cur.count += 1;
+      cur.tokens += n.tokens || n.estTokens;
+      if (n.hasError) cur.errors += 1;
+      map.set(name, cur);
+    }
+    return [...map.values()].sort((a, b) => b.tokens - a.tokens || b.count - a.count);
+  }, [snap.nodes]);
+
   const activeCommands = useMemo(() => {
     const list = snap.commands.filter((cmd) => cmd.inActiveWindow);
     const failed = list.filter((cmd) => cmd.status === 'failed');
@@ -85,7 +115,7 @@ export function OverviewResourcesCard(props: {
         <h2 className="ci-card-title">活跃窗口资源追踪</h2>
         <span className="spacer" />
         <span className="ci-card-sub">
-          {rulesList.length} 规则 · {snap.skillTally.length} Skills · {activeCommands.total} 命令 · {activeFiles.length} 文件
+          {rulesList.length} 规则 · {activeSkills.length} Skills · {activeCommands.total} 命令 · {activeFiles.length} 文件
         </span>
       </button>
 
@@ -122,17 +152,17 @@ export function OverviewResourcesCard(props: {
             </details>
           ) : null}
 
-          {/* 2. Loaded Skills */}
-          {snap.skillTally.length > 0 ? (
+          {/* 2. Loaded Skills (active window) */}
+          {activeSkills.length > 0 ? (
             <details className="ci-sub-details">
               <summary>
-                <span>已加载 Skills ({snap.skillTally.length})</span>
+                <span>已加载 Skills ({activeSkills.length})</span>
                 <span className="ci-card-sub">
-                  {fmtCompact(snap.skillTally.reduce((a, b) => a + b.tokens, 0))}
+                  {fmtCompact(activeSkills.reduce((a, b) => a + b.tokens, 0))}
                 </span>
               </summary>
               <div className="ci-res-list">
-                {snap.skillTally.map((sk) => (
+                {activeSkills.map((sk) => (
                   <button
                     key={sk.name}
                     type="button"
@@ -152,11 +182,11 @@ export function OverviewResourcesCard(props: {
             </details>
           ) : null}
 
-          {/* 3. Compaction Checkpoints */}
+          {/* 3. Compaction Checkpoints (full session history) */}
           {snap.checkpoints.length > 0 ? (
             <details className="ci-sub-details">
               <summary>
-                <span>压缩记录 Checkpoints ({snap.checkpoints.length})</span>
+                <span>压缩记录 Checkpoints (全会话 · {snap.checkpoints.length})</span>
                 <span className="ci-card-sub">点击查看摘要</span>
               </summary>
               <div className="ci-res-list">
@@ -181,17 +211,17 @@ export function OverviewResourcesCard(props: {
             </details>
           ) : null}
 
-          {/* 4. MCP Tools */}
-          {snap.mcpTally.length > 0 ? (
+          {/* 4. MCP Tools (active window) */}
+          {activeMcp.length > 0 ? (
             <details className="ci-sub-details">
               <summary>
-                <span>MCP 调用 ({snap.mcpTally.length})</span>
+                <span>MCP 调用 ({activeMcp.length})</span>
                 <span className="ci-card-sub">
-                  {fmtCompact(snap.mcpTally.reduce((a, b) => a + b.tokens, 0))}
+                  {fmtCompact(activeMcp.reduce((a, b) => a + b.tokens, 0))}
                 </span>
               </summary>
               <div className="ci-res-list">
-                {snap.mcpTally.map((m) => (
+                {activeMcp.map((m) => (
                   <div key={m.name} className="ci-res-item">
                     <div className="ci-res-main">
                       <span className="ci-res-title mono">{m.name}</span>
@@ -205,11 +235,11 @@ export function OverviewResourcesCard(props: {
             </details>
           ) : null}
 
-          {/* 5. Subagents */}
+          {/* 5. Subagents (full session) */}
           {snap.subagents.length > 0 ? (
             <details className="ci-sub-details">
               <summary>
-                <span>Subagents ({snap.subagents.length})</span>
+                <span>Subagents (全会话 · {snap.subagents.length})</span>
                 <span
                   className="ci-link-btn"
                   onClick={(e) => {
@@ -259,9 +289,9 @@ export function OverviewResourcesCard(props: {
                 {(activeCommands.failed.length > 0
                   ? activeCommands.failed.slice(0, 3)
                   : activeCommands.recent.slice(0, 5)
-                ).map((cmd) => (
+                ).map((cmd, idx) => (
                   <button
-                    key={`${cmd.seq}-${cmd.firstLine}`}
+                    key={`${cmd.seq}-${idx}`}
                     type="button"
                     className={`ci-res-item clickable ${cmd.status === 'failed' ? 'err' : ''}`}
                     onClick={() => onJumpStep(cmd.seq)}
@@ -329,9 +359,9 @@ export function OverviewResourcesCard(props: {
 
           {rulesList.length === 0 &&
           activeFiles.length === 0 &&
-          snap.skillTally.length === 0 &&
+          activeSkills.length === 0 &&
           activeCommands.total === 0 &&
-          snap.mcpTally.length === 0 &&
+          activeMcp.length === 0 &&
           snap.subagents.length === 0 &&
           snap.checkpoints.length === 0 ? (
             <div className="ci-card-sub">当前活跃窗口内尚未记录规则、Skill、命令、MCP 或文件调用。</div>

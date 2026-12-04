@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionSnapshot } from '../../shared/types.ts';
 import { assembleAt } from '../../shared/assemble.ts';
 import { CATS } from '../../shared/categories.ts';
@@ -30,6 +30,10 @@ export function HotspotsTab(props: {
     above: boolean;
   } | null>(null);
 
+  useEffect(() => {
+    setHoverLeaf(null);
+  }, [snap.conversationId, viewMode]);
+
   // Active-window tool groups (matching original Hotspots: grouped by tool name)
   const { toolGroups, totalToolTokens, topCalls } = useMemo(() => {
     const activeToolNodes = snap.nodes.filter(
@@ -37,23 +41,34 @@ export function HotspotsTab(props: {
     );
     const groupMap = new Map<
       string,
-      { name: string; count: number; errors: number; tokens: number; estTokens: number }
+      { name: string; count: number; errors: number; tokens: number; estTokens: number; effTokens: number; allEstimated: boolean }
     >();
     let totalTok = 0;
 
     for (const n of activeToolNodes) {
       const name = n.skill ? `skill:${n.skill}` : n.tool || n.label || 'Tool';
-      const cur = groupMap.get(name) || { name, count: 0, errors: 0, tokens: 0, estTokens: 0 };
+      const cur = groupMap.get(name) || {
+        name,
+        count: 0,
+        errors: 0,
+        tokens: 0,
+        estTokens: 0,
+        effTokens: 0,
+        allEstimated: true,
+      };
+      const eff = n.tokens > 0 ? n.tokens : n.estTokens;
       cur.count += 1;
       if (n.hasError) cur.errors += 1;
       cur.tokens += n.tokens;
       cur.estTokens += n.estTokens;
-      totalTok += n.tokens > 0 ? n.tokens : n.estTokens;
+      cur.effTokens += eff;
+      if (n.tokens > 0) cur.allEstimated = false;
+      totalTok += eff;
       groupMap.set(name, cur);
     }
 
     const groups = [...groupMap.values()].sort(
-      (a, b) => (b.tokens || b.estTokens) - (a.tokens || a.estTokens) || b.count - a.count,
+      (a, b) => b.effTokens - a.effTokens || b.count - a.count,
     );
 
     const tops = [...activeToolNodes]
@@ -64,7 +79,7 @@ export function HotspotsTab(props: {
   }, [snap.nodes]);
 
   const maxGrpVal = useMemo(
-    () => Math.max(1, ...toolGroups.map((g) => (g.tokens > 0 ? g.tokens : g.estTokens))),
+    () => Math.max(1, ...toolGroups.map((g) => g.effTokens)),
     [toolGroups],
   );
 
@@ -275,7 +290,7 @@ export function HotspotsTab(props: {
                   <div className="ci-card-sub">活跃窗口内暂无工具调用</div>
                 ) : (
                   toolGroups.map((g) => {
-                    const val = g.tokens > 0 ? g.tokens : g.estTokens;
+                    const val = g.effTokens;
                     const w = Math.max(2, (val / maxGrpVal) * 100);
                     const share = (val / totalToolTokens) * 100;
                     return (
@@ -290,7 +305,7 @@ export function HotspotsTab(props: {
                             {g.name} ({g.count} 次{g.errors ? ` · ${g.errors} 错` : ''})
                           </span>
                           <span title={`${fmtNum(val)} tokens`}>
-                            {g.tokens > 0 ? fmtCompact(g.tokens) : `~${fmtCompact(g.estTokens)}`} ({fmtPct(share)})
+                            {g.allEstimated ? `~${fmtCompact(val)}` : fmtCompact(val)} ({fmtPct(share)})
                           </span>
                         </div>
                         <div className="ci-hs-bar-bg">
@@ -383,9 +398,9 @@ export function HotspotsTab(props: {
           </button>
           {cmdsOpen ? (
             <div className="ci-hs-top">
-              {activeCommands.map((cmd) => (
+              {activeCommands.map((cmd, idx) => (
                 <button
-                  key={`${cmd.seq}-${cmd.firstLine}`}
+                  key={`${cmd.seq}-${idx}`}
                   type="button"
                   className={`ci-hs-top-row ${cmd.status === 'failed' ? 'err' : ''}`}
                   onClick={() => onJumpStep(cmd.seq)}

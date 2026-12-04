@@ -97,14 +97,12 @@ export function InspectorDeltaPicker(props: {
           aria-expanded={pickerOpen}
           title="点击搜索或选择要对比的模型请求步"
           onClick={() => {
-            setPickerOpen((open) => {
-              const next = !open;
-              if (next) {
-                setPickerQuery('');
-                setPickerScope(target.inActiveWindow ? 'active' : 'all');
-              }
-              return next;
-            });
+            const next = !pickerOpen;
+            setPickerOpen(next);
+            if (next) {
+              setPickerQuery('');
+              setPickerScope(target.inActiveWindow ? 'active' : 'all');
+            }
           }}
         >
           <span>

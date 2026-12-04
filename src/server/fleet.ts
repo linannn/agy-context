@@ -9,6 +9,7 @@ import type {
 } from '../shared/types.ts';
 import { emptyBreakdown, memberHueOf } from '../shared/categories.ts';
 import {
+  ensureConversationMeta,
   getAllCachedConvMeta,
   getCachedConvMeta,
   ID_RE,
@@ -55,14 +56,17 @@ interface SwarmViewFile {
   }>;
 }
 
-interface DiscoveredSwarm {
+interface SwarmDirRef {
   coordinatorId: string;
   appData: string;
   swarmDir: string;
+}
+
+interface DiscoveredSwarm extends SwarmDirRef {
   membersFile: SwarmMembersFile;
 }
 
-const swarmScanCache = { scannedAt: 0, byConv: new Map<string, DiscoveredSwarm>() };
+const swarmScanCache = new Map<string, { scannedAt: number; byConv: Map<string, SwarmDirRef> }>();
 const SWARM_SCAN_TTL_MS = 5000;
 
 function readJsonSafe<T>(path: string): T | null {
@@ -74,7 +78,11 @@ function readJsonSafe<T>(path: string): T | null {
   }
 }
 
-function findSwarmForConversation(appDataDirs: readonly string[], convId: string): DiscoveredSwarm | null {
+function findSwarmForConversation(
+  appDataDirs: readonly string[],
+  convId: string,
+  force = false,
+): DiscoveredSwarm | null {
   if (!convId || !ID_RE.test(convId)) return null;
 
   // Fast path: current conversation IS the coordinator
@@ -86,11 +94,12 @@ function findSwarmForConversation(appDataDirs: readonly string[], convId: string
     }
   }
 
-  // Worker path: check cached scan of recent swarm directories
+  // Worker path: cache directory index per appDataDirs key, always re-read members.json fresh on hit
+  const dirKey = appDataDirs.join('|');
   const now = Date.now();
-  if (now - swarmScanCache.scannedAt > SWARM_SCAN_TTL_MS) {
-    swarmScanCache.byConv.clear();
-    swarmScanCache.scannedAt = now;
+  let bucket = swarmScanCache.get(dirKey);
+  if (force || !bucket || now - bucket.scannedAt > SWARM_SCAN_TTL_MS) {
+    const byConv = new Map<string, SwarmDirRef>();
     for (const appData of appDataDirs) {
       const brainDir = join(appData, 'brain');
       let ids: string[] = [];
@@ -106,18 +115,28 @@ function findSwarmForConversation(appDataDirs: readonly string[], convId: string
         if (!existsSync(mPath)) continue;
         const membersFile = readJsonSafe<SwarmMembersFile>(mPath);
         if (!membersFile?.members) continue;
-        const disc: DiscoveredSwarm = { coordinatorId: id, appData, swarmDir, membersFile };
-        swarmScanCache.byConv.set(id, disc);
+        const ref: SwarmDirRef = { coordinatorId: id, appData, swarmDir };
+        byConv.set(id, ref);
         for (const m of Object.values(membersFile.members)) {
           if (m?.conversation_id && ID_RE.test(m.conversation_id)) {
-            swarmScanCache.byConv.set(m.conversation_id, disc);
+            byConv.set(m.conversation_id, ref);
           }
         }
       }
     }
+    bucket = { scannedAt: now, byConv };
+    swarmScanCache.set(dirKey, bucket);
+    if (swarmScanCache.size > 16) {
+      const oldest = swarmScanCache.keys().next().value;
+      if (oldest !== undefined) swarmScanCache.delete(oldest);
+    }
   }
 
-  return swarmScanCache.byConv.get(convId) || null;
+  const ref = bucket.byConv.get(convId);
+  if (!ref) return null;
+  const freshMembers = readJsonSafe<SwarmMembersFile>(join(ref.swarmDir, 'members.json'));
+  if (!freshMembers?.members) return null;
+  return { ...ref, membersFile: freshMembers };
 }
 
 function locateAppData(appDataDirs: readonly string[], convId: string): string | null {
@@ -239,7 +258,7 @@ export async function buildFleetSnapshot(
     };
   }
 
-  const swarm = findSwarmForConversation(appDataDirs, convId);
+  const swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
   const cacheKey = `${appDataDirs.join('|')}#${convId}`;
   const existing = fleetSnapCache.get(cacheKey);
   if (!opts.force && existing && existing.swarmDir === swarm?.swarmDir) {
@@ -253,7 +272,10 @@ export async function buildFleetSnapshot(
   }
 
   const allMeta = getAllCachedConvMeta();
-  const selfMeta = getCachedConvMeta(convId);
+  let selfMeta = getCachedConvMeta(convId);
+  if (!swarm && !selfMeta) {
+    selfMeta = await ensureConversationMeta(convId, 800, opts.force === true);
+  }
 
   const rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
 
@@ -262,13 +284,16 @@ export async function buildFleetSnapshot(
   const roleMap = new Map<string, string>();
   const nameMap = new Map<string, string>();
   const killedSet = new Set<string>();
+  const swarmMemberIds = new Set<string>();
 
   if (swarm?.membersFile?.members) {
+    swarmMemberIds.add(swarm.coordinatorId);
     nameMap.set(swarm.coordinatorId, 'coordinator');
     roleMap.set(swarm.coordinatorId, 'Coordinator');
     for (const [rosterName, info] of Object.entries(swarm.membersFile.members)) {
       const mid = info?.conversation_id;
       if (!mid || !ID_RE.test(mid)) continue;
+      swarmMemberIds.add(mid);
       agentIds.add(mid);
       if (mid !== rootId) parentMap.set(mid, rootId);
       nameMap.set(mid, rosterName);
@@ -302,12 +327,19 @@ export async function buildFleetSnapshot(
   // Inspect root & current transcripts for invoke_subagent references (captures subagents even if ConversationService didn't list them)
   const queue = [...agentIds];
   const visitedSnaps = new Map<string, ReturnType<typeof analyzeConversation>>();
+  const appDataById = new Map<string, string | null>();
+  const getAppData = (id: string): string | null => {
+    if (appDataById.has(id)) return appDataById.get(id)!;
+    const found = locateAppData(appDataDirs, id);
+    appDataById.set(id, found);
+    return found;
+  };
   let scanned = 0;
-  while (queue.length > 0 && scanned < 32) {
+  while (queue.length > 0 && scanned < 48) {
     const id = queue.shift()!;
     if (visitedSnaps.has(id)) continue;
     scanned++;
-    const appData = locateAppData(appDataDirs, id);
+    const appData = getAppData(id);
     const snap = appData ? analyzeConversation(appData, id, { includeLocalConfig: false }) : null;
     visitedSnaps.set(id, snap);
     if (snap) {
@@ -332,7 +364,7 @@ export async function buildFleetSnapshot(
   orderedIds.forEach((id, idx) => {
     const snap = visitedSnaps.get(id) || null;
     const meta = getCachedConvMeta(id);
-    const appData = locateAppData(appDataDirs, id);
+    const appData = getAppData(id);
     const snippet = appData ? peekConversationPromptSnippet(appData, id) : '';
     const isRoot = id === rootId;
     const isSelf = id === convId;
@@ -401,7 +433,7 @@ export async function buildFleetSnapshot(
   for (const agent of agents) {
     const snap = visitedSnaps.get(agent.id);
     if (!snap) continue;
-    const agentAppData = locateAppData(appDataDirs, agent.id);
+    const agentAppData = getAppData(agent.id);
 
     for (const sub of snap.subagents) {
       const target = sub.conversationId ? agentById.get(sub.conversationId) : undefined;
@@ -441,7 +473,7 @@ export async function buildFleetSnapshot(
               : 'pending';
 
       tasks.push({
-        id: `task-sub-${sub.stepIndex}-${toId.slice(0, 6)}`,
+        id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
         subject: sub.role,
         ownerId: toId,
         ownerName: toName,
@@ -595,8 +627,9 @@ export async function buildFleetSnapshot(
   events.sort((a, b) => (b.time - a.time) || (b.seq - a.seq));
 
   const hasSubagents = agents.length > 1 && !swarm;
+  const hasNonSwarmSubagents = Boolean(swarm && orderedIds.some((id) => !swarmMemberIds.has(id)));
   const source: FleetSnapshot['source'] =
-    swarm && rootChildren.length > 0
+    hasNonSwarmSubagents
       ? 'hybrid'
       : swarm
         ? 'swarm'

@@ -1,5 +1,7 @@
 export function fmtNum(n: number | undefined | null): string {
-  return Math.round(Number(n || 0)).toLocaleString('en-US');
+  const v = Number(n ?? 0);
+  if (!Number.isFinite(v)) return '0';
+  return Math.round(v).toLocaleString('en-US');
 }
 
 function trimZeros(s: string): string {
@@ -7,36 +9,42 @@ function trimZeros(s: string): string {
 }
 
 export function fmtCompact(n: number | undefined | null): string {
-  const v = Number(n || 0);
+  const v = Number(n ?? 0);
+  if (!Number.isFinite(v)) return '0';
   const abs = Math.abs(v);
+  if (abs < 0.5) return '0';
   const sign = v < 0 ? '-' : '';
-  if (abs >= 1_000_000) return `${sign}${trimZeros((abs / 1_000_000).toFixed(2))}M`;
+  if (abs >= 999_500) return `${sign}${trimZeros((abs / 1_000_000).toFixed(2))}M`;
   if (abs >= 100_000) return `${sign}${Math.round(abs / 1_000)}k`;
-  if (abs >= 1_000) return `${sign}${trimZeros((abs / 1_000).toFixed(1))}k`;
+  if (abs >= 999.5) return `${sign}${trimZeros((abs / 1_000).toFixed(1))}k`;
   return `${sign}${Math.round(abs)}`;
 }
 
 export function fmtSigned(n: number): string {
-  if (n > 0) return `+${fmtCompact(n)}`;
-  if (n < 0) return fmtCompact(n);
-  return '0';
+  if (!Number.isFinite(n)) return '0';
+  const out = fmtCompact(n);
+  if (out === '0') return '0';
+  return n > 0 ? `+${out}` : out;
 }
 
 export function fmtPct(p: number | undefined | null, digits = 1): string {
-  const v = Number(p || 0);
+  const v = Number(p ?? 0);
   if (!Number.isFinite(v)) return '0%';
-  if (v > 0 && v < 0.1) return '<0.1%';
+  const threshold = digits <= 0 ? 1 : 0.1;
+  if (v > 0 && v < threshold) return `<${threshold}%`;
   return `${v.toFixed(digits)}%`;
 }
 
 export function fmtDuration(ms: number | undefined | null): string {
-  const v = Math.max(0, Math.round(Number(ms || 0)));
+  const raw = Number(ms ?? 0);
+  if (!Number.isFinite(raw) || raw <= 0) return '0ms';
+  const v = Math.round(raw);
   if (v < 1000) return `${v}ms`;
   const s = v / 1000;
   if (s < 60) {
     const rounded = Math.round(s);
     if (rounded >= 60) return '1m';
-    return s < 10 ? `${s.toFixed(1)}s` : `${rounded}s`;
+    return s < 9.95 ? `${s.toFixed(1)}s` : `${rounded}s`;
   }
   const m = Math.round(s / 60);
   if (m < 60) return `${m}m`;
@@ -73,7 +81,9 @@ export function fmtRelativeTime(ts: number, locale: 'zh' | 'en' = 'zh'): string 
 }
 
 export function toLocalDateKey(ts: number): string {
+  if (!Number.isFinite(ts)) return '';
   const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return '';
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -84,7 +94,9 @@ export function initialsOf(name: string): string {
   const clean = (name || '?').trim();
   const parts = clean.split(/[\s\-_/]+/).filter(Boolean);
   if (parts.length >= 2) {
-    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    const a = Array.from(parts[0])[0] || '';
+    const b = Array.from(parts[1])[0] || '';
+    return `${a}${b}`.toUpperCase();
   }
-  return clean.slice(0, 2).toUpperCase();
+  return Array.from(clean).slice(0, 2).join('').toUpperCase();
 }

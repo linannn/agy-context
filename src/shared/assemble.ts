@@ -35,7 +35,7 @@ export function assembleAt(
 
   const req = requests.find((r) => r.seq === seq) || null;
   const visible = nodes.filter((n) => {
-    if (n.seq > seq) return false;
+    if (req ? n.seq >= seq : n.seq > seq) return false;
     if (n.gone !== undefined && n.gone <= seq) return false;
     return true;
   });

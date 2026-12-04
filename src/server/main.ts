@@ -52,11 +52,12 @@ function readStaticAsset(file: string): string {
 
 const snippetCache = new Map<string, { mtime: number; snippet: string }>();
 
-function getPromptSnippet(appData: string, conv: string, mtime = 0): string {
+function getPromptSnippet(appData: string, conv: string, mtime?: number): string {
+  const effectiveMtime = mtime ?? resolveTranscriptPath(appData, conv)?.stat.mtime ?? 0;
   const hit = snippetCache.get(conv);
-  if (hit && hit.mtime === mtime) return hit.snippet;
+  if (hit && hit.mtime === effectiveMtime) return hit.snippet;
   const snippet = peekConversationPromptSnippet(appData, conv);
-  snippetCache.set(conv, { mtime, snippet });
+  snippetCache.set(conv, { mtime: effectiveMtime, snippet });
   if (snippetCache.size > 120) {
     const first = snippetCache.keys().next().value;
     if (first !== undefined) snippetCache.delete(first);
@@ -64,7 +65,7 @@ function getPromptSnippet(appData: string, conv: string, mtime = 0): string {
   return snippet;
 }
 
-function resolveDisplayTitle(appData: string | null, conv: string, mtime = 0, allowFetch = true): string {
+function resolveDisplayTitle(appData: string | null, conv: string, mtime?: number, allowFetch = true): string {
   const meta = allowFetch ? getCachedConvMeta(conv) : peekCachedConvMeta(conv);
   if (meta?.title) return meta.title;
   if (appData) {
@@ -202,10 +203,12 @@ app.api(
       };
     }
 
+    const forceRefresh = data.refresh === '1' || data.refresh === 'true';
     const meta = getCachedConvMeta(conv);
     const snap = analyzeConversation(appData, conv, {
       running: meta?.runState === 'RUN_STATE_RUNNING',
       project: meta?.projectId || undefined,
+      forceLocalConfig: forceRefresh,
     });
     if (!snap) {
       return {
@@ -221,7 +224,7 @@ app.api(
     if (parentConversationId && ID_RE.test(parentConversationId)) {
       const parentAppData = locateConversationAppData(appDataDirs, parentConversationId);
       parentTitle = resolveDisplayTitle(parentAppData, parentConversationId);
-      if (parentAppData) {
+      if (parentAppData && !meta?.title) {
         const parentSnap = analyzeConversation(parentAppData, parentConversationId, { includeLocalConfig: false });
         const matchedSub = parentSnap?.subagents.find((sub) => sub.conversationId === conv);
         if (matchedSub?.role) subagentRole = matchedSub.role;
@@ -241,8 +244,12 @@ app.api(
     );
     const projectId = meta?.projectId || wsRoot || undefined;
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ''}:${snap.summary.compactionThresholdSamples || 0}`;
-    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}`;
-    if (data.etag && data.etag === etag) {
+    const cfgRef = snap.localConfigRef;
+    const cfgTag = cfgRef
+      ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(',')}`
+      : '';
+    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    if (!forceRefresh && data.etag && data.etag === etag) {
       return {
         conversationId: conv,
         found: true,
@@ -274,7 +281,11 @@ app.api(
   '/api/session/step',
   (data: Record<string, unknown>) => {
     const conv = String(data.conversationId || app.config.conversationId || '').trim();
-    const stepIndex = Number(data.stepIndex);
+    const rawStep = data.stepIndex;
+    const hasStep =
+      (typeof rawStep === 'number' && Number.isInteger(rawStep)) ||
+      (typeof rawStep === 'string' && /^\d+$/.test(rawStep.trim()));
+    const stepIndex = hasStep ? Number(rawStep) : NaN;
     if (!conv || !ID_RE.test(conv) || !Number.isInteger(stepIndex) || stepIndex < 0) {
       return jsonError(400, 'Invalid conversationId or stepIndex');
     }
@@ -322,8 +333,17 @@ app.api(
     const snap = analyzeConversation(appData, conv);
     if (!snap) return jsonError(404, 'Snapshot unavailable');
 
-    const seq = data.seq !== undefined && data.seq !== '' ? Number(data.seq) : null;
-    const baseSeq = data.baseSeq !== undefined && data.baseSeq !== '' ? Number(data.baseSeq) : null;
+    const parseOptSeq = (raw: unknown): number | null | undefined => {
+      if (raw === undefined || raw === null || raw === '') return null;
+      if (typeof raw === 'number') return Number.isInteger(raw) && raw >= 0 ? raw : undefined;
+      if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
+      return undefined;
+    };
+    const seq = parseOptSeq(data.seq);
+    const baseSeq = parseOptSeq(data.baseSeq);
+    if (seq === undefined || baseSeq === undefined) {
+      return jsonError(400, 'Invalid seq or baseSeq');
+    }
     return computeStepDelta(snap.nodes, snap.requests, snap.current, seq, baseSeq);
   },
   'GET',

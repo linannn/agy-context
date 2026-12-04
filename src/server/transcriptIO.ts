@@ -1,11 +1,17 @@
 import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { StepDetailResponse } from '../shared/types.ts';
-import { defaultCompactionThreshold } from '../shared/categories.ts';
+import { defaultCompactionThreshold, distributeInteger } from '../shared/categories.ts';
 import { ID_RE } from './conversationService.ts';
+
+export { distributeInteger };
 
 export const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 export const MAX_DISPLAY_BYTES = 512 * 1024;
+
+export function isUnsafeObjectKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
 
 export interface OffsetEntry {
   stepIndex: number;
@@ -150,32 +156,6 @@ export function estimateTextTokens(text: unknown): number {
   return Math.ceil(ascii / 4 + nonAscii * 1.1);
 }
 
-export function distributeInteger(total: number, weights: readonly number[]): number[] {
-  const n = weights.length;
-  if (n === 0 || total <= 0) return new Array<number>(n).fill(0);
-  const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
-  let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
-  const effective = sumW > 0 ? safeWeights : new Array<number>(n).fill(1);
-  if (sumW <= 0) sumW = n;
-
-  const floors = new Array<number>(n);
-  const remainders: Array<{ idx: number; frac: number }> = new Array(n);
-  let floorSum = 0;
-  for (let i = 0; i < n; i++) {
-    const exact = (total * effective[i]) / sumW;
-    const fl = Math.floor(exact);
-    floors[i] = fl;
-    floorSum += fl;
-    remainders[i] = { idx: i, frac: exact - fl };
-  }
-  const rem = total - floorSum;
-  remainders.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
-  for (let k = 0; k < rem && k < n; k++) {
-    floors[remainders[k].idx] += 1;
-  }
-  return floors;
-}
-
 export function inferContextWindow(model: string): {
   contextWindow: number;
   maxOutputTokens: number;
@@ -227,9 +207,10 @@ export function parseToolCalls(raw: unknown): Array<{ name?: string; args?: unkn
 }
 
 export function normalizeArgs(rawArgs: unknown): Record<string, unknown> {
-  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return {};
-  const out: Record<string, unknown> = {};
+  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return Object.create(null) as Record<string, unknown>;
+  const out = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+    if (isUnsafeObjectKey(k)) continue;
     if (typeof v === 'string') {
       const trimmed = v.trim();
       if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
@@ -287,9 +268,17 @@ export function describeToolCall(tc: { name?: string; args?: unknown }): string 
 
 export function extractUserPreview(content: unknown): string {
   const text = String(content || '');
-  const m = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
-  const core = m ? m[1] : text;
-  return oneLine(core, 240);
+  const openMatch = /<USER_REQUEST>/i.exec(text);
+  if (openMatch) {
+    const start = openMatch.index + openMatch[0].length;
+    const closeRe = /<\/USER_REQUEST>/gi;
+    closeRe.lastIndex = start;
+    const closeMatch = closeRe.exec(text);
+    if (closeMatch) {
+      return oneLine(text.slice(start, closeMatch.index), 240);
+    }
+  }
+  return oneLine(text, 240);
 }
 
 export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[]; offsets: OffsetEntry[] } {
@@ -358,13 +347,15 @@ export function readStepDetail(
         if (res.truncated) truncatedDisplay = true;
       }
     }
-    if (Array.isArray(step.tool_calls)) {
-      step.tool_calls = step.tool_calls.map((tc) => {
+    const rawToolCalls = typeof step.tool_calls === 'string' ? parseToolCalls(step.tool_calls) : step.tool_calls;
+    if (Array.isArray(rawToolCalls)) {
+      step.tool_calls = rawToolCalls.map((tc) => {
         if (!tc || typeof tc !== 'object') return tc;
         const copy = { ...(tc as Record<string, unknown>) };
-        if (copy.args && typeof copy.args === 'object') {
-          const nextArgs: Record<string, unknown> = {};
+        if (copy.args && typeof copy.args === 'object' && !Array.isArray(copy.args)) {
+          const nextArgs = Object.create(null) as Record<string, unknown>;
           for (const [k, v] of Object.entries(copy.args as Record<string, unknown>)) {
+            if (isUnsafeObjectKey(k)) continue;
             const unq = typeof v === 'string' ? unquote(v) : v;
             if (typeof unq === 'string') {
               const res = truncateString(unq, maxDisplayBytes);
@@ -375,6 +366,10 @@ export function readStepDetail(
             }
           }
           copy.args = nextArgs;
+        } else if (typeof copy.args === 'string') {
+          const res = truncateString(copy.args, maxDisplayBytes);
+          copy.args = res.value;
+          if (res.truncated) truncatedDisplay = true;
         }
         return copy;
       });
@@ -399,8 +394,10 @@ export function peekConversationPromptSnippet(appData: string, convId: string): 
   let fd: number | undefined;
   try {
     fd = openSync(resolved.path, 'r');
-    const buf = Buffer.allocUnsafe(8192);
-    const bytesRead = readSync(fd, buf, 0, 8192, 0);
+    const maxBytes = Math.min(resolved.stat.size, 65536);
+    if (maxBytes <= 0) return '';
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
     const text = buf.subarray(0, bytesRead).toString('utf-8');
     const firstNl = text.indexOf('\n');
     const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;

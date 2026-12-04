@@ -60,10 +60,12 @@ export function App() {
 
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [fleetLoading, setFleetLoading] = useState(false);
+  const [fleetError, setFleetError] = useState<string | null>(null);
 
   const [insights, setInsights] = useState<InsightsSnapshot | null>(null);
   const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>('7d');
   const [insightsLoading, setInsightsLoading] = useState(false);
+  const [insightsError, setInsightsError] = useState<string | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
@@ -77,10 +79,12 @@ export function App() {
   tabRef.current = tab;
   const pollSeqRef = useRef(0);
   const runningRef = useRef(false);
+  const sessionFailCountRef = useRef(0);
   const fleetRef = useRef<FleetSnapshot | null>(null);
   const fleetEtagRef = useRef('');
   const fleetConvRef = useRef('');
   const fleetRunningRef = useRef(false);
+  const fleetFailCountRef = useRef(0);
   const fleetSeqRef = useRef(0);
   const fleetInFlightRef = useRef(false);
   const insightsRef = useRef<InsightsSnapshot | null>(null);
@@ -132,10 +136,10 @@ export function App() {
       try {
         const res = await fetchSession(conv, etagRef.current || undefined, force);
         if (seq !== pollSeqRef.current || conv !== activeConvRef.current) return;
+        sessionFailCountRef.current = 0;
         setLive(true);
         setSessionError(null);
         setInitialLoading(false);
-        if (Array.isArray(res.recentConversations)) setRecent(res.recentConversations);
         if (!res.unchanged) {
           etagRef.current = res.etag || '';
           runningRef.current = Boolean(res.summary?.running);
@@ -144,6 +148,8 @@ export function App() {
         }
       } catch (err) {
         if (seq !== pollSeqRef.current) return;
+        runningRef.current = false;
+        sessionFailCountRef.current = Math.min(sessionFailCountRef.current + 1, 5);
         setLive(false);
         setInitialLoading(false);
         setSessionError({
@@ -155,7 +161,7 @@ export function App() {
     [targetConv],
   );
 
-  // Adaptive live polling: 3s while running, 15s while idle, 30s when hidden + immediate refresh on focus
+  // Adaptive live polling: 3s while running, 15s while idle, 30s when hidden, exponential backoff on failure
   useEffect(() => {
     let timer = 0;
     let alive = true;
@@ -166,11 +172,14 @@ export function App() {
       window.clearTimeout(timer);
       await pollSession(false);
       if (!alive || myGen !== gen) return;
+      const fails = sessionFailCountRef.current;
       const delay = document.hidden
         ? HIDDEN_POLL_MS
-        : runningRef.current
-          ? RUNNING_POLL_MS
-          : IDLE_POLL_MS;
+        : fails > 0
+          ? Math.min(60_000, IDLE_POLL_MS * 2 ** Math.min(fails - 1, 2))
+          : runningRef.current
+            ? RUNNING_POLL_MS
+            : IDLE_POLL_MS;
       window.clearTimeout(timer);
       timer = window.setTimeout(loop, delay);
     };
@@ -218,14 +227,19 @@ export function App() {
       try {
         const data = await fetchFleet(conv, fleetEtagRef.current || undefined, force);
         if (seq !== fleetSeqRef.current || conv !== fleetConvRef.current) return;
+        fleetFailCountRef.current = 0;
+        setFleetError(null);
         fleetRunningRef.current = (data.stats?.running || 0) > 0;
         if (!data.unchanged) {
           fleetEtagRef.current = data.etag || '';
           fleetRef.current = data;
           setFleet(data);
         }
-      } catch {
-        // keep previous state
+      } catch (err) {
+        if (seq !== fleetSeqRef.current) return;
+        fleetRunningRef.current = false;
+        fleetFailCountRef.current = Math.min(fleetFailCountRef.current + 1, 5);
+        setFleetError(err instanceof Error ? err.message : String(err));
       } finally {
         if (seq === fleetSeqRef.current) {
           fleetInFlightRef.current = false;
@@ -248,11 +262,14 @@ export function App() {
       const expectedConv = targetConv() || snapConvRef.current;
       await loadFleetNow(false, Boolean(fleetRef.current && fleetRef.current.currentId === expectedConv));
       if (!alive || myGen !== gen) return;
+      const fails = fleetFailCountRef.current;
       const delay = document.hidden
         ? HIDDEN_POLL_MS
-        : fleetRunningRef.current
-          ? FLEET_RUNNING_POLL_MS
-          : FLEET_IDLE_POLL_MS;
+        : fails > 0
+          ? Math.min(60_000, FLEET_IDLE_POLL_MS * 2 ** Math.min(fails - 1, 2))
+          : fleetRunningRef.current
+            ? FLEET_RUNNING_POLL_MS
+            : FLEET_IDLE_POLL_MS;
       window.clearTimeout(timer);
       timer = window.setTimeout(loop, delay);
     };
@@ -289,10 +306,12 @@ export function App() {
           refresh,
         });
         if (seq !== insightsSeqRef.current) return;
+        setInsightsError(null);
         insightsRef.current = data;
         setInsights(data);
-      } catch {
-        // keep previous state
+      } catch (err) {
+        if (seq !== insightsSeqRef.current) return;
+        setInsightsError(err instanceof Error ? err.message : String(err));
       } finally {
         if (seq === insightsSeqRef.current) {
           insightsInFlightRef.current = false;
@@ -305,8 +324,40 @@ export function App() {
 
   useEffect(() => {
     if (tab !== 'insights') return;
-    void loadInsightsNow(false, Boolean(insightsRef.current));
+    void loadInsightsNow(false, false);
   }, [tab, loadInsightsNow]);
+
+  const insightsBackfillRunning = Boolean(insights?.backfill?.running);
+
+  // Recurring poll while background Insights backfill is still indexing (resilient to hidden tab or overlapping refresh)
+  useEffect(() => {
+    if (tab !== 'insights' || !insightsBackfillRunning || insightsError) return;
+    let alive = true;
+    let timer = 0;
+    const tick = async () => {
+      if (!alive) return;
+      if (!document.hidden && !insightsInFlightRef.current) {
+        await loadInsightsNow(false, true);
+      }
+      if (!alive) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(tick, 2500);
+    };
+    timer = window.setTimeout(tick, 2500);
+    const wake = () => {
+      if (!alive || document.hidden || insightsInFlightRef.current) return;
+      window.clearTimeout(timer);
+      void tick();
+    };
+    document.addEventListener('visibilitychange', wake);
+    window.addEventListener('focus', wake);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', wake);
+      window.removeEventListener('focus', wake);
+    };
+  }, [tab, insightsBackfillRunning, insightsError, loadInsightsNow]);
 
   // Silent idle prefetch for Insights after first paint
   useEffect(() => {
@@ -630,7 +681,11 @@ export function App() {
               <div className="ci-return-bar" role="status">
                 <span className="ci-return-text">
                   {!matchedSnap ? (
-                    <>正在切换会话…</>
+                    sessionError ? (
+                      <>切换会话失败：{sessionError.message}</>
+                    ) : (
+                      <>正在切换会话…</>
+                    )
                   ) : ms?.parentConversationId ? (
                     <>
                       正在查看子代理
@@ -760,11 +815,28 @@ export function App() {
 
       {/* Main Content */}
       <main className="ci-main">
+        {sessionError && tab !== 'fleet' && tab !== 'insights' && snap && snap.found ? (
+          <div className="ci-alert danger" role="alert" style={{ marginBottom: 10 }}>
+            <span className="ci-alert-text">
+              {sessionError.status === 404
+                ? '检测到旧版 Sidecar 后端进程仍在运行 (HTTP 404)，请重载插件或重启 Antigravity。'
+                : `后端连接异常（当前展示缓存快照）：${sessionError.message}`}
+            </span>
+            <div className="ci-alert-actions">
+              <button type="button" className="ci-ghost-btn" onClick={() => void pollSession(true)}>
+                重试
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {tab === 'fleet' ? (
           <div className="ci-secondary-wrap">
             <FleetView
               fleet={visibleFleet}
               loading={fleetLoading}
+              error={fleetError}
+              onRetry={() => void loadFleetNow(true, false)}
               locale="zh"
               onInspectSession={(id) => handleInspectSession(id, 'fleet')}
               onToast={showToast}
@@ -775,6 +847,7 @@ export function App() {
             <InsightsView
               data={insights}
               loading={insightsLoading}
+              error={insightsError}
               preset={insightsPreset}
               onPresetChange={setInsightsPreset}
               onRefresh={() => loadInsightsNow(true)}

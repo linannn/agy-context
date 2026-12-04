@@ -18,6 +18,7 @@ const PAGE_SIZE = 12;
 export function InsightsView(props: {
   data: InsightsSnapshot | null;
   loading: boolean;
+  error?: string | null;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
   onRefresh: () => void;
@@ -25,7 +26,7 @@ export function InsightsView(props: {
   onInspectSession: (convId: string) => void;
   onToast: (msg: string) => void;
 }) {
-  const { data, loading, preset, onPresetChange, onRefresh, locale, onInspectSession, onToast } = props;
+  const { data, loading, error, preset, onPresetChange, onRefresh, locale, onInspectSession, onToast } = props;
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [chartTab, setChartTab] = useState<'trend' | 'heatmap'>('trend');
@@ -94,7 +95,23 @@ export function InsightsView(props: {
     );
   }
 
-  if (!data) return <div className="lc-empty">暂无跨会话洞察数据</div>;
+  if (!data) {
+    if (error) {
+      return (
+        <div className="lc-ov">
+          <div className="ci-alert danger" role="alert">
+            <span className="ci-alert-text">跨会话洞察加载失败：{error}</span>
+            <div className="ci-alert-actions">
+              <button type="button" className="ci-ghost-btn" onClick={onRefresh}>
+                重试
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return <div className="lc-empty">暂无跨会话洞察数据</div>;
+  }
 
   const k = data.kpis;
   const hostConvId = currentHostConversationId();
@@ -102,9 +119,10 @@ export function InsightsView(props: {
   const trendUnit = data.trendUnit || 'day';
 
   const trendTitle = chartTab === 'heatmap' ? '活跃热力图' : '消耗趋势';
+  const presetMismatch = data.range.preset !== preset;
 
   const rangeText =
-    preset === 'all' || data.range.from === '2000-01-01'
+    data.range.preset === 'all' || data.range.from === '2000-01-01'
       ? '全部时间'
       : data.range.from === data.range.to
         ? data.range.from
@@ -112,13 +130,28 @@ export function InsightsView(props: {
 
   return (
     <div className="lc-ov">
+      {error ? (
+        <div className="ci-alert danger" role="alert">
+          <span className="ci-alert-text">洞察刷新失败（当前展示上次结果）：{error}</span>
+          <div className="ci-alert-actions">
+            <button type="button" className="ci-ghost-btn" onClick={onRefresh}>
+              重试
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Aligned 2-row Header */}
       <div className="lc-ov-head">
         <div className="lc-ov-head-top">
           <h2 className="lc-ov-title">{t('insights.title')}</h2>
           <div className="lc-ov-head-right">
             <span className="lc-ov-pill">
-              {data.backfill.running ? '索引中…' : '已索引'} {data.backfill.indexed}/{data.backfill.total}
+              {error && presetMismatch
+                ? '加载失败'
+                : loading || presetMismatch
+                  ? '加载中…'
+                  : `${data.backfill.running ? '索引中…' : '已索引'} ${data.backfill.indexed}/${data.backfill.total}`}
             </span>
             <button type="button" className="lc-icon-btn" onClick={onRefresh} title={t('nav.refresh')}>
               <IconRefresh />

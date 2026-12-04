@@ -46,6 +46,7 @@ import {
 import {
   getLocalConfigRef,
   inferWorkspaceRoots,
+  LOCAL_CONFIG_TTL_MS,
   peekWorkspaceRootFromResolved,
   registerProjectName,
 } from './workspaceConfig.ts';
@@ -83,8 +84,15 @@ export {
 } from './workspaceConfig.ts';
 
 const SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
-const CACHE_MAX_ENTRIES = 16;
+const SUBAGENT_CONV_ID_RE =
+  /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
+const CACHE_MAX_ENTRIES = 64;
 const IDLE_GAP_MS = 120_000;
+
+function safeNonNegInt(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 
 interface CacheEntry {
   key: string;
@@ -93,6 +101,7 @@ interface CacheEntry {
   offsets: OffsetEntry[];
   offsetMap: Map<number, OffsetEntry>;
   matchedToolByStep: Map<number, NormalizedToolCall>;
+  localConfigBuiltAt: number;
   snapshot: SessionSnapshot;
 }
 
@@ -101,7 +110,9 @@ const parseCache = new Map<string, CacheEntry>();
 export function peekConversationWorkspaceRoot(appData: string, convId: string): string {
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return '';
-  const parsedRoot = parseCache.get(resolved.path)?.snapshot.summary.workspaceRoot;
+  const key = `${resolved.path}:${resolved.stat.mtime}:${resolved.stat.size}:${resolved.stat.ino}`;
+  const hit = parseCache.get(resolved.path);
+  const parsedRoot = hit && hit.key === key ? hit.snapshot.summary.workspaceRoot : undefined;
   return peekWorkspaceRootFromResolved(convId, resolved, parsedRoot);
 }
 
@@ -179,6 +190,7 @@ export function buildContextSnapshot(
     running?: boolean;
     project?: string;
     includeLocalConfig?: boolean;
+    forceLocalConfig?: boolean;
   } = {},
 ): SessionSnapshot {
   const {
@@ -189,6 +201,7 @@ export function buildContextSnapshot(
     running = false,
     project,
     includeLocalConfig = true,
+    forceLocalConfig = false,
   } = meta;
 
   const steps: InternalStep[] = [];
@@ -297,11 +310,18 @@ export function buildContextSnapshot(
       label = skillName ? `skill:${skillName}` : matchedTool ? matchedTool.label : 'Tool Result';
       preview = oneLine(errorStr || contentStr, 240);
     } else if (type === 'CHECKPOINT') {
-      pendingCalls = [];
-      pendingIdx = 0;
-      cat = 'checkpoint';
-      label = 'Compaction Checkpoint';
-      preview = oneLine(contentStr, 240);
+      if (status !== 'ERROR' && !errorStr) {
+        pendingCalls = [];
+        pendingIdx = 0;
+        cat = 'checkpoint';
+        label = 'Compaction Checkpoint';
+        preview = oneLine(contentStr, 240);
+      } else {
+        cat = 'inject';
+        form = 'error';
+        label = 'Failed Checkpoint';
+        preview = oneLine(errorStr || contentStr, 240);
+      }
     } else if (type === 'EPHEMERAL_MESSAGE') {
       cat = 'inject';
       form = 'ephemeral';
@@ -323,9 +343,9 @@ export function buildContextSnapshot(
       preview = oneLine(contentStr || errorStr, 240);
     }
 
-    const inputTokens = Number(raw.input_tokens) || 0;
-    const cacheReadTokens = Number(raw.cache_read_tokens) || 0;
-    const outputTokens = Number(raw.output_tokens) || 0;
+    const inputTokens = safeNonNegInt(raw.input_tokens);
+    const cacheReadTokens = safeNonNegInt(raw.cache_read_tokens);
+    const outputTokens = safeNonNegInt(raw.output_tokens);
     const promptTokens = type === 'PLANNER_RESPONSE' ? inputTokens + cacheReadTokens : 0;
 
     let estTokens = 0;
@@ -386,7 +406,7 @@ export function buildContextSnapshot(
   // Pass 2: Partition into compaction epochs and mark `gone` seq + `inActiveWindow`
   const cpIndices: number[] = [];
   for (let i = 0; i < steps.length; i++) {
-    if (steps[i].type === 'CHECKPOINT') cpIndices.push(i);
+    if (steps[i].type === 'CHECKPOINT' && !steps[i].hasError) cpIndices.push(i);
   }
   const lastCpIdx = cpIndices.length > 0 ? cpIndices[cpIndices.length - 1] : -1;
   const activeStartIdx = lastCpIdx >= 0 ? lastCpIdx : 0;
@@ -500,7 +520,7 @@ export function buildContextSnapshot(
     if (epPlanners.length === 0) {
       if (isActive) {
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
-          if (steps[i].type !== 'CHECKPOINT') {
+          if (steps[i].cat !== 'checkpoint') {
             steps[i].pendingInNextPrompt = true;
             pendingTailEstTokens += steps[i].estTokens;
           }
@@ -524,7 +544,7 @@ export function buildContextSnapshot(
 
     const preSteps: InternalStep[] = [];
     for (let i = preStart; i < firstP.idx; i++) {
-      if (steps[i].type !== 'CHECKPOINT') preSteps.push(steps[i]);
+      if (steps[i].cat !== 'checkpoint') preSteps.push(steps[i]);
     }
     const preBudget = Math.max(0, firstP.promptTokens - ep.checkpointTokens);
     const preRawSum = preSteps.reduce((acc, s) => acc + s.estTokens, 0);
@@ -585,23 +605,45 @@ export function buildContextSnapshot(
       let cpTok = ep.checkpointTokens;
       for (let i = ep.startIdx; i < p.idx; i++) {
         const s = steps[i];
-        if (s.type === 'CHECKPOINT') continue;
+        if (s.cat === 'checkpoint') continue;
         rawCat[s.cat] += s.tokens;
       }
 
       if (baseTok + cpTok > p.promptTokens) {
-        const [bAdj, cAdj] = distributeInteger(p.promptTokens, [baseTok, cpTok]);
-        baseTok = bAdj;
-        cpTok = cAdj;
-        rawCat.user = 0;
-        rawCat.inject = 0;
-        rawCat.skill = 0;
-        rawCat.assistant = 0;
-        rawCat.tool = 0;
+        const actualFive = rawCat.user + rawCat.inject + rawCat.skill + rawCat.assistant + rawCat.tool;
+        if (actualFive > 0) {
+          const [bAdj, cAdj, uA, iA, sA, aA, tA] = distributeInteger(p.promptTokens, [
+            baseTok,
+            cpTok,
+            rawCat.user,
+            rawCat.inject,
+            rawCat.skill,
+            rawCat.assistant,
+            rawCat.tool,
+          ]);
+          baseTok = bAdj;
+          cpTok = cAdj;
+          rawCat.user = uA;
+          rawCat.inject = iA;
+          rawCat.skill = sA;
+          rawCat.assistant = aA;
+          rawCat.tool = tA;
+        } else {
+          const [bAdj, cAdj] = distributeInteger(p.promptTokens, [baseTok, cpTok]);
+          baseTok = bAdj;
+          cpTok = cAdj;
+          rawCat.user = 0;
+          rawCat.inject = 0;
+          rawCat.skill = 0;
+          rawCat.assistant = 0;
+          rawCat.tool = 0;
+        }
       } else {
         const targetFive = Math.max(0, p.promptTokens - baseTok - cpTok);
         const actualFive = rawCat.user + rawCat.inject + rawCat.skill + rawCat.assistant + rawCat.tool;
-        if (actualFive !== targetFive) {
+        if (actualFive === 0 && targetFive > 0) {
+          baseTok += targetFive;
+        } else if (actualFive !== targetFive) {
           const [uA, iA, sA, aA, tA] = distributeInteger(targetFive, [
             rawCat.user,
             rawCat.inject,
@@ -678,7 +720,7 @@ export function buildContextSnapshot(
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
 
-    if (s.type === 'CHECKPOINT') {
+    if (s.type === 'CHECKPOINT' && !s.hasError) {
       const cp = checkpoints.find((c) => c.stepIndex === s.stepIndex);
       events.push({
         id: `ev-cp-${s.stepIndex}`,
@@ -890,7 +932,7 @@ export function buildContextSnapshot(
 
     for (let j = i + 1; j < steps.length; j++) {
       const next = steps[j];
-      if (next.type === 'PLANNER_RESPONSE' || next.type === 'USER_INPUT' || next.type === 'CHECKPOINT') break;
+      if (next.type === 'PLANNER_RESPONSE' || next.type === 'USER_INPUT' || next.cat === 'checkpoint') break;
       stepToTurnStep.set(next.stepIndex, { turn: s.turn, step: stepInTurn });
       if (next.type === 'GENERIC') {
         if (next.hasError) batchHasError = true;
@@ -977,7 +1019,7 @@ export function buildContextSnapshot(
       for (let j = lastPlannerIdx + 1; j < i; j++) {
         const st = steps[j];
         if (st.type === 'USER_INPUT' && opener && st.stepIndex === opener.seq) continue;
-        if (st.type === 'CHECKPOINT') continue;
+        if (st.cat === 'checkpoint') continue;
         inputs.push({
           seq: st.stepIndex,
           cat: st.cat,
@@ -1050,23 +1092,20 @@ export function buildContextSnapshot(
   let humanInputs = 0;
   let answers = 0;
   let errorCount = 0;
-  let liveReasoning = 0;
+  const liveReasoning = 0;
   let liveAnswerTokens = 0;
   let liveCallTokens = 0;
+  const fileUriCache = new Map<string, string | null>();
 
   for (const s of steps) {
     if (s.type === 'USER_INPUT') humanInputs++;
     if (s.type === 'PLANNER_RESPONSE') {
       if (s.assistantKind === 'answer') answers++;
       if (s.inActiveWindow && !s.pendingInNextPrompt) {
-        const rawSum = s.rawThinkingTokens + s.rawAnswerTokens + s.rawCallTokens;
+        // Thinking does not re-enter subsequent prompts (matches Pass 1 estTokens), so split active prompt tokens across answers & tool calls only
+        const rawSum = s.rawAnswerTokens + s.rawCallTokens;
         if (s.tokens > 0 && rawSum > 0) {
-          const [tL, aL, cL] = distributeInteger(s.tokens, [
-            s.rawThinkingTokens,
-            s.rawAnswerTokens,
-            s.rawCallTokens,
-          ]);
-          liveReasoning += tL;
+          const [aL, cL] = distributeInteger(s.tokens, [s.rawAnswerTokens, s.rawCallTokens]);
           liveAnswerTokens += aL;
           liveCallTokens += cL;
         } else {
@@ -1157,6 +1196,7 @@ export function buildContextSnapshot(
         err: s.hasError,
         tokens: s.tokens || s.estTokens,
         inActiveWindow: s.inActiveWindow,
+        uriCache: fileUriCache,
       });
       for (const op of fOps) fileOps.push(op);
 
@@ -1187,8 +1227,10 @@ export function buildContextSnapshot(
 
       // Subagents
       if (tName === 'invoke_subagent') {
-        const uuidMatch = (s.rawContent || s.preview || '').match(UUID_RE);
-        const subId = uuidMatch ? uuidMatch[0] : '';
+        const rawText = s.rawContent || s.preview || '';
+        const explicitMatch = rawText.match(SUBAGENT_CONV_ID_RE);
+        const uuidMatch = explicitMatch || rawText.match(UUID_RE);
+        const subId = explicitMatch ? explicitMatch[1] : uuidMatch ? uuidMatch[0] : '';
         const role = String(tc.args.Role || tc.args.TypeName || 'Subagent');
         const rawPromptVal = tc.args.Prompt;
         const rawPromptStr =
@@ -1499,8 +1541,7 @@ export function buildContextSnapshot(
     skillTally: sortTally(skillGroups),
     mcpTally: sortTally(mcpGroups),
     subagents,
-    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots) : null,
-    recentConversations: [],
+    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots, forceLocalConfig) : null,
   };
 }
 
@@ -1516,7 +1557,13 @@ function setParseCache(path: string, entry: CacheEntry): void {
 export function analyzeConversation(
   appData: string,
   convId: string,
-  options: { includeLocalConfig?: boolean; title?: string; running?: boolean; project?: string } = {},
+  options: {
+    includeLocalConfig?: boolean;
+    forceLocalConfig?: boolean;
+    title?: string;
+    running?: boolean;
+    project?: string;
+  } = {},
 ): SessionSnapshot | null {
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return null;
@@ -1526,13 +1573,20 @@ export function analyzeConversation(
   const hit = parseCache.get(path);
   if (hit && hit.key === key) {
     const s0 = hit.snapshot.summary;
+    const now = Date.now();
     const latestComp = resolveCompactionThreshold(s0.model, s0.contextWindow, s0.maxOutputTokens);
-    const needCfg = options.includeLocalConfig !== false && !hit.snapshot.localConfigRef;
+    const wantCfg = options.includeLocalConfig !== false;
+    const cfgStale =
+      wantCfg &&
+      (!hit.snapshot.localConfigRef ||
+        options.forceLocalConfig === true ||
+        now - hit.localConfigBuiltAt >= LOCAL_CONFIG_TTL_MS);
     const needComp =
       s0.compactionThreshold !== latestComp.threshold ||
       s0.compactionThresholdSource !== latestComp.source ||
       s0.compactionThresholdSamples !== latestComp.samples;
-    if (needCfg || needComp) {
+    if (cfgStale || needComp) {
+      if (cfgStale) hit.localConfigBuiltAt = now;
       hit.snapshot = {
         ...hit.snapshot,
         summary: needComp
@@ -1543,8 +1597,13 @@ export function analyzeConversation(
               compactionThresholdSamples: latestComp.samples,
             }
           : s0,
-        ...(needCfg
-          ? { localConfigRef: getLocalConfigRef(inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands)) }
+        ...(cfgStale
+          ? {
+              localConfigRef: getLocalConfigRef(
+                inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands),
+                options.forceLocalConfig === true,
+              ),
+            }
           : {}),
       };
     }
@@ -1561,6 +1620,7 @@ export function analyzeConversation(
 
   const { rawSteps, offsets } = parseTranscriptBuffer(buf);
   const etag = `${convId}|${sourceFile}|${stat.mtime}:${stat.size}:${stat.ino}`;
+  const includeCfg = options.includeLocalConfig !== false;
   const snapshot = buildContextSnapshot(rawSteps, {
     conversationId: convId,
     sourceFile,
@@ -1568,7 +1628,8 @@ export function analyzeConversation(
     title: options.title,
     running: options.running,
     project: options.project,
-    includeLocalConfig: options.includeLocalConfig !== false,
+    includeLocalConfig: includeCfg,
+    forceLocalConfig: options.forceLocalConfig === true,
   });
 
   const offsetMap = new Map<number, OffsetEntry>();
@@ -1580,7 +1641,7 @@ export function analyzeConversation(
   for (let i = 0; i < rawSteps.length; i++) {
     const obj = rawSteps[i].obj;
     const stIdx = offsets[i].stepIndex;
-    if (obj.type === 'USER_INPUT' || obj.type === 'CHECKPOINT') {
+    if (obj.type === 'USER_INPUT' || (obj.type === 'CHECKPOINT' && obj.status !== 'ERROR' && !obj.error)) {
       pending = [];
       pIdx = 0;
     } else if (obj.type === 'PLANNER_RESPONSE') {
@@ -1602,6 +1663,7 @@ export function analyzeConversation(
     offsets,
     offsetMap,
     matchedToolByStep,
+    localConfigBuiltAt: includeCfg ? Date.now() : 0,
     snapshot,
   });
 

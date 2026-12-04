@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sidecarDir = resolve(root, 'sidecars/context_panel');
+const isDev = process.argv.includes('--dev');
 
 // Clean legacy dist/ dir & obsolete charts.js inside sidecar folder so assets stay tidy
 rmSync(resolve(sidecarDir, 'dist'), { recursive: true, force: true });
@@ -19,17 +20,17 @@ await Promise.all([
     platform: 'browser',
     target: ['chrome114', 'safari16'],
     jsx: 'automatic',
-    minify: process.env.NODE_ENV !== 'development',
+    minify: !isDev,
     sourcemap: false,
     define: {
-      'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'production'),
+      'process.env.NODE_ENV': JSON.stringify(isDev ? 'development' : 'production'),
     },
   }),
   build({
     entryPoints: [resolve(root, 'src/client/styles/index.css')],
     outfile: resolve(sidecarDir, 'styles.css'),
     bundle: true,
-    minify: process.env.NODE_ENV !== 'development',
+    minify: !isDev,
     sourcemap: false,
   }),
   build({

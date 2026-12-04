@@ -47,6 +47,15 @@
 }
 
 :root[data-theme="dark"] {
+  --ci-bg: var(--background, #181a1f);
+  --ci-card: var(--card, #1e2128);
+  --ci-muted: var(--muted, #262a33);
+  --ci-fg: var(--foreground, #eef1f5);
+  --ci-fg-2: var(--secondary-foreground, #c7cfd9);
+  --ci-fg-muted: var(--muted-foreground, #8e98a6);
+  --ci-border: var(--border, rgba(255, 255, 255, 0.09));
+  --ci-card-border: var(--card-border, rgba(255, 255, 255, 0.12));
+  --ci-error: var(--error, #ef5350);
   --ci-warning: #f59e0b;
   --ci-hover: color-mix(in srgb, var(--ci-fg) 6%, transparent);
   --ci-fill: color-mix(in srgb, var(--ci-fg) 8%, transparent);

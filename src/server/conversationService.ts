@@ -19,16 +19,29 @@ export interface ConvMeta {
 }
 
 const META_TTL_MS = 5000;
-const LIST_TTL_MS = 10000;
+const META_FAIL_BACKOFF_MS = 15_000;
+const META_CACHE_MAX = 500;
+const LIST_TTL_MS = 10_000;
+const MAX_LIST_PAGES = 3;
 
 const metaCache = new Map<string, ConvMeta>();
-const inFlightConv = new Set<string>();
+const inFlightConv = new Map<string, Promise<ConvMeta | null>>();
+const failedMetaAt = new Map<string, number>();
 const topLevelIds = new Set<string>();
 const listState: { fetchedAt: number; inFlight: Promise<void> | null; loaded: boolean } = {
   fetchedAt: 0,
   inFlight: null,
   loaded: false,
 };
+
+function setMetaCache(id: string, meta: ConvMeta): void {
+  metaCache.delete(id);
+  metaCache.set(id, meta);
+  if (metaCache.size > META_CACHE_MAX) {
+    const oldest = metaCache.keys().next().value;
+    if (oldest !== undefined) metaCache.delete(oldest);
+  }
+}
 
 function safeReaddir(path: string): string[] {
   try {
@@ -110,23 +123,59 @@ export async function callConversationService(
   }
 }
 
-export function refreshConversationMeta(convId: string): void {
-  if (!convId || !ID_RE.test(convId) || inFlightConv.has(convId)) return;
-  inFlightConv.add(convId);
-  callConversationService('GetConversation', { conversationId: convId })
+export function refreshConversationMeta(convId: string, force = false): Promise<ConvMeta | null> {
+  if (!convId || !ID_RE.test(convId)) return Promise.resolve(null);
+  const running = inFlightConv.get(convId);
+  if (running) return running;
+  if (!force) {
+    const lastFail = failedMetaAt.get(convId);
+    if (lastFail && Date.now() - lastFail < META_FAIL_BACKOFF_MS) {
+      return Promise.resolve(metaCache.get(convId) || null);
+    }
+  }
+  const req = callConversationService('GetConversation', { conversationId: convId })
     .then((res) => {
       const parsed = parseMeta(res);
       if (parsed) {
+        failedMetaAt.delete(convId);
         const prev = metaCache.get(convId);
-        metaCache.set(convId, {
+        const merged: ConvMeta = {
           ...parsed,
           title: parsed.title || prev?.title || '',
-        });
+        };
+        setMetaCache(convId, merged);
+        return merged;
       }
+      failedMetaAt.set(convId, Date.now());
+      if (failedMetaAt.size > META_CACHE_MAX) {
+        const oldest = failedMetaAt.keys().next().value;
+        if (oldest !== undefined) failedMetaAt.delete(oldest);
+      }
+      return metaCache.get(convId) || null;
     })
     .finally(() => {
       inFlightConv.delete(convId);
     });
+  inFlightConv.set(convId, req);
+  return req;
+}
+
+export async function ensureConversationMeta(convId: string, timeoutMs = 800, force = false): Promise<ConvMeta | null> {
+  if (!convId || !ID_RE.test(convId)) return null;
+  const hit = metaCache.get(convId);
+  if (!force && hit && Date.now() - hit.fetchedAt < META_TTL_MS) return hit;
+  const p = refreshConversationMeta(convId, force);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<ConvMeta | null>((resolve) => {
+        timer = setTimeout(() => resolve(metaCache.get(convId) || null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export function refreshConversationList(force = false): Promise<void> {
@@ -134,26 +183,43 @@ export function refreshConversationList(force = false): Promise<void> {
   if (listState.inFlight) return listState.inFlight;
   if (!force && listState.loaded && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
   if (!force && !listState.loaded && now - listState.fetchedAt < 2000) return Promise.resolve();
-  const req = callConversationService('ListConversations', { pageSize: 100, includeArchived: true })
-    .then((res) => {
-      listState.fetchedAt = Date.now();
-      if (!res || !Array.isArray(res.conversations)) return;
-      listState.loaded = true;
-      topLevelIds.clear();
+  const req = (async () => {
+    let pageToken = '';
+    const seenTokens = new Set<string>();
+    const nextTopLevel = new Set<string>();
+    let gotAnyPage = false;
+
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const body: Record<string, unknown> = { pageSize: 100, includeArchived: true };
+      if (pageToken) body.pageToken = pageToken;
+      const res = await callConversationService('ListConversations', body);
+      if (!res || !Array.isArray(res.conversations)) break;
+      gotAnyPage = true;
       for (const item of res.conversations) {
         const parsed = parseMeta(item);
         if (!parsed) continue;
-        if (!parsed.parentConversationId) topLevelIds.add(parsed.id);
+        if (!parsed.parentConversationId) nextTopLevel.add(parsed.id);
         const prev = metaCache.get(parsed.id);
-        metaCache.set(parsed.id, {
+        setMetaCache(parsed.id, {
           ...parsed,
           title: parsed.title || prev?.title || '',
         });
       }
-    })
-    .finally(() => {
-      listState.inFlight = null;
-    });
+      const nextTok = typeof res.nextPageToken === 'string' ? res.nextPageToken.trim() : '';
+      if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      seenTokens.add(nextTok);
+      pageToken = nextTok;
+    }
+
+    listState.fetchedAt = Date.now();
+    if (gotAnyPage) {
+      listState.loaded = true;
+      topLevelIds.clear();
+      for (const id of nextTopLevel) topLevelIds.add(id);
+    }
+  })().finally(() => {
+    listState.inFlight = null;
+  });
   listState.inFlight = req;
   return req;
 }
@@ -214,7 +280,7 @@ export async function listChildConversations(parentId: string, force = false): P
         ...parsed,
         title: parsed.title || prev?.title || '',
       };
-      metaCache.set(parsed.id, merged);
+      setMetaCache(parsed.id, merged);
       out.push(merged);
     }
   }
@@ -230,7 +296,7 @@ export function getCachedConvMeta(convId: string): ConvMeta | null {
   if (!convId || !ID_RE.test(convId)) return null;
   const hit = metaCache.get(convId) || null;
   if (!hit || Date.now() - hit.fetchedAt >= META_TTL_MS) {
-    refreshConversationMeta(convId);
+    void refreshConversationMeta(convId);
   }
   return hit;
 }

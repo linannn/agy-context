@@ -120,28 +120,50 @@ export function defaultCompactionThreshold(
   return reserveGeometry(window, maxOutputTokens)?.threshold ?? Math.floor(window * COMPACT_THRESHOLD_RATIO);
 }
 
-export function anchoredParts(parts: PartsPart[], target: number): PartsPart[] {
-  if (target <= 0) return parts.map((p) => ({ ...p, value: 0 }));
-  const total = parts.reduce((acc, p) => acc + Math.max(0, p.value), 0);
-  if (total <= 0) return parts.map((p) => ({ ...p, value: 0 }));
-  const scale = target / total;
-  let sum = 0;
-  let maxIdx = 0;
-  const scaled = parts.map((p, idx) => {
-    const val = Math.round(Math.max(0, p.value) * scale);
-    sum += val;
-    if (val > (parts[maxIdx]?.value ?? 0) * scale) maxIdx = idx;
-    return { ...p, raw: p.value, value: val };
-  });
-  const diff = target - sum;
-  if (diff !== 0 && scaled[maxIdx]) {
-    scaled[maxIdx].value = Math.max(0, scaled[maxIdx].value + diff);
+function safeNonNeg(v: number): number {
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
+export function distributeInteger(total: number, weights: readonly number[]): number[] {
+  const n = weights.length;
+  const intTotal = Number.isFinite(total) && total > 0 ? Math.round(total) : 0;
+  if (n === 0 || intTotal <= 0) return new Array<number>(n).fill(0);
+  const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
+  const effective = sumW > 0 ? safeWeights : new Array<number>(n).fill(1);
+  if (sumW <= 0) sumW = n;
+
+  const floors = new Array<number>(n);
+  const remainders: Array<{ idx: number; frac: number }> = new Array(n);
+  let floorSum = 0;
+  for (let i = 0; i < n; i++) {
+    const exact = (intTotal * effective[i]) / sumW;
+    const fl = Math.floor(exact);
+    floors[i] = fl;
+    floorSum += fl;
+    remainders[i] = { idx: i, frac: exact - fl };
   }
-  return scaled;
+  const rem = intTotal - floorSum;
+  remainders.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
+  for (let k = 0; k < rem && k < n; k++) {
+    floors[remainders[k].idx] += 1;
+  }
+  return floors;
+}
+
+export function anchoredParts(parts: PartsPart[], target: number): PartsPart[] {
+  const safeTarget = Number.isFinite(target) && target > 0 ? Math.round(target) : 0;
+  if (safeTarget <= 0) return parts.map((p) => ({ ...p, value: 0 }));
+  const weights = parts.map((p) => safeNonNeg(p.value));
+  const total = weights.reduce((acc, w) => acc + w, 0);
+  if (total <= 0) return parts.map((p) => ({ ...p, value: 0 }));
+  const alloc = distributeInteger(safeTarget, weights);
+  return parts.map((p, idx) => ({ ...p, raw: p.value, value: alloc[idx] }));
 }
 
 export function billedParts(input: {
   current: CategoryBreakdownMap;
+  promptBreakdown?: CategoryBreakdownMap;
   billedInputTokens: number;
   outputTokens: number;
   liveReasoning: number;
@@ -153,6 +175,7 @@ export function billedParts(input: {
 }): Array<{ key: BilledCategory; color: string; value: number }> {
   const {
     current,
+    promptBreakdown,
     billedInputTokens,
     outputTokens,
     liveReasoning,
@@ -163,8 +186,19 @@ export function billedParts(input: {
     genCalls,
   } = input;
 
-  const promptParts = anchoredParts(partsOf(current), Math.max(0, billedInputTokens));
-  const liveContent = liveReasoning + liveAnswers + liveCalls;
+  const safeBilledIn = Math.round(safeNonNeg(billedInputTokens));
+  const safeOut = Math.round(safeNonNeg(outputTokens));
+  const srcParts = partsOf(promptBreakdown ?? current);
+  const srcTotal = srcParts.reduce((acc, p) => acc + safeNonNeg(p.value), 0);
+  const promptParts =
+    srcTotal > 0
+      ? anchoredParts(srcParts, safeBilledIn)
+      : srcParts.map((p) => ({ ...p, value: p.key === 'system' ? safeBilledIn : 0 }));
+
+  const lr = safeNonNeg(liveReasoning);
+  const la = safeNonNeg(liveAnswers);
+  const lc = safeNonNeg(liveCalls);
+  const liveContent = lr + la + lc;
 
   let promptThinking = 0;
   let promptAnswers = 0;
@@ -175,10 +209,7 @@ export function billedParts(input: {
   for (const p of promptParts) {
     if (p.key === 'assistant') {
       if (liveContent > 0) {
-        const nonCall = Math.round((p.value * (liveReasoning + liveAnswers)) / liveContent);
-        promptThinking = Math.round((p.value * liveReasoning) / liveContent);
-        promptAnswers = Math.max(0, nonCall - promptThinking);
-        promptCalls = Math.max(0, p.value - nonCall);
+        [promptThinking, promptAnswers, promptCalls] = distributeInteger(p.value, [lr, la, lc]);
       } else {
         promptAnswers = p.value;
       }
@@ -191,17 +222,16 @@ export function billedParts(input: {
     baseMap[p.key] = p.value;
   }
 
-  const outTotal = Math.max(0, outputTokens);
-  const outThinking = Math.min(Math.max(0, genReasoning), outTotal);
-  const nonThinking = Math.max(0, outTotal - outThinking);
-  const genNonThinking = Math.max(0, genAnswers) + Math.max(0, genCalls);
+  const gr = safeNonNeg(genReasoning);
+  const ga = safeNonNeg(genAnswers);
+  const gc = safeNonNeg(genCalls);
+  const outThinking = Math.min(Math.round(gr), safeOut);
+  const nonThinking = Math.max(0, safeOut - outThinking);
+  const genNonThinking = ga + gc;
   let outAnswers = 0;
   let outCalls = 0;
   if (genNonThinking > 0) {
-    outAnswers = Math.round((nonThinking * Math.max(0, genAnswers)) / genNonThinking);
-    outCalls = Math.max(0, nonThinking - outAnswers);
-  } else if (outThinking > 0) {
-    outAnswers = nonThinking;
+    [outAnswers, outCalls] = distributeInteger(nonThinking, [ga, gc]);
   } else {
     outAnswers = nonThinking;
   }

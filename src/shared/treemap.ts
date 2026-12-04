@@ -80,7 +80,8 @@ export function mapOf(
     const groups = new Map<string, MapBlock & { seq: number }>();
 
     for (const n of view.nodes) {
-      const tok = n.pending ? n.estTokens : n.tokens;
+      if (n.pending) continue;
+      const tok = n.tokens;
       if (n.cat !== cat || tok <= 0) continue;
       if (cat === 'user' || cat === 'assistant' || cat === 'checkpoint') {
         const label =
@@ -127,9 +128,18 @@ export function mapOf(
 }
 
 export function squarify<T extends { tokens: number }>(items: readonly T[], box: MapBox): Laid<T>[] {
-  const sized = items.filter((it) => it.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+  const sized = items.filter((it) => Number.isFinite(it.tokens) && it.tokens > 0).sort((a, b) => b.tokens - a.tokens);
   const total = sized.reduce((acc, it) => acc + it.tokens, 0);
-  if (total <= 0 || box.w <= 0 || box.h <= 0) return [];
+  if (
+    !Number.isFinite(total) ||
+    total <= 0 ||
+    !Number.isFinite(box.w) ||
+    !Number.isFinite(box.h) ||
+    box.w <= 0 ||
+    box.h <= 0
+  ) {
+    return [];
+  }
 
   const scale = (box.w * box.h) / total;
   const entries = sized.map((it) => ({ it, a: it.tokens * scale }));
@@ -154,19 +164,23 @@ export function squarify<T extends { tokens: number }>(items: readonly T[], box:
     if (row.length === 0) return;
     const sum = row.reduce((acc, r) => acc + r.a, 0);
     if (rem.w >= rem.h) {
-      const thick = rem.h > 0 ? sum / rem.h : 0;
+      const thick = rem.h > 0 ? Math.max(0, Math.min(rem.w, sum / rem.h)) : 0;
       let y = rem.y;
+      const yEnd = rem.y + rem.h;
       for (const r of row) {
-        const len = thick > 0 ? r.a / thick : 0;
+        const rawLen = thick > 0 ? r.a / thick : 0;
+        const len = Math.max(0, Math.min(yEnd - y, rawLen));
         out.push({ item: r.it, rect: { x: rem.x, y, w: thick, h: len } });
         y += len;
       }
       rem = { x: rem.x + thick, y: rem.y, w: Math.max(0, rem.w - thick), h: rem.h };
     } else {
-      const thick = rem.w > 0 ? sum / rem.w : 0;
+      const thick = rem.w > 0 ? Math.max(0, Math.min(rem.h, sum / rem.w)) : 0;
       let x = rem.x;
+      const xEnd = rem.x + rem.w;
       for (const r of row) {
-        const len = thick > 0 ? r.a / thick : 0;
+        const rawLen = thick > 0 ? r.a / thick : 0;
+        const len = Math.max(0, Math.min(xEnd - x, rawLen));
         out.push({ item: r.it, rect: { x, y: rem.y, w: len, h: thick } });
         x += len;
       }

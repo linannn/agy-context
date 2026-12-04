@@ -1,9 +1,12 @@
 import { realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { FileOpKind, FileOpRecord } from '../shared/types.ts';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+const IS_DARWIN = process.platform === 'darwin';
+const HOME_IS_UNDER_HOME = homedir().startsWith('/home/');
 
 function linesOf(text: unknown): number {
   if (typeof text !== 'string' || !text) return 0;
@@ -14,16 +17,23 @@ function linesOf(text: unknown): number {
   return text.endsWith('\n') ? n : n + 1;
 }
 
-export function canonicalExistingFileUri(target: string): string | null {
+export function canonicalExistingFileUri(target: string, uriCache?: Map<string, string | null>): string | null {
   if (!target || typeof target !== 'string' || target.length > 4096 || !isAbsolute(target)) return null;
   if (/[\0\\]/.test(target)) return null;
   if (target.split('/').some((seg) => seg === '.' || seg === '..')) return null;
-  try {
-    const real = realpathSync(target);
-    return statSync(real).isFile() ? pathToFileURL(real).href : null;
-  } catch {
+  if (IS_DARWIN && !HOME_IS_UNDER_HOME && (target === '/home' || target.startsWith('/home/') || target === '/net' || target.startsWith('/net/'))) {
     return null;
   }
+  if (uriCache && uriCache.has(target)) return uriCache.get(target)!;
+  let result: string | null = null;
+  try {
+    const real = realpathSync(target);
+    result = statSync(real).isFile() ? pathToFileURL(real).href : null;
+  } catch {
+    result = null;
+  }
+  uriCache?.set(target, result);
+  return result;
 }
 
 function resolveMaybeRelative(p: string, cwd?: string): string {
@@ -42,8 +52,9 @@ export function extractFileOps(input: {
   err: boolean;
   tokens: number;
   inActiveWindow: boolean;
+  uriCache?: Map<string, string | null>;
 }): FileOpRecord[] {
-  const { seq, turn, step, time, toolName, args, err, tokens, inActiveWindow } = input;
+  const { seq, turn, step, time, toolName, args, err, tokens, inActiveWindow, uriCache } = input;
   const out: FileOpRecord[] = [];
 
   const pushOp = (
@@ -63,7 +74,7 @@ export function extractFileOps(input: {
       tool: toolName,
       path: clean,
       name: basename(clean) || clean,
-      uri: canonicalExistingFileUri(clean),
+      uri: effKind === 'search' ? null : canonicalExistingFileUri(clean, uriCache),
       added: opts.added || 0,
       removed: opts.removed || 0,
       readRange: opts.readRange,
@@ -90,8 +101,15 @@ export function extractFileOps(input: {
 
   if (toolName === 'edit_file') {
     const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || '');
-    const added = linesOf(args.Replacement);
-    const removed = linesOf(args.Target);
+    let added = linesOf(args.Replacement);
+    let removed = linesOf(args.Target);
+    if (Array.isArray(args.Edits)) {
+      for (const e of args.Edits as Array<{ Target?: unknown; Replacement?: unknown }>) {
+        if (!e || typeof e !== 'object') continue;
+        added += linesOf(e.Replacement);
+        removed += linesOf(e.Target);
+      }
+    }
     pushOp(fPath, 'write', { added, removed });
     return out;
   }
@@ -154,6 +172,24 @@ export function extractFileOps(input: {
             ? s.ranges.map((r) => (Array.isArray(r) && r.length >= 2 ? `L${r[0]}-L${r[1]}` : '')).filter(Boolean).join(',')
             : undefined;
           items.push({ path: resolveMaybeRelative(s.path, cwd), detail: rangeStr });
+        }
+      }
+    }
+    if (Array.isArray(args.lineRanges)) {
+      for (const spec of args.lineRanges) {
+        if (typeof spec !== 'string') continue;
+        const m = /^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/.exec(spec.trim());
+        if (m) {
+          const rangeStr = m[2]
+            .split(',')
+            .map((seg) => {
+              const [a, b] = seg.split('-');
+              return b ? `L${a}-L${b}` : `L${a}`;
+            })
+            .join(',');
+          items.push({ path: resolveMaybeRelative(m[1], cwd), detail: rangeStr });
+        } else if (spec.trim()) {
+          items.push({ path: resolveMaybeRelative(spec.trim(), cwd) });
         }
       }
     }

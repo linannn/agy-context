@@ -3,7 +3,7 @@
   "name": "agy-context",
   "displayName": "Agy Context",
   "version": "1.1.0",
-  "description": "Live context window observatory for Google Antigravity: 200-cell token grid, ECharts evolution timeline, treemap hotspots, workspace Rules inspector, multi-agent fleet & cross-session insights.",
+  "description": "Live context window observatory for Google Antigravity: 100-cell token grid, ECharts evolution timeline, treemap hotspots, workspace Rules inspector, multi-agent fleet & cross-session insights.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Agy Context to inspect my current session token usage and cache hit rate",

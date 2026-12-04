@@ -41,11 +41,13 @@ function makeBrief(text: string): { brief: string; expandable: boolean } {
 export function FleetView(props: {
   fleet: FleetSnapshot | null;
   loading: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   locale: Locale;
   onInspectSession: (convId: string) => void;
   onToast: (msg: string) => void;
 }) {
-  const { fleet, loading, locale, onInspectSession, onToast } = props;
+  const { fleet, loading, error, onRetry, locale, onInspectSession, onToast } = props;
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
@@ -232,7 +234,20 @@ export function FleetView(props: {
     return (
       <div className="lc-pulse">
         <Card title={t('fleet.title')} icon={<IconNetwork />}>
-          <div className="lc-empty">{t('fleet.empty')}</div>
+          {error ? (
+            <div className="ci-alert danger" role="alert">
+              <span className="ci-alert-text">多代理数据加载失败：{error}</span>
+              {onRetry ? (
+                <div className="ci-alert-actions">
+                  <button type="button" className="ci-ghost-btn" onClick={onRetry}>
+                    重试
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <div className="lc-empty">{t('fleet.empty')}</div>
+          )}
         </Card>
       </div>
     );
@@ -240,6 +255,19 @@ export function FleetView(props: {
 
   return (
     <div className="lc-pulse">
+      {error ? (
+        <div className="ci-alert danger" role="alert">
+          <span className="ci-alert-text">刷新失败（当前展示上次结果）：{error}</span>
+          {onRetry ? (
+            <div className="ci-alert-actions">
+              <button type="button" className="ci-ghost-btn" onClick={onRetry}>
+                重试
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {/* Compact Header */}
       <header className="lc-pulse-header">
         <div>

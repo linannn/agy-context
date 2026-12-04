@@ -206,7 +206,10 @@ export function extractCommandRecords(input: {
     const exitMatch = /Command exited with code (\d+)/.exec(output) || /exit status (\d+)/i.exec(error || output);
     const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
     const isErr = status === 'ERROR' || Boolean(error) || (exitCode !== undefined && exitCode !== 0);
-    const killed = /killed by signal|terminated/i.test(output + error);
+    const killed =
+      (isErr || status !== 'DONE') &&
+      (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${output}\n${error}`) ||
+        /\bterminated\b/i.test(error));
     const cmdStatus: CommandStatus = killed
       ? 'killed'
       : isErr
@@ -235,8 +238,8 @@ export function extractCommandRecords(input: {
         lineCount: lineCountOf(cmd),
         tokens,
         chars,
-        truncated: /truncated/i.test(output),
-        hasStderr: /stderr|error:/i.test(output) || Boolean(error),
+        truncated: /\[\s*truncated|output truncated|truncated at \d+/i.test(output),
+        hasStderr: /(?:^|\n)\s*(?:stderr:|error:)/i.test(output) || Boolean(error),
         inActiveWindow,
       },
     ];
@@ -244,7 +247,9 @@ export function extractCommandRecords(input: {
 
   if (toolName === 'mcp_agy-fast_fast_run_checks' && Array.isArray(args.commands)) {
     const list = args.commands as Array<{ command?: string; name?: string; cwd?: string }>;
-    const perTok = list.length > 0 ? Math.round(tokens / list.length) : tokens;
+    const validCount = Math.max(1, list.filter((it) => typeof it?.command === 'string' && it.command.trim()).length);
+    const perTok = Math.round(tokens / validCount);
+    const perDur = Math.round(durationMs / validCount);
     const out: CommandRecord[] = [];
     for (const item of list) {
       const cmd = typeof item?.command === 'string' ? item.command.trim() : '';
@@ -263,13 +268,13 @@ export function extractCommandRecords(input: {
         cwd: typeof item.cwd === 'string' ? item.cwd : typeof args.cwd === 'string' ? args.cwd : undefined,
         status: isErr ? 'failed' : 'completed',
         exitCode: isErr ? 1 : 0,
-        durationMs,
+        durationMs: perDur,
         background: false,
         bypassSandbox: false,
         lineCount: lineCountOf(cmd),
         tokens: perTok,
-        chars: Math.round(chars / Math.max(1, list.length)),
-        truncated: /truncated/i.test(output),
+        chars: Math.round(chars / validCount),
+        truncated: /\[\s*truncated|output truncated|truncated at \d+/i.test(output),
         hasStderr: isErr,
         inActiveWindow,
       });

@@ -13,7 +13,7 @@ import type {
   InsightsSnapshot,
   InsightsTallyRow,
 } from '../shared/types.ts';
-import { billedParts, RING_ORDER } from '../shared/categories.ts';
+import { distributeInteger, RING_ORDER } from '../shared/categories.ts';
 import { toLocalDateKey } from '../shared/format.ts';
 import { getAllCachedConvMeta } from './conversationService.ts';
 import {
@@ -26,11 +26,39 @@ import {
   registerProjectName,
   resolveProjectDisplay,
 } from './transcript.ts';
+import { isUnsafeObjectKey } from './transcriptIO.ts';
 
-interface IndexedDayData {
+const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+interface IndexedHourData {
   billedTokens: number;
+  /** LLM request count in this hour (preserved field name for chart compatibility). */
   turns: number;
   toolCalls: number;
+}
+
+interface IndexedModelStats {
+  shortName: string;
+  tokens: number;
+  outputTokens: number;
+  llmMs: number;
+  calls: number;
+}
+
+interface IndexedDayData extends IndexedHourData {
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  userTurns: number;
+  llmCalls: number;
+  compactions: number;
+  activeMs: number;
+  llmMs: number;
+  toolBusyMs: number;
+  overheadMs: number;
+  idleCarvedMs: number;
+  billedSlices: Record<BilledCategory, number>;
+  models?: Record<string, IndexedModelStats>;
 }
 
 interface IndexedSessionSummary {
@@ -65,22 +93,23 @@ interface IndexedSessionSummary {
   firstSnippet: string;
   workspaceRoot?: string;
   daily: Record<string, IndexedDayData>;
-  hourly?: Record<string, IndexedDayData>;
+  hourly?: Record<string, IndexedHourData>;
   skills: Record<string, number>;
   skillTokens?: Record<string, number>;
   tools: Record<string, number>;
   toolTokens?: Record<string, number>;
   cmds: Record<string, number>;
   cmdDurationMs?: Record<string, number>;
-  models?: Record<string, { shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }>;
+  models?: Record<string, IndexedModelStats>;
 }
 
 interface DiskCachePayload {
-  version: 3;
+  version: 4;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
 const MAX_CORPUS_SESSIONS = 250;
+const INDEX_MAP_MAX = MAX_CORPUS_SESSIONS * 2;
 const SLICE_BATCH = 2;
 
 const indexMap = new Map<string, IndexedSessionSummary>();
@@ -92,15 +121,290 @@ const backfillState = {
   loadedDisk: false,
 };
 
+function emptyBilledSlices(): Record<BilledCategory, number> {
+  return {
+    system: 0,
+    checkpoint: 0,
+    user: 0,
+    inject: 0,
+    skill: 0,
+    toolCalls: 0,
+    thinking: 0,
+    answers: 0,
+  };
+}
+
+function emptyDayData(): IndexedDayData {
+  return {
+    billedTokens: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    turns: 0,
+    userTurns: 0,
+    toolCalls: 0,
+    llmCalls: 0,
+    compactions: 0,
+    activeMs: 0,
+    llmMs: 0,
+    toolBusyMs: 0,
+    overheadMs: 0,
+    idleCarvedMs: 0,
+    billedSlices: emptyBilledSlices(),
+    models: Object.create(null) as Record<string, IndexedModelStats>,
+  };
+}
+
+function ownNum(rec: Record<string, number> | undefined, key: string): number {
+  if (!rec || !Object.prototype.hasOwnProperty.call(rec, key)) return 0;
+  const v = Number(rec[key]);
+  return Number.isFinite(v) ? v : 0;
+}
+
+function sanitizeNumMap(raw: unknown): Record<string, number> {
+  const out = Object.create(null) as Record<string, number>;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (isUnsafeObjectKey(k)) continue;
+    const n = Number(v);
+    if (Number.isFinite(n)) out[k] = n;
+  }
+  return out;
+}
+
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+const BREAKDOWN_KEYS: readonly (keyof CategoryBreakdownMap)[] = [
+  'system',
+  'checkpoint',
+  'user',
+  'inject',
+  'skill',
+  'assistant',
+  'tool',
+];
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function sanitizeModelsMap(raw: unknown): Record<string, IndexedModelStats> | null {
+  if (!isPlainObj(raw)) return null;
+  const out = Object.create(null) as Record<string, IndexedModelStats>;
+  for (const [k, v] of Object.entries(raw)) {
+    if (isUnsafeObjectKey(k)) continue;
+    if (!isPlainObj(v)) return null;
+    if (
+      typeof v.shortName !== 'string' ||
+      !isFiniteNum(v.tokens) ||
+      !isFiniteNum(v.outputTokens) ||
+      !isFiniteNum(v.llmMs) ||
+      !isFiniteNum(v.calls)
+    ) {
+      return null;
+    }
+    out[k] = {
+      shortName: v.shortName,
+      tokens: v.tokens,
+      outputTokens: v.outputTokens,
+      llmMs: v.llmMs,
+      calls: v.calls,
+    };
+  }
+  return out;
+}
+
+function sanitizeBilledSlices(raw: unknown): Record<BilledCategory, number> | null {
+  if (!isPlainObj(raw)) return null;
+  const out = emptyBilledSlices();
+  for (const key of RING_ORDER) {
+    const val = raw[key];
+    if (!isFiniteNum(val)) return null;
+    out[key] = val;
+  }
+  return out;
+}
+
+function sanitizeBreakdown(raw: unknown): CategoryBreakdownMap | null {
+  if (!isPlainObj(raw)) return null;
+  const out = {} as CategoryBreakdownMap;
+  for (const key of BREAKDOWN_KEYS) {
+    const val = raw[key];
+    if (!isFiniteNum(val)) return null;
+    out[key] = val;
+  }
+  return out;
+}
+
+function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSessionSummary | null {
+  if (!isPlainObj(raw)) return null;
+  if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
+  if (
+    !isFiniteNum(raw.mtime) ||
+    !isFiniteNum(raw.size) ||
+    !isFiniteNum(raw.createdAt) ||
+    !isFiniteNum(raw.updatedAt) ||
+    !isFiniteNum(raw.turns) ||
+    !isFiniteNum(raw.steps) ||
+    !isFiniteNum(raw.billedTokens) ||
+    !isFiniteNum(raw.inputTokens) ||
+    !isFiniteNum(raw.cacheReadTokens) ||
+    !isFiniteNum(raw.outputTokens) ||
+    !isFiniteNum(raw.currentPromptTokens) ||
+    !isFiniteNum(raw.contextWindow) ||
+    !isFiniteNum(raw.cacheHitRate) ||
+    !isFiniteNum(raw.compactions) ||
+    !isFiniteNum(raw.activeMs) ||
+    !isFiniteNum(raw.llmMs) ||
+    !isFiniteNum(raw.toolBusyMs) ||
+    !isFiniteNum(raw.overheadMs) ||
+    !isFiniteNum(raw.idleCarvedMs) ||
+    !isFiniteNum(raw.wallMs) ||
+    !isFiniteNum(raw.llmCalls) ||
+    !isFiniteNum(raw.toolCalls)
+  ) {
+    return null;
+  }
+  if (
+    typeof raw.model !== 'string' ||
+    typeof raw.shortModel !== 'string' ||
+    typeof raw.lastUser !== 'string' ||
+    typeof raw.firstSnippet !== 'string'
+  ) {
+    return null;
+  }
+  if (raw.workspaceRoot !== undefined && typeof raw.workspaceRoot !== 'string') return null;
+
+  const breakdown = sanitizeBreakdown(raw.breakdown);
+  const billedSlices = sanitizeBilledSlices(raw.billedSlices);
+  if (!breakdown || !billedSlices) return null;
+  if (!isPlainObj(raw.daily) || !isPlainObj(raw.skills) || !isPlainObj(raw.tools) || !isPlainObj(raw.cmds)) {
+    return null;
+  }
+
+  const daily = Object.create(null) as Record<string, IndexedDayData>;
+  for (const [day, d] of Object.entries(raw.daily)) {
+    if (!DATE_KEY_RE.test(day) || !isPlainObj(d)) return null;
+    if (
+      !isFiniteNum(d.billedTokens) ||
+      !isFiniteNum(d.inputTokens) ||
+      !isFiniteNum(d.cacheReadTokens) ||
+      !isFiniteNum(d.outputTokens) ||
+      !isFiniteNum(d.turns) ||
+      !isFiniteNum(d.userTurns) ||
+      !isFiniteNum(d.toolCalls) ||
+      !isFiniteNum(d.llmCalls) ||
+      !isFiniteNum(d.compactions) ||
+      !isFiniteNum(d.activeMs) ||
+      !isFiniteNum(d.llmMs) ||
+      !isFiniteNum(d.toolBusyMs) ||
+      !isFiniteNum(d.overheadMs) ||
+      !isFiniteNum(d.idleCarvedMs)
+    ) {
+      return null;
+    }
+    const daySlices = sanitizeBilledSlices(d.billedSlices);
+    if (!daySlices) return null;
+    let dayModels: Record<string, IndexedModelStats> | undefined;
+    if (d.models !== undefined) {
+      const m = sanitizeModelsMap(d.models);
+      if (!m) return null;
+      dayModels = m;
+    }
+    daily[day] = {
+      billedTokens: d.billedTokens,
+      inputTokens: d.inputTokens,
+      cacheReadTokens: d.cacheReadTokens,
+      outputTokens: d.outputTokens,
+      turns: d.turns,
+      userTurns: d.userTurns,
+      toolCalls: d.toolCalls,
+      llmCalls: d.llmCalls,
+      compactions: d.compactions,
+      activeMs: d.activeMs,
+      llmMs: d.llmMs,
+      toolBusyMs: d.toolBusyMs,
+      overheadMs: d.overheadMs,
+      idleCarvedMs: d.idleCarvedMs,
+      billedSlices: daySlices,
+      ...(dayModels ? { models: dayModels } : {}),
+    };
+  }
+
+  let hourly: Record<string, IndexedHourData> | undefined;
+  if (raw.hourly !== undefined) {
+    if (!isPlainObj(raw.hourly)) return null;
+    hourly = Object.create(null) as Record<string, IndexedHourData>;
+    for (const [hr, h] of Object.entries(raw.hourly)) {
+      if (isUnsafeObjectKey(hr) || !isPlainObj(h)) return null;
+      if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
+      hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
+    }
+  }
+
+  let models: Record<string, IndexedModelStats> | undefined;
+  if (raw.models !== undefined) {
+    const m = sanitizeModelsMap(raw.models);
+    if (!m) return null;
+    models = m;
+  }
+
+  return {
+    id: raw.id,
+    mtime: raw.mtime,
+    size: raw.size,
+    createdAt: raw.createdAt,
+    updatedAt: raw.updatedAt,
+    model: raw.model,
+    shortModel: raw.shortModel,
+    turns: raw.turns,
+    steps: raw.steps,
+    billedTokens: raw.billedTokens,
+    inputTokens: raw.inputTokens,
+    cacheReadTokens: raw.cacheReadTokens,
+    outputTokens: raw.outputTokens,
+    currentPromptTokens: raw.currentPromptTokens,
+    contextWindow: raw.contextWindow,
+    cacheHitRate: raw.cacheHitRate,
+    compactions: raw.compactions,
+    activeMs: raw.activeMs,
+    llmMs: raw.llmMs,
+    toolBusyMs: raw.toolBusyMs,
+    overheadMs: raw.overheadMs,
+    idleCarvedMs: raw.idleCarvedMs,
+    wallMs: raw.wallMs,
+    llmCalls: raw.llmCalls,
+    toolCalls: raw.toolCalls,
+    breakdown,
+    billedSlices,
+    lastUser: raw.lastUser,
+    firstSnippet: raw.firstSnippet,
+    workspaceRoot: raw.workspaceRoot,
+    daily,
+    ...(hourly ? { hourly } : {}),
+    skills: sanitizeNumMap(raw.skills),
+    skillTokens: sanitizeNumMap(raw.skillTokens),
+    tools: sanitizeNumMap(raw.tools),
+    toolTokens: sanitizeNumMap(raw.toolTokens),
+    cmds: sanitizeNumMap(raw.cmds),
+    cmdDurationMs: sanitizeNumMap(raw.cmdDurationMs),
+    ...(models ? { models } : {}),
+  };
+}
+
 function cacheFilePath(): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(tmpdir(), 'agy-context');
-  return join(dir, 'insights-cache.v3.json');
+  return join(dir, 'insights-cache.v4.json');
 }
 
 function toLocalHourKey(ts: number): string {
+  const dateKey = toLocalDateKey(ts);
+  if (!dateKey) return '';
   const d = new Date(ts);
   const h = String(d.getHours()).padStart(2, '0');
-  return `${toLocalDateKey(ts)} ${h}`;
+  return `${dateKey} ${h}`;
 }
 
 function weekStartOf(dayStr: string): string {
@@ -118,9 +422,11 @@ function loadDiskCacheOnce(): void {
   try {
     if (!existsSync(p)) return;
     const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 3 && parsed.sessions && typeof parsed.sessions === 'object') {
+    if (parsed?.version === 4 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
-        if (entry && typeof entry.mtime === 'number') indexMap.set(id, entry);
+        if (isUnsafeObjectKey(id)) continue;
+        const clean = sanitizeLoadedSession(id, entry);
+        if (clean) indexMap.set(id, clean);
       }
     }
   } catch {
@@ -129,26 +435,31 @@ function loadDiskCacheOnce(): void {
 }
 
 let diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingSavePath: string | null = null;
 let diskWriteInFlight = false;
-let diskWritePending = false;
+let diskWritePendingPath: string | null = null;
+let backfillTimer: ReturnType<typeof setTimeout> | null = null;
+let backfillGen = 0;
 
-function flushDiskCache(): void {
+function flushDiskCache(targetPath?: string): void {
+  const p = targetPath || cacheFilePath();
   if (diskWriteInFlight) {
-    diskWritePending = true;
+    diskWritePendingPath = p;
     return;
   }
   diskWriteInFlight = true;
-  diskWritePending = false;
-  const p = cacheFilePath();
+  diskWritePendingPath = null;
   const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
   try {
     mkdirSync(dirname(p), { recursive: true });
-    const sessions: Record<string, IndexedSessionSummary> = {};
+    const sessions = Object.create(null) as Record<string, IndexedSessionSummary>;
     const entries = [...indexMap.entries()]
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
       .slice(0, MAX_CORPUS_SESSIONS);
-    for (const [k, v] of entries) sessions[k] = v;
-    const payload = JSON.stringify({ version: 3, sessions });
+    for (const [k, v] of entries) {
+      if (!isUnsafeObjectKey(k)) sessions[k] = v;
+    }
+    const payload = JSON.stringify({ version: 4, sessions });
     void writeFile(tmp, payload, 'utf-8')
       .then(() => rename(tmp, p))
       .catch(() => {
@@ -156,7 +467,9 @@ function flushDiskCache(): void {
       })
       .finally(() => {
         diskWriteInFlight = false;
-        if (diskWritePending) flushDiskCache();
+        const nextPath = diskWritePendingPath;
+        diskWritePendingPath = null;
+        if (nextPath) flushDiskCache(nextPath);
       });
   } catch {
     diskWriteInFlight = false;
@@ -164,82 +477,225 @@ function flushDiskCache(): void {
 }
 
 function saveDiskCache(): void {
+  // Capture target cache path synchronously so tests restoring env vars cannot redirect a delayed write onto host cache
+  pendingSavePath = cacheFilePath();
   if (diskSaveTimer) return;
   diskSaveTimer = setTimeout(() => {
+    const p = pendingSavePath || cacheFilePath();
     diskSaveTimer = null;
-    flushDiskCache();
+    pendingSavePath = null;
+    flushDiskCache(p);
   }, 50);
   diskSaveTimer.unref?.();
 }
 
-function indexSingleSession(appData: string, id: string, mtime: number, size: number): IndexedSessionSummary | null {
+export function resetInsightsStateForTests(): void {
+  backfillGen++;
+  if (backfillTimer) {
+    clearTimeout(backfillTimer);
+    backfillTimer = null;
+  }
+  if (diskSaveTimer) {
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  pendingSavePath = null;
+  diskWritePendingPath = null;
+  indexMap.clear();
+  backfillState.total = 0;
+  backfillState.indexed = 0;
+  backfillState.running = false;
+  backfillState.lastUpdated = 0;
+  backfillState.loadedDisk = false;
+}
+
+function setIndexMapEntry(id: string, summary: IndexedSessionSummary): void {
+  indexMap.delete(id);
+  indexMap.set(id, summary);
+  if (indexMap.size > INDEX_MAP_MAX) {
+    let oldestKey: string | undefined;
+    let oldestTs = Infinity;
+    for (const [k, v] of indexMap.entries()) {
+      if (v.updatedAt < oldestTs) {
+        oldestTs = v.updatedAt;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey !== undefined) indexMap.delete(oldestKey);
+  }
+}
+
+function indexSingleSession(
+  appData: string,
+  id: string,
+  mtime: number,
+  size: number,
+  force = false,
+): IndexedSessionSummary | null {
   const existing = indexMap.get(id);
-  if (existing && existing.mtime === mtime && existing.size === size) {
+  if (!force && existing && existing.mtime === mtime && existing.size === size) {
     return existing;
   }
 
   const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
   if (!snap) return null;
 
-  const daily: Record<string, IndexedDayData> = {};
-  const hourly: Record<string, IndexedDayData> = {};
+  const daily = Object.create(null) as Record<string, IndexedDayData>;
+  const hourly = Object.create(null) as Record<string, IndexedHourData>;
+  const getDay = (day: string): IndexedDayData => {
+    if (!Object.prototype.hasOwnProperty.call(daily, day)) {
+      daily[day] = emptyDayData();
+    }
+    return daily[day];
+  };
+  const getHour = (hr: string): IndexedHourData => {
+    if (!Object.prototype.hasOwnProperty.call(hourly, hr)) {
+      hourly[hr] = { billedTokens: 0, turns: 0, toolCalls: 0 };
+    }
+    return hourly[hr];
+  };
+
+  const nodeBySeq = new Map(snap.nodes.map((n) => [n.seq, n]));
+  const liveAnsW = Math.max(0, snap.summary.liveAnswerTokens || 0);
+  const liveCallW = Math.max(0, snap.summary.liveCallTokens || 0);
+  const sessionSlices = emptyBilledSlices();
+
   for (const r of snap.requests) {
     const ts = r.time || mtime;
-    const day = toLocalDateKey(ts);
-    const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
-    cur.billedTokens += r.total + r.outputTokens;
+    const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
+    if (!day) continue;
+    const cur = getDay(day);
+    const reqBilled = r.total + r.outputTokens;
+    cur.billedTokens += reqBilled;
+    cur.inputTokens += r.inputTokens;
+    cur.cacheReadTokens += r.cacheReadTokens;
+    cur.outputTokens += r.outputTokens;
     cur.turns += 1;
-    daily[day] = cur;
+    cur.llmCalls += 1;
+    cur.activeMs += r.activeMs;
+    cur.llmMs += r.llmMs;
+    cur.toolBusyMs += r.toolBusyMs;
+    cur.overheadMs += r.overheadMs;
+
+    // Exact per-request 8-slice attribution (conserves r.total + r.outputTokens with zero last-frame drift)
+    let pAns = r.assistant;
+    let pCall = 0;
+    if (r.assistant > 0 && liveAnsW + liveCallW > 0) {
+      [pAns, pCall] = distributeInteger(r.assistant, [liveAnsW, liveCallW]);
+    }
+    const rNode = nodeBySeq.get(r.seq);
+    const rThinkW = Math.max(0, rNode?.reasoningTokens || 0);
+    const rAnsW = Math.max(0, rNode?.answerTokens || 0);
+    const rCallW = Math.max(0, rNode?.callTokens || 0);
+    let outThink = 0;
+    let outAns = r.outputTokens;
+    let outCall = 0;
+    if (r.outputTokens > 0 && rThinkW + rAnsW + rCallW > 0) {
+      [outThink, outAns, outCall] = distributeInteger(r.outputTokens, [rThinkW, rAnsW, rCallW]);
+    }
+
+    const addSlices: Record<BilledCategory, number> = {
+      system: r.system,
+      checkpoint: r.checkpoint,
+      user: r.user,
+      inject: r.inject,
+      skill: r.skill,
+      toolCalls: r.tool + pCall + outCall,
+      thinking: outThink,
+      answers: pAns + outAns,
+    };
+    for (const key of RING_ORDER) {
+      cur.billedSlices[key] += addSlices[key];
+      sessionSlices[key] += addSlices[key];
+    }
+
+    const mKey = r.model || 'unknown';
+    if (!isUnsafeObjectKey(mKey)) {
+      if (!cur.models) cur.models = Object.create(null) as Record<string, IndexedModelStats>;
+      const dm = Object.prototype.hasOwnProperty.call(cur.models, mKey)
+        ? cur.models[mKey]
+        : { shortName: r.shortModel || mKey, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
+      dm.tokens += reqBilled;
+      dm.outputTokens += r.outputTokens;
+      dm.llmMs += r.llmMs;
+      dm.calls += 1;
+      cur.models[mKey] = dm;
+    }
 
     const hr = toLocalHourKey(ts);
-    const hCur = hourly[hr] || { billedTokens: 0, turns: 0, toolCalls: 0 };
-    hCur.billedTokens += r.total + r.outputTokens;
-    hCur.turns += 1;
-    hourly[hr] = hCur;
+    if (hr) {
+      const hCur = getHour(hr);
+      hCur.billedTokens += reqBilled;
+      hCur.turns += 1;
+    }
   }
   for (const n of snap.nodes) {
-    if (n.type !== 'GENERIC') continue;
     const ts = n.time || mtime;
-    const day = toLocalDateKey(ts);
-    const cur = daily[day] || { billedTokens: 0, turns: 0, toolCalls: 0 };
-    cur.toolCalls += 1;
-    daily[day] = cur;
-
-    const hr = toLocalHourKey(ts);
-    const hCur = hourly[hr] || { billedTokens: 0, turns: 0, toolCalls: 0 };
-    hCur.toolCalls += 1;
-    hourly[hr] = hCur;
+    const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
+    if (!day) continue;
+    if (n.type === 'USER_INPUT') {
+      getDay(day).userTurns += 1;
+    } else if (n.type === 'GENERIC') {
+      getDay(day).toolCalls += 1;
+      const hr = toLocalHourKey(ts);
+      if (hr) getHour(hr).toolCalls += 1;
+    }
   }
-  if (Object.keys(daily).length === 0) {
-    daily[toLocalDateKey(mtime)] = { billedTokens: 0, turns: 0, toolCalls: 0 };
+  for (const cp of snap.checkpoints) {
+    const ts = cp.time || mtime;
+    const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
+    if (day) getDay(day).compactions += 1;
   }
 
-  const skills: Record<string, number> = {};
-  const skillTokens: Record<string, number> = {};
+  const activeDayKeys = Object.keys(daily);
+  if (activeDayKeys.length === 0) {
+    const fallbackDay = toLocalDateKey(mtime);
+    if (fallbackDay) getDay(fallbackDay);
+  } else if (snap.timing.idleCarvedMs > 0) {
+    const idleAlloc = distributeInteger(
+      snap.timing.idleCarvedMs,
+      activeDayKeys.map((dk) => Math.max(1, daily[dk].llmCalls)),
+    );
+    for (let i = 0; i < activeDayKeys.length; i++) {
+      daily[activeDayKeys[i]].idleCarvedMs += idleAlloc[i];
+    }
+  }
+
+  const skills = Object.create(null) as Record<string, number>;
+  const skillTokens = Object.create(null) as Record<string, number>;
   for (const s of snap.skillTally) {
+    if (isUnsafeObjectKey(s.name)) continue;
     skills[s.name] = s.count;
     if (s.tokens > 0) skillTokens[s.name] = s.tokens;
   }
-  const tools: Record<string, number> = {};
-  const toolTokens: Record<string, number> = {};
+  const tools = Object.create(null) as Record<string, number>;
+  const toolTokens = Object.create(null) as Record<string, number>;
   for (const t of snap.toolTally) {
+    if (isUnsafeObjectKey(t.name)) continue;
     tools[t.name] = t.count;
     if (t.tokens > 0) toolTokens[t.name] = t.tokens;
   }
-  const cmds: Record<string, number> = {};
+  const cmds = Object.create(null) as Record<string, number>;
   for (const c of snap.commandTally) {
+    if (isUnsafeObjectKey(c.name)) continue;
     cmds[c.name] = c.count;
   }
-  const cmdDurationMs: Record<string, number> = {};
+  const cmdDurationMs = Object.create(null) as Record<string, number>;
   for (const c of snap.commands) {
-    if (c.durationMs > 0) {
-      cmdDurationMs[c.program] = (cmdDurationMs[c.program] || 0) + c.durationMs;
+    if (c.durationMs > 0 && !isUnsafeObjectKey(c.program)) {
+      cmdDurationMs[c.program] = ownNum(cmdDurationMs, c.program) + c.durationMs;
     }
   }
-  const models: Record<string, { shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }> = {};
+  const models = Object.create(null) as Record<
+    string,
+    { shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }
+  >;
   for (const r of snap.requests) {
     const key = r.model || 'unknown';
-    const cur = models[key] || { shortName: r.shortModel || key, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
+    if (isUnsafeObjectKey(key)) continue;
+    const cur = Object.prototype.hasOwnProperty.call(models, key)
+      ? models[key]
+      : { shortName: r.shortModel || key, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
     cur.tokens += r.total + r.outputTokens;
     cur.outputTokens += r.outputTokens;
     cur.llmMs += r.llmMs;
@@ -247,19 +703,7 @@ function indexSingleSession(appData: string, id: string, mtime: number, size: nu
     models[key] = cur;
   }
 
-  const slicesArr = billedParts({
-    current: snap.current,
-    billedInputTokens: snap.summary.sessionTotalPromptTokens,
-    outputTokens: snap.summary.totalOutputTokens,
-    liveReasoning: snap.summary.liveReasoning,
-    liveAnswers: snap.summary.liveAnswerTokens,
-    liveCalls: snap.summary.liveCallTokens,
-    genReasoning: snap.summary.generatedReasoning,
-    genAnswers: snap.summary.generatedAnswerTokens,
-    genCalls: snap.summary.generatedCallTokens,
-  });
-  const billedSlices = {} as Record<BilledCategory, number>;
-  for (const s of slicesArr) billedSlices[s.key] = s.value;
+  const billedSlices = sessionSlices;
 
   const lastUserNode = [...snap.nodes].reverse().find((n) => n.cat === 'user' && n.preview);
   const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
@@ -306,52 +750,74 @@ function indexSingleSession(appData: string, id: string, mtime: number, size: nu
     cmdDurationMs,
     models,
   };
-  indexMap.set(id, summary);
+  setIndexMapEntry(id, summary);
   return summary;
 }
 
-export function triggerInsightsBackfill(appDataDirs: readonly string[], force = false): void {
+export function triggerInsightsBackfill(
+  appDataDirs: readonly string[],
+  force = false,
+  skipIds?: ReadonlySet<string>,
+): void {
   loadDiskCacheOnce();
   if (backfillState.running) return;
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
 
   const stale = discovered.filter((d) => {
+    if (skipIds?.has(d.id)) return false;
     if (force) return true;
     const hit = indexMap.get(d.id);
     return !hit || hit.mtime !== d.mtime || hit.size !== d.size;
   });
 
   if (stale.length === 0) {
-    backfillState.indexed = discovered.length;
+    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
     backfillState.lastUpdated = Date.now();
     return;
   }
 
   backfillState.running = true;
+  const myGen = ++backfillGen;
+  if (backfillTimer) {
+    clearTimeout(backfillTimer);
+    backfillTimer = null;
+  }
   let cursor = 0;
 
   const step = () => {
-    const end = Math.min(cursor + SLICE_BATCH, stale.length);
-    for (let i = cursor; i < end; i++) {
-      const item = stale[i];
-      indexSingleSession(item.appData, item.id, item.mtime, item.size);
-    }
-    cursor = end;
-    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
-    backfillState.lastUpdated = Date.now();
+    backfillTimer = null;
+    if (myGen !== backfillGen) return;
+    try {
+      const end = Math.min(cursor + SLICE_BATCH, stale.length);
+      for (let i = cursor; i < end; i++) {
+        if (myGen !== backfillGen) return;
+        const item = stale[i];
+        try {
+          indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+        } catch {
+          // skip corrupt session instead of wedging backfill
+        }
+      }
+      if (myGen !== backfillGen) return;
+      cursor = end;
+      backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+      backfillState.lastUpdated = Date.now();
 
-    if (cursor < stale.length) {
-      const next = setTimeout(step, 30);
-      next.unref?.();
-    } else {
-      backfillState.running = false;
-      saveDiskCache();
+      if (cursor < stale.length) {
+        backfillTimer = setTimeout(step, 30);
+        backfillTimer.unref?.();
+      } else {
+        backfillState.running = false;
+        saveDiskCache();
+      }
+    } catch {
+      if (myGen === backfillGen) backfillState.running = false;
     }
   };
 
-  const first = setTimeout(step, 30);
-  first.unref?.();
+  backfillTimer = setTimeout(step, 30);
+  backfillTimer.unref?.();
 }
 
 function dateDaysAgo(daysAgo: number): string {
@@ -361,15 +827,26 @@ function dateDaysAgo(daysAgo: number): string {
   return toLocalDateKey(d.getTime());
 }
 
-function resolveRange(preset: InsightsPreset, customFrom?: string, customTo?: string): { from: string; to: string } {
+function isValidDateKey(s: string | undefined): s is string {
+  if (!s || !DATE_KEY_RE.test(s)) return false;
+  const d = new Date(`${s}T00:00:00`);
+  return Number.isFinite(d.getTime()) && toLocalDateKey(d.getTime()) === s;
+}
+
+function resolveRange(
+  preset: InsightsPreset,
+  customFrom?: string,
+  customTo?: string,
+): { from: string; to: string; sliceByDay: boolean; isCustomValid: boolean } {
   const today = dateDaysAgo(0);
-  if (preset === 'today') return { from: today, to: today };
-  if (preset === '7d') return { from: dateDaysAgo(6), to: today };
-  if (preset === '30d') return { from: dateDaysAgo(29), to: today };
-  if (preset === 'custom' && customFrom && customTo) {
-    return customFrom <= customTo ? { from: customFrom, to: customTo } : { from: customTo, to: customFrom };
+  if (preset === 'today') return { from: today, to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === '7d') return { from: dateDaysAgo(6), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === '30d') return { from: dateDaysAgo(29), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === 'custom' && isValidDateKey(customFrom) && isValidDateKey(customTo)) {
+    const [from, to] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
+    return { from, to, sliceByDay: true, isCustomValid: true };
   }
-  return { from: '2000-01-01', to: today };
+  return { from: '2000-01-01', to: today, sliceByDay: false, isCustomValid: false };
 }
 
 export function buildInsightsSnapshot(
@@ -383,27 +860,30 @@ export function buildInsightsSnapshot(
   } = {},
 ): InsightsSnapshot {
   loadDiskCacheOnce();
-  if (opts.forceRefresh) invalidateConversationDirCache();
+  const force = opts.forceRefresh === true;
+  if (force) invalidateConversationDirCache();
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
 
-  // Synchronously index only up to 4 newest unindexed sessions so first render stays snappy;
-  // background backfill fills the rest in 30ms slices.
+  // Synchronously index only up to 4 newest stale sessions so first render stays snappy;
+  // background backfill fills the remaining sessions in 30ms slices.
   let quickIndexed = 0;
+  const freshlyIndexed = new Set<string>();
   for (const item of discovered) {
     const hit = indexMap.get(item.id);
-    if (!hit || hit.mtime !== item.mtime || hit.size !== item.size) {
+    if (force || !hit || hit.mtime !== item.mtime || hit.size !== item.size) {
       if (quickIndexed < 4) {
-        indexSingleSession(item.appData, item.id, item.mtime, item.size);
+        indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+        freshlyIndexed.add(item.id);
         quickIndexed++;
       }
     }
   }
   if (quickIndexed > 0) saveDiskCache();
-  triggerInsightsBackfill(appDataDirs, opts.forceRefresh === true);
+  triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
 
   const preset: InsightsPreset = opts.preset || '7d';
-  const { from, to } = resolveRange(preset, opts.from, opts.to);
+  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to);
   const convMetaMap = getAllCachedConvMeta();
   const skillCatalog = getLocalSkillCatalog();
 
@@ -413,8 +893,11 @@ export function buildInsightsSnapshot(
   for (const [id, s] of indexMap.entries()) {
     if (!discoveredIds.has(id)) continue;
     const days = Object.keys(s.daily);
-    const hasOverlap =
-      preset === 'all' || days.some((d) => d >= from && d <= to) || (toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to);
+    const hasOverlap = !sliceByDay
+      ? true
+      : days.length > 0
+        ? days.some((d) => d >= from && d <= to)
+        : toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to;
     if (hasOverlap) inRange.push(s);
   }
 
@@ -510,21 +993,22 @@ export function buildInsightsSnapshot(
   } else {
     // 'all' or 'custom': use daily if <= 31 days span, otherwise aggregate by week
     const activeDays = [...dayAgg.keys()].filter((d) => d >= from && d <= to).sort();
-    const earliest = activeDays[0] || dateDaysAgo(6);
-    const latest = activeDays[activeDays.length - 1] || to;
+    const earliest = isCustomValid ? from : activeDays[0] || dateDaysAgo(6);
+    const latest = isCustomValid ? to : activeDays[activeDays.length - 1] || to;
     const spanDays = Math.max(
       1,
       Math.round((Date.parse(`${latest}T00:00:00`) - Date.parse(`${earliest}T00:00:00`)) / 86_400_000) + 1,
     );
     if (spanDays <= 31) {
       trendUnit = 'day';
-      const totalDays = Math.max(7, spanDays);
+      const totalDays = isCustomValid ? spanDays : Math.max(7, spanDays);
       const startDate = new Date(`${latest}T00:00:00`);
       startDate.setDate(startDate.getDate() - (totalDays - 1));
       for (let i = 0; i < totalDays; i++) {
         const cur = new Date(startDate);
         cur.setDate(startDate.getDate() + i);
         const day = toLocalDateKey(cur.getTime());
+        if (day < from || day > to) continue;
         const b = dayAgg.get(day);
         trend.push({
           day,
@@ -656,6 +1140,26 @@ export function buildInsightsSnapshot(
 
   const sessions: InsightsSessionCard[] = [];
 
+  const mergeModels = (src: Record<string, IndexedModelStats> | undefined): void => {
+    if (!src) return;
+    for (const [mKey, mVal] of Object.entries(src)) {
+      if (isUnsafeObjectKey(mKey) || !isPlainObj(mVal)) continue;
+      const e = modelMap.get(mKey) || {
+        model: mKey,
+        shortName: typeof mVal.shortName === 'string' ? mVal.shortName : mKey,
+        tokens: 0,
+        outputTokens: 0,
+        llmMs: 0,
+        calls: 0,
+      };
+      e.tokens += Number(mVal.tokens) || 0;
+      e.outputTokens += Number(mVal.outputTokens) || 0;
+      e.llmMs += Number(mVal.llmMs) || 0;
+      e.calls += Number(mVal.calls) || 0;
+      modelMap.set(mKey, e);
+    }
+  };
+
   for (const s of inRange) {
     const meta = convMetaMap.get(s.id);
     const running = meta?.runState === 'RUN_STATE_RUNNING';
@@ -667,24 +1171,59 @@ export function buildInsightsSnapshot(
     if (archived) archivedSessions++;
     else activeSessions++;
 
-    billedTokens += s.billedTokens;
-    totalTurns += s.turns;
-    totalInput += s.inputTokens;
-    totalCacheRead += s.cacheReadTokens;
-    totalOutput += s.outputTokens;
-    toolCalls += s.toolCalls;
-    toolBusyMs += s.toolBusyMs;
-    activeMs += s.activeMs;
-    llmMs += s.llmMs;
-    overheadMs += s.overheadMs;
-    idleCarvedMs += s.idleCarvedMs;
-    wallMs += s.wallMs;
-    llmCalls += s.llmCalls;
-    compactions += s.compactions;
+    let sessBilled = 0;
+    const sessSlices = emptyBilledSlices();
+    if (sliceByDay) {
+      for (const [day, d] of Object.entries(s.daily)) {
+        if (day < from || day > to) continue;
+        sessBilled += d.billedTokens;
+        billedTokens += d.billedTokens;
+        totalTurns += d.userTurns;
+        totalInput += d.inputTokens;
+        totalCacheRead += d.cacheReadTokens;
+        totalOutput += d.outputTokens;
+        toolCalls += d.toolCalls;
+        toolBusyMs += d.toolBusyMs;
+        activeMs += d.activeMs;
+        llmMs += d.llmMs;
+        overheadMs += d.overheadMs;
+        idleCarvedMs += d.idleCarvedMs;
+        llmCalls += d.llmCalls;
+        compactions += d.compactions;
+        for (const key of RING_ORDER) {
+          const sv = d.billedSlices[key] || 0;
+          sessSlices[key] += sv;
+          sliceTotals[key] += sv;
+        }
+        mergeModels(d.models);
+      }
+      wallMs += s.wallMs;
+    } else {
+      sessBilled = s.billedTokens;
+      billedTokens += s.billedTokens;
+      totalTurns += s.turns;
+      totalInput += s.inputTokens;
+      totalCacheRead += s.cacheReadTokens;
+      totalOutput += s.outputTokens;
+      toolCalls += s.toolCalls;
+      toolBusyMs += s.toolBusyMs;
+      activeMs += s.activeMs;
+      llmMs += s.llmMs;
+      overheadMs += s.overheadMs;
+      idleCarvedMs += s.idleCarvedMs;
+      wallMs += s.wallMs;
+      llmCalls += s.llmCalls;
+      compactions += s.compactions;
+      for (const key of RING_ORDER) {
+        const sv = s.billedSlices[key] || 0;
+        sessSlices[key] = sv;
+        sliceTotals[key] += sv;
+      }
+      mergeModels(s.models);
+    }
 
     for (const key of RING_ORDER) {
-      const sliceVal = s.billedSlices[key] || 0;
-      sliceTotals[key] += sliceVal;
+      const sliceVal = sessSlices[key] || 0;
       if (sliceVal > 0) {
         const list = catSessionsMap.get(key) || [];
         list.push({ id: s.id, title, project, tokens: sliceVal });
@@ -695,47 +1234,33 @@ export function buildInsightsSnapshot(
     const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
     pEntry.count += 1;
     pEntry.sessions += 1;
-    pEntry.tokens += s.billedTokens;
+    pEntry.tokens += sessBilled;
     if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
 
     for (const [name, cnt] of Object.entries(s.skills)) {
+      if (isUnsafeObjectKey(name)) continue;
       const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
       e.count += cnt;
       e.sessions += 1;
-      e.tokens += s.skillTokens?.[name] || 0;
+      e.tokens += ownNum(s.skillTokens, name);
       skillMap.set(name, e);
     }
     for (const [name, cnt] of Object.entries(s.tools)) {
+      if (isUnsafeObjectKey(name)) continue;
       const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
       e.count += cnt;
       e.sessions += 1;
-      e.tokens += s.toolTokens?.[name] || 0;
+      e.tokens += ownNum(s.toolTokens, name);
       toolMap.set(name, e);
     }
     for (const [name, cnt] of Object.entries(s.cmds)) {
+      if (isUnsafeObjectKey(name)) continue;
       const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
       e.count += cnt;
       e.sessions += 1;
-      e.durationMs += s.cmdDurationMs?.[name] || 0;
+      e.durationMs += ownNum(s.cmdDurationMs, name);
       cmdMap.set(name, e);
-    }
-    if (s.models) {
-      for (const [mKey, mVal] of Object.entries(s.models)) {
-        const e = modelMap.get(mKey) || {
-          model: mKey,
-          shortName: mVal.shortName,
-          tokens: 0,
-          outputTokens: 0,
-          llmMs: 0,
-          calls: 0,
-        };
-        e.tokens += mVal.tokens;
-        e.outputTokens += mVal.outputTokens;
-        e.llmMs += mVal.llmMs;
-        e.calls += mVal.calls;
-        modelMap.set(mKey, e);
-      }
     }
 
     sessions.push({
@@ -834,11 +1359,14 @@ export function buildInsightsSnapshot(
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
   }
 
+  const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
+  backfillState.indexed = indexedCount;
+
   return {
     range: { preset, from, to },
     backfill: {
       total: backfillState.total,
-      indexed: Math.min(backfillState.total, indexMap.size),
+      indexed: indexedCount,
       running: backfillState.running,
       lastUpdated: backfillState.lastUpdated,
     },
