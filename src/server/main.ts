@@ -21,7 +21,7 @@ import {
   peekCachedConvMeta,
   refreshConversationList,
 } from './conversationService.ts';
-import { buildFleetSnapshot, hasSwarmForConversation } from './fleet.ts';
+import { buildFleetSnapshot, hasSwarmForConversation, warmSwarmIndex } from './fleet.ts';
 import { buildInsightsSnapshot, syncSessionIntoInsights, triggerInsightsBackfill } from './insights.ts';
 import { getUsageSnapshot, warmUsageCache } from './usage.ts';
 import {
@@ -207,9 +207,12 @@ app.api(
     }
 
     const forceRefresh = data.refresh === '1' || data.refresh === 'true';
-    const meta = forceRefresh
+    let meta = forceRefresh
       ? await ensureConversationMeta(conv, 800, true)
       : getCachedConvMeta(conv, false);
+    if (!forceRefresh && !meta) {
+      meta = await ensureConversationMeta(conv, 250, false);
+    }
     const snap = analyzeConversation(appData, conv, {
       running: meta?.runState === 'RUN_STATE_RUNNING',
       project: meta?.projectId || undefined,
@@ -403,6 +406,7 @@ console.log(`[context_panel] starting; appDataDirs=${bootDirs.join(', ') || '(no
 refreshConversationList();
 // Background warmup so recent list & insights are already hot without competing with initial /api/session paint
 const recentWarmup = setTimeout(() => {
+  warmSwarmIndex(bootDirs);
   void buildRecentList(bootDirs, false).catch(() => {});
 }, 400);
 recentWarmup.unref?.();

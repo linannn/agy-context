@@ -331,6 +331,7 @@ function getAllCachedConvMeta() {
 // src/server/fleet.ts
 import { createHash } from "node:crypto";
 import { existsSync as existsSync3, readdirSync as readdirSync4, readFileSync as readFileSync3, statSync as statSync4 } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { join as join5 } from "node:path";
 
 // src/shared/categories.ts
@@ -2201,6 +2202,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let hasPendingTail = false;
   let pendingTailEstTokens = 0;
   let currentPromptTokens = 0;
+  let currentPromptEstimated = false;
+  let lastObservedBaselineTokens = 0;
   let activeCurrentBreakdown = emptyBreakdown();
   for (const ep of epochs) {
     const isActive = ep.startIdx === activeStartIdx;
@@ -2212,6 +2215,20 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     if (epPlanners.length === 0) {
       if (isActive) {
+        if (ep.cpIdx >= 0) {
+          const cpStep = steps[ep.cpIdx];
+          const cpTok = cpStep.outputTokens > 0 ? cpStep.outputTokens : estimateTextTokens(cpStep.rawContent);
+          ep.checkpointTokens = cpTok;
+          ep.baselineTokens = lastObservedBaselineTokens;
+          cpStep.tokens = cpTok;
+          activeCurrentBreakdown = {
+            ...emptyBreakdown(),
+            system: ep.baselineTokens,
+            checkpoint: cpTok
+          };
+          currentPromptTokens = ep.baselineTokens + cpTok;
+          currentPromptEstimated = currentPromptTokens > 0;
+        }
         let pendingCount = 0;
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
           if (steps[i].cat !== "checkpoint") {
@@ -2358,6 +2375,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         tool: rawCat.tool
       };
       reqBreakdownByIdx.set(p.idx, bd);
+      if (p === latestP && bd.system > 0) {
+        lastObservedBaselineTokens = bd.system;
+      }
       if (isActive && p === latestP) {
         activeCurrentBreakdown = bd;
       }
@@ -2386,6 +2406,15 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
             catSteps[m].tokens = scaled[m];
           }
         }
+      }
+    }
+  }
+  if (currentPromptEstimated && currentPromptTokens > 0) {
+    const activeCp = checkpoints.find((c) => c.isActive);
+    if (activeCp && activeCp.afterTokens === 0) {
+      activeCp.estimatedAfterTokens = currentPromptTokens;
+      if (activeCp.beforeTokens > 0) {
+        activeCp.estimatedSavedTokens = Math.max(0, activeCp.beforeTokens - currentPromptTokens);
       }
     }
   }
@@ -2426,6 +2455,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     const s = steps[i];
     if (s.type === "CHECKPOINT" && !s.hasError) {
       const cp = checkpoints.find((c) => c.stepIndex === s.stepIndex);
+      const observedSaved = cp && cp.savedTokens > 0 ? cp.savedTokens : 0;
+      const estSaved = observedSaved === 0 && cp?.estimatedSavedTokens && cp.estimatedSavedTokens > 0 ? cp.estimatedSavedTokens : 0;
+      const displaySaved = observedSaved || estSaved;
       events.push({
         id: `ev-cp-${s.stepIndex}`,
         seq: s.stepIndex,
@@ -2434,9 +2466,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         turn: s.turn,
         step: turnStepCounters.get(s.turn) || 0,
         kind: "compaction",
-        label: cp && cp.savedTokens > 0 ? `Context compacted (saved ${cp.savedTokens.toLocaleString()} tok)` : "Context compacted",
+        label: observedSaved > 0 ? `Context compacted (saved ${observedSaved.toLocaleString()} tok)` : estSaved > 0 ? `Context compacted (est. saved ~${estSaved.toLocaleString()} tok)` : "Context compacted",
         detail: cp?.preview,
-        tokensDelta: cp && cp.savedTokens > 0 ? -cp.savedTokens : void 0,
+        tokensDelta: displaySaved > 0 ? -displaySaved : void 0,
         beforeTokens: cp?.beforeTokens,
         afterTokens: cp?.afterTokens,
         inActiveWindow: s.inActiveWindow
@@ -2448,8 +2480,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         kind: "compaction",
         anchor: "boundary",
         label: "Compaction",
-        detail: cp && cp.savedTokens > 0 ? `Saved ${cp.savedTokens.toLocaleString()} tok` : "Compaction checkpoint",
-        value: cp?.savedTokens
+        detail: observedSaved > 0 ? `Saved ${observedSaved.toLocaleString()} tok` : estSaved > 0 ? `Est. saved ~${estSaved.toLocaleString()} tok` : "Compaction checkpoint",
+        value: displaySaved || void 0
       });
       prevPromptAny = 0;
       prevTurnModel = "";
@@ -2775,24 +2807,11 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let humanInputs = 0;
   let answers = 0;
   let errorCount = 0;
-  const liveReasoning = 0;
-  let liveAnswerTokens = 0;
-  let liveCallTokens = 0;
   const fileUriCache = /* @__PURE__ */ new Map();
   for (const s of steps) {
     if (s.type === "USER_INPUT") humanInputs++;
-    if (s.type === "PLANNER_RESPONSE") {
-      if (s.assistantKind === "answer") answers++;
-      if (s.inActiveWindow && !s.pendingInNextPrompt) {
-        const rawSum = s.rawAnswerTokens + s.rawCallTokens;
-        if (s.tokens > 0 && rawSum > 0) {
-          const [aL, cL] = distributeInteger(s.tokens, [s.rawAnswerTokens, s.rawCallTokens]);
-          liveAnswerTokens += aL;
-          liveCallTokens += cL;
-        } else {
-          liveAnswerTokens += s.tokens;
-        }
-      }
+    if (s.type === "PLANNER_RESPONSE" && s.assistantKind === "answer") {
+      answers++;
     }
     if (s.hasError) errorCount++;
     if (s.type !== "GENERIC") continue;
@@ -3140,6 +3159,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       compactionThresholdSource: compactionInfo.source,
       compactionThresholdSamples: compactionInfo.samples,
       currentPromptTokens,
+      ...currentPromptEstimated ? { currentPromptEstimated: true } : {},
       inputTokens: latestReq ? latestReq.inputTokens : 0,
       cacheReadTokens: latestReq ? latestReq.cacheReadTokens : 0,
       sessionInputTokens,
@@ -3165,9 +3185,6 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       generatedReasoning,
       generatedAnswerTokens,
       generatedCallTokens,
-      liveReasoning,
-      liveAnswerTokens,
-      liveCallTokens,
       running,
       project,
       workspaceRoot: primaryWorkspaceRoot,
@@ -3204,8 +3221,8 @@ function setParseCache(path, entry) {
 function analyzeConversation(appData, convId, options = {}) {
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return null;
-  const { path, sourceFile, stat } = resolved;
-  const key = `${path}:${stat.mtime}:${stat.size}:${stat.ino}`;
+  const { path, sourceFile, stat: stat2 } = resolved;
+  const key = `${path}:${stat2.mtime}:${stat2.size}:${stat2.ino}`;
   const hit = parseCache.get(path);
   if (hit && hit.key === key) {
     const s0 = hit.snapshot.summary;
@@ -3257,7 +3274,7 @@ function analyzeConversation(appData, convId, options = {}) {
     return null;
   }
   const { rawSteps, offsets } = parseTranscriptBuffer(buf);
-  const etag = `${convId}|${sourceFile}|${stat.mtime}:${stat.size}:${stat.ino}`;
+  const etag = `${convId}|${sourceFile}|${stat2.mtime}:${stat2.size}:${stat2.ino}`;
   const includeCfg = options.includeLocalConfig !== false;
   const matchedToolByStep = /* @__PURE__ */ new Map();
   const snapshot = buildContextSnapshot(rawSteps, {
@@ -3310,8 +3327,21 @@ function loadStepDetail(appData, convId, stepIndex) {
 
 // src/server/fleet.ts
 var swarmScanCache = /* @__PURE__ */ new Map();
-var SWARM_SCAN_TTL_MS = 5e3;
-var SESSION_SWARM_SCAN_TTL_MS = 45e3;
+var swarmScanInFlight = /* @__PURE__ */ new Map();
+var swarmScanGen = /* @__PURE__ */ new Map();
+var SWARM_SCAN_TTL_MS = 45e3;
+var SWARM_SCAN_CONCURRENCY = 12;
+function isPlainRecord(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+function isConvInSwarmMembers(convId, coordinatorId, members) {
+  if (convId === coordinatorId) return true;
+  for (const m of Object.values(members)) {
+    if (!isPlainRecord(m)) continue;
+    if (m.conversation_id === convId) return true;
+  }
+  return false;
+}
 function brainDirsMtimeSig(appDataDirs) {
   const parts = [];
   for (const appData of appDataDirs) {
@@ -3324,6 +3354,19 @@ function brainDirsMtimeSig(appDataDirs) {
   }
   return parts.join("|");
 }
+async function brainDirsMtimeSigAsync(appDataDirs) {
+  const parts = await Promise.all(
+    appDataDirs.map(async (appData) => {
+      try {
+        const st = await stat(join5(appData, "brain"));
+        return `${appData}:${st.mtimeMs}`;
+      } catch {
+        return `${appData}:0`;
+      }
+    })
+  );
+  return parts.join("|");
+}
 function readJsonSafe(path) {
   try {
     if (!existsSync3(path)) return null;
@@ -3332,60 +3375,196 @@ function readJsonSafe(path) {
     return null;
   }
 }
-function findSwarmForConversation(appDataDirs, convId, force = false, scanTtlMs = SWARM_SCAN_TTL_MS) {
-  if (!convId || !ID_RE.test(convId)) return null;
+async function readJsonSafeAsync(path) {
+  try {
+    const raw = await readFile(path, "utf-8");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+function setSwarmScanBucket(dirKey, bucket) {
+  swarmScanCache.delete(dirKey);
+  swarmScanCache.set(dirKey, bucket);
+  if (swarmScanCache.size > 16) {
+    const oldest = swarmScanCache.keys().next().value;
+    if (oldest !== void 0) {
+      swarmScanCache.delete(oldest);
+      if (!swarmScanInFlight.has(oldest)) swarmScanGen.delete(oldest);
+    }
+  }
+}
+function registerSwarmMembers(byConv, ref, members) {
+  byConv.set(ref.coordinatorId, ref);
+  for (const m of Object.values(members)) {
+    if (!isPlainRecord(m)) continue;
+    const cid = typeof m.conversation_id === "string" ? m.conversation_id : "";
+    if (cid && ID_RE.test(cid)) {
+      byConv.set(cid, ref);
+    }
+  }
+}
+function findCoordinatorSwarmSync(appDataDirs, convId) {
   for (const appData of appDataDirs) {
     const swarmDir = join5(appData, "brain", convId, ".system_generated", "swarm");
     const membersFile = readJsonSafe(join5(swarmDir, "members.json"));
-    if (membersFile && membersFile.members) {
+    if (membersFile && isPlainRecord(membersFile.members)) {
       return { coordinatorId: convId, appData, swarmDir, membersFile };
     }
   }
-  const dirKey = appDataDirs.join("|");
-  const now = Date.now();
+  return null;
+}
+function scanSwarmIndexSync(appDataDirs, dirKey) {
+  const gen = (swarmScanGen.get(dirKey) || 0) + 1;
+  swarmScanGen.set(dirKey, gen);
   const mtimeSig = brainDirsMtimeSig(appDataDirs);
-  let bucket = swarmScanCache.get(dirKey);
-  if (force || !bucket || bucket.brainMtimeSig !== mtimeSig || now - bucket.scannedAt > scanTtlMs) {
+  const byConv = /* @__PURE__ */ new Map();
+  for (const appData of appDataDirs) {
+    const brainDir = join5(appData, "brain");
+    let ids = [];
+    try {
+      ids = readdirSync4(brainDir);
+    } catch {
+      continue;
+    }
+    for (const id of ids) {
+      if (!ID_RE.test(id)) continue;
+      const swarmDir = join5(appData, "brain", id, ".system_generated", "swarm");
+      const mPath = join5(swarmDir, "members.json");
+      if (!existsSync3(mPath)) continue;
+      const membersFile = readJsonSafe(mPath);
+      if (!membersFile || !isPlainRecord(membersFile.members)) continue;
+      registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
+    }
+  }
+  const bucket = { scannedAt: Date.now(), brainMtimeSig: mtimeSig, byConv };
+  setSwarmScanBucket(dirKey, bucket);
+  return bucket;
+}
+function triggerSwarmScanAsync(appDataDirs, force = false) {
+  const dirKey = appDataDirs.join("|");
+  if (!force) {
+    const existing = swarmScanInFlight.get(dirKey);
+    if (existing) return existing;
+  }
+  const gen = (swarmScanGen.get(dirKey) || 0) + 1;
+  swarmScanGen.set(dirKey, gen);
+  const dirsSnapshot = [...appDataDirs];
+  const task = (async () => {
+    const mtimeSig = await brainDirsMtimeSigAsync(dirsSnapshot);
     const byConv = /* @__PURE__ */ new Map();
-    for (const appData of appDataDirs) {
+    for (const appData of dirsSnapshot) {
       const brainDir = join5(appData, "brain");
       let ids = [];
       try {
-        ids = readdirSync4(brainDir);
+        ids = (await readdir(brainDir)).filter((id) => ID_RE.test(id));
       } catch {
         continue;
       }
-      for (const id of ids) {
-        if (!ID_RE.test(id)) continue;
-        const swarmDir = join5(appData, "brain", id, ".system_generated", "swarm");
-        const mPath = join5(swarmDir, "members.json");
-        if (!existsSync3(mPath)) continue;
-        const membersFile = readJsonSafe(mPath);
-        if (!membersFile?.members) continue;
-        const ref2 = { coordinatorId: id, appData, swarmDir };
-        byConv.set(id, ref2);
-        for (const m of Object.values(membersFile.members)) {
-          if (m?.conversation_id && ID_RE.test(m.conversation_id)) {
-            byConv.set(m.conversation_id, ref2);
+      let cursor = 0;
+      const workerCount = Math.min(SWARM_SCAN_CONCURRENCY, ids.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < ids.length) {
+            const id = ids[cursor++];
+            const swarmDir = join5(appData, "brain", id, ".system_generated", "swarm");
+            const membersFile = await readJsonSafeAsync(join5(swarmDir, "members.json"));
+            if (!membersFile || !isPlainRecord(membersFile.members)) continue;
+            registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
           }
-        }
-      }
+        })
+      );
     }
-    bucket = { scannedAt: now, brainMtimeSig: mtimeSig, byConv };
-    swarmScanCache.set(dirKey, bucket);
-    if (swarmScanCache.size > 16) {
-      const oldest = swarmScanCache.keys().next().value;
-      if (oldest !== void 0) swarmScanCache.delete(oldest);
+    const bucket = { scannedAt: Date.now(), brainMtimeSig: mtimeSig, byConv };
+    if (swarmScanGen.get(dirKey) === gen) {
+      setSwarmScanBucket(dirKey, bucket);
     }
+    return swarmScanCache.get(dirKey) || bucket;
+  })().finally(() => {
+    if (swarmScanInFlight.get(dirKey) === task) {
+      swarmScanInFlight.delete(dirKey);
+    }
+  });
+  swarmScanInFlight.set(dirKey, task);
+  return task;
+}
+function warmSwarmIndex(appDataDirs) {
+  if (appDataDirs.length === 0) return;
+  void triggerSwarmScanAsync(appDataDirs, false).catch(() => {
+  });
+}
+async function findSwarmForConversationAsync(appDataDirs, convId, force = false, scanTtlMs = SWARM_SCAN_TTL_MS) {
+  if (!convId || !ID_RE.test(convId)) return null;
+  const coord = findCoordinatorSwarmSync(appDataDirs, convId);
+  if (coord) return coord;
+  const dirKey = appDataDirs.join("|");
+  const now = Date.now();
+  const mtimeSig = await brainDirsMtimeSigAsync(appDataDirs);
+  let bucket = swarmScanCache.get(dirKey);
+  const didScan = force || !bucket || bucket.brainMtimeSig !== mtimeSig || now - bucket.scannedAt > scanTtlMs;
+  if (didScan) {
+    bucket = await triggerSwarmScanAsync(appDataDirs, force);
   }
   const ref = bucket.byConv.get(convId);
   if (!ref) return null;
-  const freshMembers = readJsonSafe(join5(ref.swarmDir, "members.json"));
-  if (!freshMembers?.members) return null;
+  const freshMembers = await readJsonSafeAsync(join5(ref.swarmDir, "members.json"));
+  if (!freshMembers || !isPlainRecord(freshMembers.members) || !isConvInSwarmMembers(convId, ref.coordinatorId, freshMembers.members)) {
+    bucket.byConv.delete(convId);
+    if (!didScan) {
+      const rescanned = await triggerSwarmScanAsync(appDataDirs, true);
+      const nextRef = rescanned.byConv.get(convId);
+      if (nextRef) {
+        const nextMembers = await readJsonSafeAsync(join5(nextRef.swarmDir, "members.json"));
+        if (nextMembers && isPlainRecord(nextMembers.members) && isConvInSwarmMembers(convId, nextRef.coordinatorId, nextMembers.members)) {
+          return { ...nextRef, membersFile: nextMembers };
+        }
+        rescanned.byConv.delete(convId);
+      }
+    }
+    return null;
+  }
   return { ...ref, membersFile: freshMembers };
 }
 function hasSwarmForConversation(appDataDirs, convId, force = false) {
-  return Boolean(findSwarmForConversation(appDataDirs, convId, force, SESSION_SWARM_SCAN_TTL_MS));
+  if (!convId || !ID_RE.test(convId)) return false;
+  if (findCoordinatorSwarmSync(appDataDirs, convId)) return true;
+  const selfMeta = peekCachedConvMeta(convId);
+  const ancestorId = selfMeta?.rootConversationId || selfMeta?.parentConversationId || "";
+  if (ancestorId && ancestorId !== convId && ID_RE.test(ancestorId)) {
+    if (findCoordinatorSwarmSync(appDataDirs, ancestorId)) return true;
+  }
+  const dirKey = appDataDirs.join("|");
+  if (force) {
+    const bucket2 = scanSwarmIndexSync(appDataDirs, dirKey);
+    const ref2 = bucket2.byConv.get(convId);
+    if (!ref2) return false;
+    const fresh2 = readJsonSafe(join5(ref2.swarmDir, "members.json"));
+    const valid2 = Boolean(
+      fresh2 && isPlainRecord(fresh2.members) && isConvInSwarmMembers(convId, ref2.coordinatorId, fresh2.members)
+    );
+    if (!valid2) bucket2.byConv.delete(convId);
+    return valid2;
+  }
+  const bucket = swarmScanCache.get(dirKey);
+  const mtimeSig = brainDirsMtimeSig(appDataDirs);
+  if (!bucket || bucket.brainMtimeSig !== mtimeSig || Date.now() - bucket.scannedAt > SWARM_SCAN_TTL_MS) {
+    void triggerSwarmScanAsync(appDataDirs, false).catch(() => {
+    });
+  }
+  const ref = bucket?.byConv.get(convId);
+  if (!ref) return false;
+  const fresh = readJsonSafe(join5(ref.swarmDir, "members.json"));
+  const valid = Boolean(
+    fresh && isPlainRecord(fresh.members) && isConvInSwarmMembers(convId, ref.coordinatorId, fresh.members)
+  );
+  if (!valid) {
+    bucket?.byConv.delete(convId);
+    if (!swarmScanInFlight.has(dirKey)) {
+      void triggerSwarmScanAsync(appDataDirs, true).catch(() => {
+      });
+    }
+  }
+  return valid;
 }
 function locateAppData(appDataDirs, convId) {
   for (const d of appDataDirs) {
@@ -3423,11 +3602,12 @@ function messageFingerprint(fromId, toId, text) {
   const norm = text.replace(/\s+/g, " ").trim().slice(0, 72);
   return `${fromId}->${toId}:${norm}`;
 }
-function deriveStatus(runState, hasError, killed, lastType) {
+function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus) {
   if (killed) return "killed";
   if (runState === "RUN_STATE_RUNNING") return "running";
   if (hasError) return "failed";
-  if (lastType === "PLANNER_RESPONSE") return "done";
+  if (lastType === "PLANNER_RESPONSE" && lastAssistantKind !== "tool") return "done";
+  if (lastType === "GENERIC" && lastTool === "send_message" && lastStatus === "DONE") return "done";
   return "idle";
 }
 var fleetSnapCache = /* @__PURE__ */ new Map();
@@ -3479,21 +3659,27 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       stats: { agents: 0, running: 0, tasks: 0, messages: 0 }
     };
   }
-  let swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
-  const cacheKey = `${appDataDirs.join("|")}#${convId}`;
+  const dirKey = appDataDirs.join("|");
+  const cacheKey = `${dirKey}#${convId}`;
   const existing = fleetSnapCache.get(cacheKey);
-  if (!swarm && existing?.snapshot.rootId && existing.snapshot.rootId !== convId) {
-    swarm = findSwarmForConversation(appDataDirs, existing.snapshot.rootId, opts.force === true);
-  }
-  if (!opts.force && existing && existing.swarmDir === swarm?.swarmDir) {
+  const coordSwarm = findCoordinatorSwarmSync(appDataDirs, convId);
+  const rootCoordSwarm = !coordSwarm && existing?.snapshot.rootId && existing.snapshot.rootId !== convId ? findCoordinatorSwarmSync(appDataDirs, existing.snapshot.rootId) : null;
+  if (!opts.force && existing) {
     const ttl = existing.snapshot.stats.running > 0 ? FLEET_CACHE_RUNNING_TTL_MS : FLEET_CACHE_IDLE_TTL_MS;
     if (Date.now() - existing.builtAt < ttl) {
-      const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir);
-      if (fp === existing.fingerprint) {
-        return existing.snapshot;
+      const memBucket = swarmScanCache.get(dirKey);
+      const memRef = memBucket?.byConv.get(convId) || (existing.snapshot.rootId && existing.snapshot.rootId !== convId ? memBucket?.byConv.get(existing.snapshot.rootId) : void 0);
+      const quickSwarmDir = coordSwarm?.swarmDir || rootCoordSwarm?.swarmDir || memRef?.swarmDir;
+      const swarmAligned = existing.swarmDir ? !coordSwarm || existing.swarmDir === coordSwarm.swarmDir : !quickSwarmDir;
+      if (swarmAligned) {
+        const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir);
+        if (fp === existing.fingerprint) {
+          return existing.snapshot;
+        }
       }
     }
   }
+  let swarm = coordSwarm || await findSwarmForConversationAsync(appDataDirs, convId, opts.force === true);
   const allMeta = getAllCachedConvMeta();
   let selfMeta = getCachedConvMeta(convId);
   if (opts.force === true || !swarm && !selfMeta) {
@@ -3501,7 +3687,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   }
   let rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
   if (!swarm && rootId !== convId) {
-    swarm = findSwarmForConversation(appDataDirs, rootId, opts.force === true);
+    swarm = await findSwarmForConversationAsync(appDataDirs, rootId, opts.force === true);
     if (swarm?.coordinatorId) rootId = swarm.coordinatorId;
   }
   const agentIds = /* @__PURE__ */ new Set([rootId, convId]);
@@ -3510,19 +3696,20 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   const nameMap = /* @__PURE__ */ new Map();
   const killedSet = /* @__PURE__ */ new Set();
   const swarmMemberIds = /* @__PURE__ */ new Set();
-  if (swarm?.membersFile?.members) {
+  if (swarm && isPlainRecord(swarm.membersFile.members)) {
     swarmMemberIds.add(swarm.coordinatorId);
     nameMap.set(swarm.coordinatorId, "coordinator");
     roleMap.set(swarm.coordinatorId, "Coordinator");
     for (const [rosterName, info] of Object.entries(swarm.membersFile.members)) {
-      const mid = info?.conversation_id;
+      if (!isPlainRecord(info)) continue;
+      const mid = typeof info.conversation_id === "string" ? info.conversation_id : "";
       if (!mid || !ID_RE.test(mid)) continue;
       swarmMemberIds.add(mid);
       agentIds.add(mid);
       if (mid !== rootId) parentMap.set(mid, rootId);
       nameMap.set(mid, rosterName);
-      roleMap.set(mid, info.role || "worker");
-      if (info.killed) killedSet.add(mid);
+      roleMap.set(mid, typeof info.role === "string" && info.role ? info.role : "worker");
+      if (info.killed === true) killedSet.add(mid);
     }
   }
   const [rootChildrenRes, convChildrenRes] = await Promise.all([
@@ -3588,6 +3775,22 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     ...rootChildren.map((c) => c.id),
     ...convChildren.map((c) => c.id)
   ]);
+  if (process.env.ANTIGRAVITY_LS_ADDRESS) {
+    const missingMetaIds = orderedIds.filter((id) => !peekCachedConvMeta(id) && !justRefreshed.has(id)).slice(0, 8);
+    if (missingMetaIds.length > 0) {
+      let cursor = 0;
+      const workerCount = Math.min(4, missingMetaIds.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < missingMetaIds.length) {
+            const mid = missingMetaIds[cursor++];
+            await ensureConversationMeta(mid, 250, false);
+            justRefreshed.add(mid);
+          }
+        })
+      );
+    }
+  }
   const agents = [];
   const events = [];
   const tasks = [];
@@ -3621,7 +3824,15 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       role: roleMap.get(id) || (isRoot ? "Coordinator" : "Subagent"),
       model: snap?.summary.model || "",
       shortModel: snap?.summary.shortModel || shortModelName(snap?.summary.model || ""),
-      status: deriveStatus(meta?.runState, Boolean(lastNode?.hasError), killedSet.has(id), lastNode?.type || ""),
+      status: deriveStatus(
+        meta?.runState,
+        Boolean(lastNode?.hasError),
+        killedSet.has(id),
+        lastNode?.type || "",
+        lastNode?.assistantKind,
+        lastNode?.tool,
+        lastNode?.status
+      ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),
       isSelf,
@@ -3662,7 +3873,9 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         if (argPrompt) fullPrompt = clipText(argPrompt, 4e3);
       }
       const descText = fullPrompt || target?.duty || "";
-      const delegationStatus = sub.status === "ERROR" && target?.status !== "running" ? "failed" : target?.status || sub.status;
+      const targetMeta = target ? peekCachedConvMeta(target.id) : null;
+      const explicitlyIdle = Boolean(targetMeta?.runState) && targetMeta.runState !== "RUN_STATE_RUNNING" && targetMeta.runState !== "RUN_STATE_UNSPECIFIED";
+      const taskStatus = target?.status === "running" ? "in_progress" : target?.status === "failed" || target?.status === "killed" || sub.status === "ERROR" ? "failed" : target?.status === "done" ? "done" : !explicitlyIdle && target?.hasTranscript && target.steps > 0 ? "in_progress" : "pending";
       events.push({
         id: `del-${agent.id}-${sub.stepIndex}`,
         seq: evtSeq++,
@@ -3674,11 +3887,10 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         toName,
         preview: oneLine(descText || `\u59D4\u6D3E\u4EFB\u52A1\u7ED9 ${sub.role}`, 180),
         text: descText || `\u59D4\u6D3E ${sub.role} (${sub.typeName || "subagent"}, model: ${sub.model})`,
-        status: delegationStatus,
+        status: taskStatus,
         convId: agent.id,
         stepIndex: sub.stepIndex
       });
-      const taskStatus = target?.status === "running" ? "in_progress" : target?.status === "failed" || target?.status === "killed" || sub.status === "ERROR" ? "failed" : target?.hasTranscript ? "done" : "pending";
       tasks.push({
         id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
         subject: sub.role,
@@ -3758,19 +3970,30 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     if (existsSync3(boardPath)) {
       try {
         const lines = readFileSync3(boardPath, "utf-8").split("\n").filter((l) => l.trim());
+        const seenBoardIds = /* @__PURE__ */ new Set();
         for (const line of lines.slice(-200)) {
           try {
-            const row = JSON.parse(line);
-            const fromName = String(row.agent || "unknown");
+            const rawRow = JSON.parse(line);
+            if (!isPlainRecord(rawRow)) continue;
+            const row = rawRow;
+            const fromName = typeof row.agent === "string" && row.agent.trim() ? row.agent.trim() : "unknown";
             const fromAgent = agentByName.get(fromName.toLowerCase());
-            const text = String(row.text || "");
+            const text = typeof row.text === "string" ? row.text : "";
             const mentionMatches = [...text.matchAll(/@([a-z0-9_-]+)/gi)].map((m) => m[1]);
             const firstTarget = mentionMatches.map((m) => agentByName.get(m.toLowerCase())).find(Boolean);
             const isAllMention = mentionMatches.some((m) => m.toLowerCase() === "all");
-            const tMs = row.time ? Date.parse(row.time) : 0;
+            const tMs = typeof row.time === "string" && row.time ? Date.parse(row.time) : 0;
+            const seq = typeof row.seq === "number" && Number.isFinite(row.seq) ? row.seq : evtSeq++;
+            let boardId = `board-${seq}`;
+            if (seenBoardIds.has(boardId)) {
+              let suffix = 2;
+              while (seenBoardIds.has(`${boardId}-${suffix}`)) suffix++;
+              boardId = `${boardId}-${suffix}`;
+            }
+            seenBoardIds.add(boardId);
             events.push({
-              id: `board-${row.seq ?? evtSeq}`,
-              seq: row.seq ?? evtSeq++,
+              id: boardId,
+              seq,
               time: Number.isFinite(tMs) ? tMs : 0,
               kind: "board",
               fromId: fromAgent?.id || fromName,
@@ -3788,20 +4011,34 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       }
     }
     const viewFile = readJsonSafe(join5(swarm.swarmDir, "view.json"));
-    if (Array.isArray(viewFile?.workstreams)) {
-      for (const ws of viewFile.workstreams) {
-        if (!ws?.title) continue;
-        const ownerName = ws.owners?.[0] || "coordinator";
+    if (isPlainRecord(viewFile) && Array.isArray(viewFile.workstreams)) {
+      const seenWsIds = /* @__PURE__ */ new Set();
+      for (const rawWs of viewFile.workstreams) {
+        if (!isPlainRecord(rawWs)) continue;
+        const title = typeof rawWs.title === "string" ? rawWs.title.trim() : "";
+        if (!title) continue;
+        const owners = Array.isArray(rawWs.owners) ? rawWs.owners : [];
+        const firstOwner = owners.find((o) => typeof o === "string" && o.trim().length > 0)?.trim();
+        const ownerName = firstOwner || "coordinator";
         const owner = agentByName.get(ownerName.toLowerCase());
-        const st = ws.state === "active" || ws.state === "review" ? "in_progress" : ws.state === "done" ? "done" : ws.state === "failed" || ws.state === "blocked" ? "failed" : "pending";
+        const rawState = typeof rawWs.state === "string" ? rawWs.state : "";
+        const st = rawState === "active" || rawState === "review" ? "in_progress" : rawState === "done" ? "done" : rawState === "failed" || rawState === "blocked" ? "failed" : "pending";
+        const rawId = typeof rawWs.id === "string" && rawWs.id.trim() ? rawWs.id.trim() : typeof rawWs.id === "number" && Number.isFinite(rawWs.id) ? String(rawWs.id) : title;
+        let wsId = `ws-${rawId}`;
+        if (seenWsIds.has(wsId)) {
+          let suffix = 2;
+          while (seenWsIds.has(`${wsId}-${suffix}`)) suffix++;
+          wsId = `${wsId}-${suffix}`;
+        }
+        seenWsIds.add(wsId);
         tasks.push({
-          id: `ws-${ws.id || ws.title}`,
-          subject: ws.title,
+          id: wsId,
+          subject: title,
           ownerId: owner?.id || ownerName,
           ownerName: owner?.name || ownerName,
           status: st,
           kind: "workstream",
-          description: ws.note
+          description: typeof rawWs.note === "string" ? rawWs.note : void 0
         });
       }
     }
@@ -3816,7 +4053,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     currentId: convId,
     etag: fingerprint,
     source,
-    swarmTitle: swarm?.membersFile?.title,
+    swarmTitle: typeof swarm?.membersFile?.title === "string" ? swarm.membersFile.title : void 0,
     agents,
     events,
     tasks,
@@ -4115,7 +4352,7 @@ function sanitizeLoadedSession(expectedId, raw) {
 }
 function cacheFilePath() {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
-  return join6(dir, "insights-cache.v6.json");
+  return join6(dir, "insights-cache.v7.json");
 }
 function toLocalHourKey(ts) {
   const dateKey = toLocalDateKey(ts);
@@ -4138,7 +4375,7 @@ function loadDiskCacheOnce() {
   try {
     if (!existsSync4(p)) return;
     const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-    if (parsed?.version === 6 && isPlainObj(parsed.sessions)) {
+    if (parsed?.version === 7 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (isUnsafeObjectKey(id)) continue;
         const clean = sanitizeLoadedSession(id, entry);
@@ -4197,7 +4434,7 @@ function flushDiskCache(targetPath) {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 6, sessions });
+    const payload = JSON.stringify({ version: 7, sessions });
     const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight = false;
@@ -4266,9 +4503,18 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
     }
     return hourly[hr];
   };
-  const nodeBySeq = new Map(snap.nodes.map((n) => [n.seq, n]));
-  const liveAnsW = Math.max(0, snap.summary.liveAnswerTokens || 0);
-  const liveCallW = Math.max(0, snap.summary.liveCallTokens || 0);
+  const nodeBySeq = /* @__PURE__ */ new Map();
+  const nodeIdxBySeq = /* @__PURE__ */ new Map();
+  for (let i = 0; i < snap.nodes.length; i++) {
+    const n = snap.nodes[i];
+    nodeBySeq.set(n.seq, n);
+    nodeIdxBySeq.set(n.seq, i);
+  }
+  const genAnsW = Math.max(0, snap.summary.generatedAnswerTokens || 0);
+  const genCallW = Math.max(0, snap.summary.generatedCallTokens || 0);
+  let nodeCursor = 0;
+  let epochAnsW = 0;
+  let epochCallW = 0;
   const sessionSlices = emptyBilledSlices();
   const daySpan = /* @__PURE__ */ new Map();
   const trackDayTs = (day, ts) => {
@@ -4297,10 +4543,43 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
     cur.llmMs += r.llmMs;
     cur.toolBusyMs += r.toolBusyMs;
     cur.overheadMs += r.overheadMs;
+    const rNodeIdx = nodeIdxBySeq.get(r.seq);
+    if (rNodeIdx !== void 0) {
+      if (rNodeIdx < nodeCursor) {
+        nodeCursor = 0;
+        epochAnsW = 0;
+        epochCallW = 0;
+      }
+      while (nodeCursor < rNodeIdx) {
+        const n = snap.nodes[nodeCursor++];
+        if (n.cat === "checkpoint") {
+          epochAnsW = 0;
+          epochCallW = 0;
+        } else if (n.cat === "assistant") {
+          const rawA = Math.max(0, n.answerTokens || 0);
+          const rawC = Math.max(0, n.callTokens || 0);
+          const weight = n.tokens > 0 ? n.tokens : n.estTokens;
+          if (weight > 0 && rawA + rawC > 0) {
+            const [aW, cW] = distributeInteger(weight, [rawA, rawC]);
+            epochAnsW += aW;
+            epochCallW += cW;
+          } else if (rawA + rawC > 0) {
+            epochAnsW += rawA;
+            epochCallW += rawC;
+          } else if (weight > 0) {
+            epochAnsW += weight;
+          }
+        }
+      }
+    }
     let pAns = r.assistant;
     let pCall = 0;
-    if (r.assistant > 0 && liveAnsW + liveCallW > 0) {
-      [pAns, pCall] = distributeInteger(r.assistant, [liveAnsW, liveCallW]);
+    if (r.assistant > 0) {
+      if (epochAnsW + epochCallW > 0) {
+        [pAns, pCall] = distributeInteger(r.assistant, [epochAnsW, epochCallW]);
+      } else if (genAnsW + genCallW > 0) {
+        [pAns, pCall] = distributeInteger(r.assistant, [genAnsW, genCallW]);
+      }
     }
     const rNode = nodeBySeq.get(r.seq);
     const rThinkW = Math.max(0, rNode?.reasoningTokens || 0);
@@ -5168,7 +5447,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     }
     const sessPromptTotal = sessInput + sessCacheRead;
     const sessCacheHitRate = sliceByDay ? sessPromptTotal > 0 ? sessCacheRead / sessPromptTotal : 0 : s.cacheHitRate;
-    const sessSteps = sliceByDay ? Math.min(s.steps, sessTurns + sessLlmCalls + sessToolCalls + sessCompactions) : s.steps;
+    const sessSteps = sliceByDay ? Math.min(s.steps, sessLlmCalls) : s.steps;
     sessions.push({
       id: s.id,
       title,
@@ -5436,6 +5715,48 @@ function extractJsonObject(raw) {
   }
   return null;
 }
+function finalizeUsageGroups(drafts) {
+  const rawIdCounts = /* @__PURE__ */ new Map();
+  for (const g of drafts) {
+    for (const b of g.buckets) {
+      if (b.rawId) {
+        rawIdCounts.set(b.rawId, (rawIdCounts.get(b.rawId) || 0) + 1);
+      }
+    }
+  }
+  const seenBucketIds = /* @__PURE__ */ new Set();
+  const groups = [];
+  for (const g of drafts) {
+    const buckets = [];
+    for (const b of g.buckets) {
+      const conflicts = Boolean(b.rawId) && (rawIdCounts.get(b.rawId) || 0) > 1;
+      const scopedBase = `${g.name}:${b.rawId || b.name}`;
+      const preferred = b.rawId && !conflicts ? b.rawId : scopedBase;
+      let candidate = seenBucketIds.has(preferred) ? scopedBase : preferred;
+      let suffix = 2;
+      while (seenBucketIds.has(candidate)) {
+        candidate = `${scopedBase}#${suffix++}`;
+      }
+      seenBucketIds.add(candidate);
+      buckets.push({
+        id: candidate,
+        name: b.name,
+        window: b.window,
+        remainingFraction: b.remainingFraction,
+        resetTime: b.resetTime,
+        ...b.description ? { description: b.description } : {}
+      });
+    }
+    if (buckets.length > 0) {
+      groups.push({
+        name: g.name,
+        ...g.description ? { description: g.description } : {},
+        buckets
+      });
+    }
+  }
+  return groups;
+}
 function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
   const obj = extractJsonObject(stdout);
   if (!obj) return null;
@@ -5443,18 +5764,7 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
   const data = cmd?.data && typeof cmd.data === "object" ? cmd.data : null;
   const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
   const description = typeof data?.description === "string" ? data.description.trim() : void 0;
-  const groups = [];
-  const seenBucketIds = /* @__PURE__ */ new Set();
-  const allocUniqueBucketId = (groupName, rawId, fallbackName) => {
-    const base = rawId || `${groupName}:${fallbackName}`;
-    let candidate = seenBucketIds.has(base) ? `${groupName}:${base}` : base;
-    let suffix = 2;
-    while (seenBucketIds.has(candidate)) {
-      candidate = `${groupName}:${base}#${suffix++}`;
-    }
-    seenBucketIds.add(candidate);
-    return candidate;
-  };
+  const drafts = [];
   for (const rg of rawGroups) {
     if (!rg || typeof rg !== "object") continue;
     const gObj = rg;
@@ -5472,7 +5782,7 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
       const name = typeof bObj.name === "string" ? bObj.name.trim() : id;
       if (!name) continue;
       buckets.push({
-        id: allocUniqueBucketId(gName, id, name),
+        rawId: id,
         name,
         window: normalizeWindow(bObj.window, id, name),
         remainingFraction: frac,
@@ -5481,14 +5791,14 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
       });
     }
     if (buckets.length > 0) {
-      groups.push({
+      drafts.push({
         name: gName,
         ...gDesc ? { description: gDesc } : {},
         buckets
       });
     }
   }
-  if (groups.length === 0 && typeof obj.response === "string" && obj.response.trim()) {
+  if (drafts.length === 0 && typeof obj.response === "string" && obj.response.trim()) {
     const byGroup = /* @__PURE__ */ new Map();
     for (const line of obj.response.split(/\r?\n/)) {
       const parts = line.split("	").map((s) => s.trim());
@@ -5501,7 +5811,7 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
       if (frac === null) continue;
       const list = byGroup.get(gName) || [];
       list.push({
-        id: allocUniqueBucketId(gName, "", bName),
+        rawId: "",
         name: bName,
         window: normalizeWindow(void 0, "", bName),
         remainingFraction: frac,
@@ -5510,9 +5820,10 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
       byGroup.set(gName, list);
     }
     for (const [gName, buckets] of byGroup.entries()) {
-      if (buckets.length > 0) groups.push({ name: gName, buckets });
+      if (buckets.length > 0) drafts.push({ name: gName, buckets });
     }
   }
+  const groups = finalizeUsageGroups(drafts);
   if (groups.length === 0) return null;
   return {
     available: true,
@@ -5528,8 +5839,7 @@ function sanitizeCachedUsage(raw) {
     return null;
   }
   if (!Array.isArray(obj.groups) || obj.groups.length === 0) return null;
-  const groups = [];
-  const seenIds = /* @__PURE__ */ new Set();
+  const drafts = [];
   for (const rg of obj.groups) {
     if (!rg || typeof rg !== "object") return null;
     const g = rg;
@@ -5541,13 +5851,8 @@ function sanitizeCachedUsage(raw) {
       const frac = clampFraction(b.remainingFraction);
       if (typeof b.id !== "string" || !b.id.trim() || typeof b.name !== "string" || frac === null) return null;
       const win = b.window === "5h" || b.window === "weekly" || b.window === "other" ? b.window : "other";
-      let id = b.id.trim();
-      if (seenIds.has(id)) id = `${g.name.trim()}:${id}`;
-      let suffix = 2;
-      while (seenIds.has(id)) id = `${g.name.trim()}:${b.id.trim()}#${suffix++}`;
-      seenIds.add(id);
       buckets.push({
-        id,
+        rawId: b.id.trim(),
         name: b.name,
         window: win,
         remainingFraction: frac,
@@ -5556,12 +5861,14 @@ function sanitizeCachedUsage(raw) {
       });
     }
     if (buckets.length === 0) return null;
-    groups.push({
-      name: g.name,
+    drafts.push({
+      name: g.name.trim(),
       ...typeof g.description === "string" && g.description ? { description: g.description } : {},
       buckets
     });
   }
+  const groups = finalizeUsageGroups(drafts);
+  if (groups.length === 0) return null;
   return {
     available: true,
     fetchedAt: obj.fetchedAt,
@@ -5841,7 +6148,10 @@ app.api(
       };
     }
     const forceRefresh = data.refresh === "1" || data.refresh === "true";
-    const meta = forceRefresh ? await ensureConversationMeta(conv, 800, true) : getCachedConvMeta(conv, false);
+    let meta = forceRefresh ? await ensureConversationMeta(conv, 800, true) : getCachedConvMeta(conv, false);
+    if (!forceRefresh && !meta) {
+      meta = await ensureConversationMeta(conv, 250, false);
+    }
     const snap = analyzeConversation(appData, conv, {
       running: meta?.runState === "RUN_STATE_RUNNING",
       project: meta?.projectId || void 0,
@@ -6015,6 +6325,7 @@ var bootDirs = findAppDataDirs();
 console.log(`[context_panel] starting; appDataDirs=${bootDirs.join(", ") || "(none)"}`);
 refreshConversationList();
 var recentWarmup = setTimeout(() => {
+  warmSwarmIndex(bootDirs);
   void buildRecentList(bootDirs, false).catch(() => {
   });
 }, 400);

@@ -24,6 +24,7 @@ export function InsightsView(props: {
   usage?: UsageSnapshot | null;
   usageLoading?: boolean;
   usageSyncing?: boolean;
+  quotaNow?: number;
   selectedQuotaIds?: readonly string[];
   onChangeSelectedQuotaIds?: (next: string[]) => void;
   preset: InsightsPreset;
@@ -40,6 +41,7 @@ export function InsightsView(props: {
     usage = null,
     usageLoading = false,
     usageSyncing = false,
+    quotaNow,
     selectedQuotaIds = [],
     onChangeSelectedQuotaIds = () => {},
     preset,
@@ -238,6 +240,7 @@ export function InsightsView(props: {
         usage={usage}
         loading={usageLoading}
         syncing={usageSyncing}
+        nowMs={quotaNow}
         selectedBucketIds={selectedQuotaIds}
         onChangeSelectedBucketIds={onChangeSelectedQuotaIds}
         locale={locale}

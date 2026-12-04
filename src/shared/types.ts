@@ -304,6 +304,8 @@ export interface CheckpointRecord {
   summaryTokens: number;
   afterTokens: number;
   savedTokens: number;
+  estimatedAfterTokens?: number;
+  estimatedSavedTokens?: number;
   preview: string;
   isActive: boolean;
 }
@@ -361,6 +363,7 @@ export interface SessionSummary {
   compactionThresholdSource?: 'observed' | 'estimated';
   compactionThresholdSamples?: number;
   currentPromptTokens: number;
+  currentPromptEstimated?: boolean;
   inputTokens: number;
   cacheReadTokens: number;
   sessionInputTokens: number;
@@ -386,9 +389,6 @@ export interface SessionSummary {
   generatedReasoning: number;
   generatedAnswerTokens: number;
   generatedCallTokens: number;
-  liveReasoning: number;
-  liveAnswerTokens: number;
-  liveCallTokens: number;
   running: boolean;
   project?: string;
   projectId?: string;

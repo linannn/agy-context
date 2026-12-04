@@ -37,6 +37,7 @@ import {
 } from '../src/shared/usageQuota.ts';
 import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet.ts';
 import {
+  ensureConversationMeta,
   isConversationListSettled,
   isKnownTopLevelConversation,
   isTopLevelListLoaded,
@@ -482,6 +483,9 @@ test('getLocalConfigRef discovers workspace rules and loadRuleDetail enforces st
 
 test('Fleet snapshot cache hits on unchanged transcripts, invalidates on write/force, and dir scan cache invalidates cleanly', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ctx-cache-'));
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  resetConversationServiceForTests();
   try {
     const c1 = '33333333-3333-3333-3333-333333333333';
     const c2 = '44444444-4444-4444-4444-444444444444';
@@ -554,6 +558,9 @@ test('Fleet snapshot cache hits on unchanged transcripts, invalidates on write/f
     assert.equal(f4.swarmTitle, 'Late Swarm');
     assert.equal(f4.agents.length, 2);
   } finally {
+    resetConversationServiceForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -949,8 +956,8 @@ test('P0-2, P1-1, P1-2, P1-3, P1-4 & P2-11: conservation, off-by-one delta, live
   assert.equal(snap.checkpoints.length, 0);
   assert.equal(snap.nodes.find((n) => n.seq === 0)?.gone, undefined);
   assert.equal(snap.requests[0]?.cacheReadTokens, 0);
-  // P1-3: liveReasoning stays 0 (thinking only counted in generatedReasoning)
-  assert.equal(snap.summary.liveReasoning, 0);
+  // P1-3: thinking is counted only in generatedReasoning (removed unused liveReasoning field)
+  assert.equal('liveReasoning' in snap.summary, false);
   assert.ok(snap.summary.generatedReasoning > 0);
   // P1-1: assembleAt for request excludes request's own seq; delta between req 4 and req 1 adds [1, 2, 3], not 4
   const at1 = assembleAt(snap.nodes, snap.requests, snap.current, 1);
@@ -1007,12 +1014,12 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v6 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
+    // Seed malformed v7 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v6.json'),
+      join(cacheDir, 'insights-cache.v7.json'),
       JSON.stringify({
-        version: 6,
+        version: 7,
         sessions: {
           bad: { id: 'bad', mtime: 1 },
           badDeletedAt: {
@@ -2161,10 +2168,10 @@ test('Insights v6 preserves core stats for deleted sessions while excluding them
       assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
     }
 
-    // Verify persisted v6 cache marks c1 deleted and redacts prompt text
+    // Verify persisted v7 cache marks c1 deleted and redacts prompt text
     await flushInsightsDiskCacheForTests();
-    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v6.json'), 'utf-8'));
-    assert.equal(rawCache.version, 6);
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v7.json'), 'utf-8'));
+    assert.equal(rawCache.version, 7);
     assert.ok(rawCache.sessions[c1].deletedAt > 0);
     assert.equal(rawCache.sessions[c1].lastUser, '');
     assert.equal(rawCache.sessions[c1].firstSnippet, '');
@@ -2514,7 +2521,7 @@ test('External CR regressions: subagent error with UUID, day-sliced session card
       'fleet snapshot after RPC recovery must not serve stale 20s degraded cache',
     );
 
-    // P1-2: cross-day session card metrics in 'today' range match today's slice, not lifetime total
+    // P1-2 & CR-1: cross-day session card metrics in 'today' range match today's slice (including LLM request steps, not tool calls)
     const crossId = '99997777-7777-4777-8777-777777777777';
     const crossLogs = join(root, 'brain', crossId, '.system_generated', 'logs');
     mkdirSync(crossLogs, { recursive: true });
@@ -2528,7 +2535,18 @@ test('External CR regressions: subagent error with UUID, day-sliced session card
         JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: yestIso, content: 'yesterday heavy work' }),
         JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: yestIso, model: 'gemini-2.5-pro', input_tokens: 900_000, cache_read_tokens: 0, output_tokens: 5_000 }),
         JSON.stringify({ step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: todayIso, content: 'today tiny follow-up' }),
-        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: todayIso, model: 'gemini-2.5-pro', input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 100 }),
+        JSON.stringify({
+          step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: todayIso, model: 'gemini-2.5-pro',
+          input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 100,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/tmp/a.ts' } },
+            { name: 'read_file', args: { Path: '/tmp/b.ts' } },
+            { name: 'read_file', args: { Path: '/tmp/c.ts' } },
+          ],
+        }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file a' }),
+        JSON.stringify({ step_index: 5, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file b' }),
+        JSON.stringify({ step_index: 6, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file c' }),
       ].join('\n'),
     );
     resetInsightsStateForTests();
@@ -2538,11 +2556,14 @@ test('External CR regressions: subagent error with UUID, day-sliced session card
     assert.ok(crossCardToday);
     assert.equal(crossCardToday.billedTokens, 5_100, 'today session card billedTokens must reflect today slice');
     assert.equal(crossCardToday.turns, 1, 'today session card turns must reflect today slice');
+    assert.equal(crossCardToday.steps, 1, 'today session card steps must count LLM requests, not tool/user steps');
+    assert.equal(crossCardToday.toolCalls, 3, 'today session card toolCalls must count today tools');
     const allInsights = buildInsightsSnapshot([root], { preset: 'all' });
     const crossCardAll = allInsights.sessions.find((s) => s.id === crossId);
     assert.ok(crossCardAll);
     assert.equal(crossCardAll.billedTokens, 910_100, 'all-range card keeps full lifetime billedTokens');
     assert.equal(crossCardAll.turns, 2);
+    assert.equal(crossCardAll.steps, 2);
   } finally {
     await flushInsightsDiskCacheForTests();
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -2611,4 +2632,638 @@ test('Quota selection helpers deduplicate bucket IDs, fall back safely, and disa
   const claudeWeeklyId = usage.groups[1].buckets[1].id;
   const multiBadge = buildQuotaBadgeSummary(usage, 'gemini-2.5-pro', [geminiWeeklyId, claudeWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
   assert.equal(multiBadge?.text, '额度 Gemini 周 27% · Claude/GPT 周 90%');
+
+  // CR-5a: conflicting raw IDs must produce identical order-independent IDs regardless of group order
+  const reversedRaw = JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '5h', name: 'Five Hour', window: '5h', remaining_fraction: 1, reset_time: '' },
+              { id: 'weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.9, reset_time: '' },
+            ],
+          },
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: '5h', name: 'Five Hour', window: '5h', remaining_fraction: 0.82, reset_time: '2026-12-04T18:00:00Z' },
+              { id: 'weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.27, reset_time: '2026-12-08T06:00:00Z' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const reversedUsage = parseAgyUsageJson(reversedRaw, 1000);
+  assert.ok(reversedUsage && reversedUsage.available);
+  assert.equal(usage.groups[0].buckets[0].id, 'Gemini Models:5h');
+  assert.equal(usage.groups[1].buckets[0].id, 'Claude and GPT models:5h');
+  assert.equal(reversedUsage.groups[1].buckets[0].id, usage.groups[0].buckets[0].id);
+  assert.equal(reversedUsage.groups[0].buckets[0].id, usage.groups[1].buckets[0].id);
+
+  // Non-conflicting raw IDs stay unchanged for localStorage backwards compatibility
+  const uniqueRaw = JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9, reset_time: '' }] },
+          { name: 'Claude and GPT models', buckets: [{ id: 'claude-5h', name: '5h', window: '5h', remaining_fraction: 0.8, reset_time: '' }] },
+        ],
+      },
+    },
+  });
+  const uniqueUsage = parseAgyUsageJson(uniqueRaw, 1000);
+  assert.equal(uniqueUsage?.groups[0].buckets[0].id, 'gemini-5h');
+  assert.equal(uniqueUsage?.groups[1].buckets[0].id, 'claude-5h');
+});
+
+test('Insights epoch-scoped assistant attribution, async SWR swarm lookup, delegation status contract, and bad members.json guard', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr-round3-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    // CR-3: pre-compaction tool-call-only epoch must NOT be misattributed to answers when post-compaction epoch has only text answers
+    const epochId = '1111aaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const epochLogs = join(root, 'brain', epochId, '.system_generated', 'logs');
+    mkdirSync(epochLogs, { recursive: true });
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(epochLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'run heavy tool calls' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, model: 'gemini-2.5-pro',
+          input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 500, content: '',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'x'.repeat(2000), WaitMsBeforeAsync: 5000 } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: 'ok' }),
+        JSON.stringify({
+          step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, model: 'gemini-2.5-pro',
+          input_tokens: 10_000, cache_read_tokens: 20_000, output_tokens: 400, content: '',
+          tool_calls: [{ name: 'run_command', args: { CommandLine: 'y'.repeat(2000), WaitMsBeforeAsync: 5000 } }],
+        }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: 'done' }),
+        JSON.stringify({
+          step_index: 5, type: 'CHECKPOINT', status: 'DONE', created_at: nowIso,
+          input_tokens: 1_000, cache_read_tokens: 30_000, output_tokens: 1_000, content: 'summary',
+        }),
+        JSON.stringify({ step_index: 6, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'say hi' }),
+        JSON.stringify({
+          step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, model: 'gemini-2.5-pro',
+          input_tokens: 5_000, cache_read_tokens: 0, output_tokens: 100, content: 'Hello there, all finished!',
+        }),
+      ].join('\n'),
+    );
+    const ins = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    const sliceByKey = Object.fromEntries(ins.tokenBreakdown.map((b) => [b.key, b.value]));
+    const sliceSum = ins.tokenBreakdown.reduce((acc, b) => acc + b.value, 0);
+    assert.equal(sliceSum, ins.kpis.billedTokens, 'tokenBreakdown must strictly conserve billedTokens');
+    assert.equal(
+      sliceByKey.answers,
+      100,
+      'pre-compaction tool-call-only assistant prompt tokens must not leak into answers after compaction',
+    );
+    assert.ok(sliceByKey.toolCalls > 15_000, 'pre-compaction tool-call assistant prompt tokens must stay in toolCalls');
+
+    // CR-4 & CR-6b: non-blocking SWR swarm lookup & malformed members.json guard
+    const badCoordId = '2222bbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const badSwarmDir = join(root, 'brain', badCoordId, '.system_generated', 'swarm');
+    mkdirSync(badSwarmDir, { recursive: true });
+    writeFileSync(join(badSwarmDir, 'members.json'), JSON.stringify({ title: 'Corrupt', members: ['not', 'a', 'record'] }));
+    assert.equal(hasSwarmForConversation([root], badCoordId, true), false, 'array members.json must be rejected');
+
+    const swCoordId = '3333cccc-cccc-4ccc-8ccc-cccccccccccc';
+    const swWorkerId = '4444dddd-dddd-4ddd-8ddd-dddddddddddd';
+    const swDir = join(root, 'brain', swCoordId, '.system_generated', 'swarm');
+    mkdirSync(swDir, { recursive: true });
+    writeFileSync(
+      join(swDir, 'members.json'),
+      JSON.stringify({ title: 'Async Swarm', members: { w1: { conversation_id: swWorkerId, role: 'worker' } } }),
+    );
+    const swRoot2 = mkdtempSync(join(tmpdir(), 'agy-cr-swr-'));
+    try {
+      const swDir2 = join(swRoot2, 'brain', swCoordId, '.system_generated', 'swarm');
+      mkdirSync(swDir2, { recursive: true });
+      writeFileSync(
+        join(swDir2, 'members.json'),
+        JSON.stringify({ title: 'SWR Swarm', members: { w1: { conversation_id: swWorkerId, role: 'worker' } } }),
+      );
+      // Cold non-forced call triggers async SWR without blocking and returns false immediately
+      assert.equal(hasSwarmForConversation([swRoot2], swWorkerId, false), false);
+      // Coordinator fast path works synchronously even on cold cache
+      assert.equal(hasSwarmForConversation([swRoot2], swCoordId, false), true);
+      // After async SWR populates cache, non-forced lookup returns true from memory
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(hasSwarmForConversation([swRoot2], swWorkerId, false), true);
+    } finally {
+      rmSync(swRoot2, { recursive: true, force: true });
+    }
+
+    // CR-6a: delegation event status matches FleetTask status vocabulary ('pending', 'done', 'failed')
+    const delParentId = '5555eeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const delMissingId = '6666ffff-ffff-4fff-8fff-ffffffffffff';
+    const delParentLogs = join(root, 'brain', delParentId, '.system_generated', 'logs');
+    mkdirSync(delParentLogs, { recursive: true });
+    writeFileSync(
+      join(delParentLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'delegate' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro',
+          input_tokens: 1000, output_tokens: 50,
+          tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Pending Worker', TypeName: 'research', Prompt: 'check' } }],
+        }),
+        JSON.stringify({
+          step_index: 2, type: 'GENERIC', status: 'DONE',
+          content: JSON.stringify({ conversationId: delMissingId }),
+        }),
+      ].join('\n'),
+    );
+    const delFleet = await buildFleetSnapshot([root], delParentId, { force: true });
+    assert.equal(delFleet.tasks.length, 1);
+    assert.equal(delFleet.tasks[0].status, 'pending');
+    assert.equal(
+      delFleet.events.find((e) => e.kind === 'delegation')?.status,
+      'pending',
+      'delegation event status must match FleetTask.status vocabulary',
+    );
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Post-compact active epoch estimates context from prior baseline + checkpoint summary until next PLANNER_RESPONSE', () => {
+  const baseSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-04T10:00:00Z', content: 'start' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-04T10:00:05Z',
+      model: 'gemini-2.5-pro', input_tokens: 25_000, cache_read_tokens: 0, output_tokens: 300, content: 'reply',
+    },
+    { step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-04T10:01:00Z', content: '/compact' },
+    {
+      step_index: 3, type: 'CHECKPOINT', status: 'DONE', created_at: '2026-12-04T10:01:10Z',
+      input_tokens: 2_000, cache_read_tokens: 398_000, output_tokens: 5_200, content: 'Compacted summary',
+    },
+  ];
+
+  // 1. Immediately after /compact (no post-checkpoint PLANNER_RESPONSE yet)
+  const postCp = buildContextSnapshot(baseSteps, { conversationId: 'conv-post-cp', includeLocalConfig: false });
+  assert.equal(postCp.summary.currentPromptEstimated, true);
+  assert.ok(postCp.current.system > 24_000 && postCp.current.system < 25_000, 'system reuses prior epoch baseline');
+  assert.equal(postCp.current.checkpoint, 5_200, 'checkpoint uses CHECKPOINT.output_tokens');
+  const expectedEst = postCp.current.system + postCp.current.checkpoint;
+  assert.equal(postCp.summary.currentPromptTokens, expectedEst);
+  assert.equal(
+    Object.values(postCp.current).reduce((a, b) => a + b, 0),
+    postCp.summary.currentPromptTokens,
+    'estimated breakdown strictly conserves currentPromptTokens',
+  );
+  assert.equal(postCp.summary.hasPendingTail, false);
+  const cpNode = postCp.nodes.find((n) => n.seq === 3);
+  assert.equal(cpNode?.tokens, 5_200, 'active checkpoint node reflects summary tokens');
+  assert.equal(cpNode?.pending, undefined);
+
+  // Treemap assembly on estimated live view stays conserved
+  const liveView = assembleAt(postCp.nodes, postCp.requests, postCp.current, null);
+  assert.equal(liveView.total, expectedEst);
+  const treeCats = mapOf(liveView, (c) => c, (n) => `+${n}`);
+  assert.equal(treeCats.reduce((acc, c) => acc + c.tokens, 0), expectedEst);
+
+  // Checkpoint keeps observed afterTokens/savedTokens at 0 while exposing estimated values
+  const cpRec = postCp.checkpoints[0];
+  assert.ok(cpRec);
+  assert.equal(cpRec.afterTokens, 0);
+  assert.equal(cpRec.savedTokens, 0);
+  assert.equal(cpRec.estimatedAfterTokens, expectedEst);
+  assert.equal(cpRec.estimatedSavedTokens, 400_000 - expectedEst);
+  const cpEv = postCp.events.find((e) => e.id === 'ev-cp-3');
+  assert.equal(cpEv?.afterTokens, 0);
+  assert.equal(cpEv?.tokensDelta, -(400_000 - expectedEst));
+
+  // 2. Trailing USER_INPUT after /compact before model replies stays pending tail while preserving estimate
+  const withPending = buildContextSnapshot(
+    [
+      ...baseSteps,
+      { step_index: 4, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-04T10:02:00Z', content: 'next task please' },
+    ],
+    { conversationId: 'conv-post-cp-pending', includeLocalConfig: false },
+  );
+  assert.equal(withPending.summary.currentPromptEstimated, true);
+  assert.equal(withPending.summary.currentPromptTokens, expectedEst);
+  assert.equal(withPending.summary.hasPendingTail, true);
+  assert.ok(withPending.summary.pendingTailEstTokens > 0);
+  const pendingLive = assembleAt(withPending.nodes, withPending.requests, withPending.current, null);
+  assert.equal(pendingLive.total, expectedEst);
+  assert.ok(!pendingLive.nodes.some((n) => n.pending));
+
+  // 3. Once next PLANNER_RESPONSE arrives, switches seamlessly back to exact observed promptTokens
+  const calibrated = buildContextSnapshot(
+    [
+      ...baseSteps,
+      { step_index: 4, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-04T10:02:00Z', content: 'next task please' },
+      {
+        step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-04T10:02:05Z',
+        model: 'gemini-2.5-pro', input_tokens: 33_000, cache_read_tokens: 0, output_tokens: 150, content: 'done',
+      },
+    ],
+    { conversationId: 'conv-post-cp-calibrated', includeLocalConfig: false },
+  );
+  assert.equal(calibrated.summary.currentPromptEstimated, undefined);
+  assert.equal(calibrated.summary.currentPromptTokens, 33_000);
+  assert.equal(calibrated.checkpoints[0]?.afterTokens, 33_000);
+  assert.equal(calibrated.checkpoints[0]?.savedTokens, 367_000);
+  assert.equal(calibrated.checkpoints[0]?.estimatedAfterTokens, undefined);
+  assert.equal(calibrated.checkpoints[0]?.estimatedSavedTokens, undefined);
+});
+
+test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malformed board/view & v7 cache', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-cr-round2-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  resetConversationServiceForTests();
+  try {
+    // 1. CR-2: Subagent with USER_INPUT only -> pending; mid-tool GENERIC / tool-call PLANNER_RESPONSE -> in_progress; final answer -> done
+    const parentId = '1111aaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const userOnlyId = '2222bbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const midToolId = '3333cccc-cccc-4ccc-8ccc-cccccccccccc';
+    const toolCallEndId = '4444dddd-dddd-4ddd-8ddd-dddddddddddd';
+    const doneSubId = '5555eeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const writeLogs = (id: string, rows: unknown[]) => {
+      const dir = join(root, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript_full.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n'));
+    };
+
+    writeLogs(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'spawn 4 subs' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro',
+        input_tokens: 1000, output_tokens: 80,
+        tool_calls: [
+          { name: 'invoke_subagent', args: { Role: 'UserOnly', TypeName: 'research', Prompt: 'p1' } },
+          { name: 'invoke_subagent', args: { Role: 'MidTool', TypeName: 'research', Prompt: 'p2' } },
+          { name: 'invoke_subagent', args: { Role: 'ToolCallEnd', TypeName: 'research', Prompt: 'p3' } },
+          { name: 'invoke_subagent', args: { Role: 'DoneSub', TypeName: 'research', Prompt: 'p4' } },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: userOnlyId }) },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: midToolId }) },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: toolCallEndId }) },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: doneSubId }) },
+    ]);
+    writeLogs(userOnlyId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'p1' },
+    ]);
+    writeLogs(midToolId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'p2' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro',
+        input_tokens: 800, output_tokens: 40,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'file body' },
+    ]);
+    writeLogs(toolCallEndId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'p3' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro',
+        input_tokens: 800, output_tokens: 40,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/b' } }],
+      },
+    ]);
+    writeLogs(doneSubId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'p4' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro',
+        input_tokens: 800, output_tokens: 40, content: 'all done',
+      },
+    ]);
+
+    const subFleet = await buildFleetSnapshot([root], parentId, { force: true });
+    const statusByOwner = new Map(subFleet.tasks.map((t) => [t.ownerId, t.status]));
+    const evStatusByTo = new Map(subFleet.events.filter((e) => e.kind === 'delegation').map((e) => [e.toId, e.status]));
+    assert.equal(statusByOwner.get(userOnlyId), 'pending', 'USER_INPUT-only subagent must not be done');
+    assert.equal(evStatusByTo.get(userOnlyId), 'pending');
+    assert.equal(statusByOwner.get(midToolId), 'in_progress', 'mid-tool subagent must be in_progress');
+    assert.equal(statusByOwner.get(toolCallEndId), 'in_progress', 'tool-call-tail subagent must be in_progress');
+    assert.equal(statusByOwner.get(doneSubId), 'done', 'answer-tail subagent must be done');
+
+    // 2. CR-3: Swarm re-read membership check + malformed board.jsonl / view.json robustness
+    const coordId = '6666aaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const workerId = '7777bbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const swarmDir = join(root, 'brain', coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeLogs(coordId, [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'coord' }]);
+    writeLogs(workerId, [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'worker' }]);
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Robust Swarm',
+        members: { worker1: { conversation_id: workerId, role: 'reviewer' } },
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      [
+        'null',
+        '[1,2,3]',
+        JSON.stringify({ seq: 'bad-seq', agent: 123, text: 'fallback seq' }),
+        JSON.stringify({ seq: 5, agent: 'worker1', text: 'first dup' }),
+        JSON.stringify({ seq: 5, agent: 'worker1', text: 'second dup' }),
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(swarmDir, 'view.json'),
+      JSON.stringify({
+        workstreams: [
+          null,
+          { title: 123 },
+          { id: 'dup', title: 'Task A', owners: 'worker1', state: 'active', note: 99 },
+          { id: 'dup', title: 'Task B', owners: ['worker1'], state: 'done', note: 'ok' },
+        ],
+      }),
+    );
+
+    const swSnap = await buildFleetSnapshot([root], workerId, { force: true });
+    assert.equal(swSnap.source, 'swarm');
+    const boardEvs = swSnap.events.filter((e) => e.kind === 'board');
+    assert.equal(boardEvs.length, 3);
+    assert.equal(new Set(boardEvs.map((e) => e.id)).size, 3, 'duplicate board seq must yield unique ids');
+    assert.ok(boardEvs.every((e) => typeof e.seq === 'number' && Number.isFinite(e.seq)), 'board seq must be finite');
+    const wsTasks = swSnap.tasks.filter((t) => t.kind === 'workstream');
+    assert.equal(wsTasks.length, 2);
+    assert.equal(new Set(wsTasks.map((t) => t.id)).size, 2, 'duplicate workstream ids must be deduplicated');
+    assert.equal(wsTasks[0]?.ownerName, 'coordinator', 'non-array owners string must not slice single char');
+    assert.equal(wsTasks[0]?.description, undefined, 'non-string note must be ignored');
+    assert.equal(wsTasks[1]?.ownerId, workerId);
+    assert.equal(wsTasks[1]?.description, 'ok');
+
+    // Removing worker from members.json must immediately fail membership check even within scan TTL
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({ title: 'Robust Swarm', members: {} }),
+    );
+    assert.equal(hasSwarmForConversation([root], workerId, false), false, 'removed worker must not match cached swarm');
+    const afterRemove = await buildFleetSnapshot([root], workerId);
+    assert.equal(afterRemove.source, 'none', 'removed worker must drop swarm on cache-invalidated rebuild');
+
+    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v7.json
+    const cacheDir = join(root, 'cache');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'insights-cache.v6.json'),
+      JSON.stringify({ version: 6, sessions: { [doneSubId]: { id: doneSubId, mtime: 9999999999999, size: 1 } } }),
+    );
+    const ins = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.ok(ins.kpis.sessions >= 1);
+    await flushInsightsDiskCacheForTests();
+    const v7Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v7.json'), 'utf-8'));
+    assert.equal(v7Raw.version, 7);
+    assert.ok(v7Raw.sessions[doneSubId], 'v7 cache should index live sessions freshly');
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round 3: send_message completion, RUN_STATE_IDLE taskStatus, Swarm migration rescan & ancestor O(1) hasSwarm', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-cr-round3-'));
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+  const parentId = 'aaaa0000-0000-4000-8000-000000000001';
+  const sendMsgSubId = 'bbbb0000-0000-4000-8000-000000000002';
+  const idleMidToolId = 'cccc0000-0000-4000-8000-000000000003';
+  const runningMidToolId = 'dddd0000-0000-4000-8000-000000000004';
+  const coordA = 'eeee0000-0000-4000-8000-000000000005';
+  const coordB = 'ffff0000-0000-4000-8000-000000000006';
+  const workerId = '11110000-0000-4000-8000-000000000007';
+  const childOfCoordB = '22220000-0000-4000-8000-000000000008';
+
+  const mockMeta: Record<string, Record<string, unknown>> = {
+    [parentId]: {
+      id: parentId,
+      metadata: {},
+      annotations: { title: 'Parent' },
+      state: { runState: 'RUN_STATE_IDLE' },
+    },
+    [sendMsgSubId]: {
+      id: sendMsgSubId,
+      metadata: { parentConversationId: parentId, rootConversationId: parentId },
+      annotations: { title: 'Reporter' },
+      state: { runState: 'RUN_STATE_IDLE' },
+    },
+    [idleMidToolId]: {
+      id: idleMidToolId,
+      metadata: { parentConversationId: parentId, rootConversationId: parentId },
+      annotations: { title: 'Stopped Mid Tool' },
+      state: { runState: 'RUN_STATE_IDLE' },
+    },
+    [runningMidToolId]: {
+      id: runningMidToolId,
+      metadata: { parentConversationId: parentId, rootConversationId: parentId },
+      annotations: { title: 'Running Mid Tool' },
+      state: { runState: 'RUN_STATE_RUNNING' },
+    },
+    [childOfCoordB]: {
+      id: childOfCoordB,
+      metadata: { parentConversationId: coordB, rootConversationId: coordB },
+      annotations: { title: 'Child of CoordB' },
+      state: { runState: 'RUN_STATE_IDLE' },
+    },
+  };
+
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url?.endsWith('/GetConversation')) {
+        const hit = mockMeta[String(body.conversationId || '')];
+        if (hit) {
+          res.end(JSON.stringify(hit));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+        return;
+      }
+      if (req.url?.endsWith('/ListConversations') && body.parentConversationId === parentId) {
+        res.end(
+          JSON.stringify({
+            conversations: [mockMeta[sendMsgSubId], mockMeta[idleMidToolId], mockMeta[runningMidToolId]],
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+
+  const writeLogs = (id: string, rows: unknown[]) => {
+    const dir = join(root, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript_full.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n'));
+  };
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf';
+    resetConversationServiceForTests();
+
+    writeLogs(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'spawn 3 subs' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-2.5-pro',
+        input_tokens: 1000,
+        output_tokens: 80,
+        tool_calls: [
+          { name: 'invoke_subagent', args: { Role: 'Reporter', TypeName: 'research', Prompt: 'report back' } },
+          { name: 'invoke_subagent', args: { Role: 'StoppedSub', TypeName: 'research', Prompt: 'stopped mid tool' } },
+          { name: 'invoke_subagent', args: { Role: 'RunningSub', TypeName: 'research', Prompt: 'still running' } },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: sendMsgSubId }) },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: idleMidToolId }) },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', content: JSON.stringify({ conversationId: runningMidToolId }) },
+    ]);
+
+    // Subagent finishing on send_message tool result (DONE) -> agent 'done' & task 'done'
+    writeLogs(sendMsgSubId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'report back' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-2.5-pro',
+        input_tokens: 600,
+        output_tokens: 40,
+        tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: 'done report' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'sent' },
+    ]);
+
+    // Subagent explicitly RUN_STATE_IDLE while stopped mid-tool -> task 'pending' (not permanently in_progress)
+    writeLogs(idleMidToolId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'stopped mid tool' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-2.5-pro',
+        input_tokens: 600,
+        output_tokens: 40,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.ts' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'contents' },
+    ]);
+
+    // Subagent explicitly RUN_STATE_RUNNING mid-tool -> task 'in_progress'
+    writeLogs(runningMidToolId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'still running' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-2.5-pro',
+        input_tokens: 600,
+        output_tokens: 40,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/b.ts' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', content: 'contents' },
+    ]);
+
+    const subFleet = await buildFleetSnapshot([root], parentId, { force: true });
+    const agentStatusById = new Map(subFleet.agents.map((a) => [a.id, a.status]));
+    const taskStatusByOwner = new Map(subFleet.tasks.map((t) => [t.ownerId, t.status]));
+
+    assert.equal(agentStatusById.get(sendMsgSubId), 'done', 'send_message DONE tail must derive agent done');
+    assert.equal(taskStatusByOwner.get(sendMsgSubId), 'done', 'send_message DONE tail must mark task done');
+    assert.equal(agentStatusById.get(idleMidToolId), 'idle');
+    assert.equal(
+      taskStatusByOwner.get(idleMidToolId),
+      'pending',
+      'explicitly RUN_STATE_IDLE unfinished subagent must not stick in in_progress',
+    );
+    assert.equal(agentStatusById.get(runningMidToolId), 'running');
+    assert.equal(taskStatusByOwner.get(runningMidToolId), 'in_progress');
+
+    // Swarm migration without changing brain/ top-level directory mtime: pre-create coordA & coordB dirs first
+    writeLogs(coordA, [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'coord A' }]);
+    writeLogs(coordB, [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'coord B' }]);
+    writeLogs(workerId, [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'worker' }]);
+    writeLogs(childOfCoordB, [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'child' }]);
+
+    const swarmDirA = join(root, 'brain', coordA, '.system_generated', 'swarm');
+    const swarmDirB = join(root, 'brain', coordB, '.system_generated', 'swarm');
+    mkdirSync(swarmDirA, { recursive: true });
+    writeFileSync(
+      join(swarmDirA, 'members.json'),
+      JSON.stringify({ title: 'Swarm A', members: { w1: { conversation_id: workerId, role: 'worker' } } }),
+    );
+
+    const beforeMigrate = await buildFleetSnapshot([root], workerId, { force: true });
+    assert.equal(beforeMigrate.source, 'swarm');
+    assert.equal(beforeMigrate.rootId, coordA);
+
+    // Migrate worker from coordA -> coordB without touching brain/ top-level entries
+    writeFileSync(join(swarmDirA, 'members.json'), JSON.stringify({ title: 'Swarm A', members: {} }));
+    mkdirSync(swarmDirB, { recursive: true });
+    writeFileSync(
+      join(swarmDirB, 'members.json'),
+      JSON.stringify({ title: 'Swarm B', members: { w1: { conversation_id: workerId, role: 'worker' } } }),
+    );
+
+    const afterMigrate = await buildFleetSnapshot([root], workerId);
+    assert.equal(afterMigrate.source, 'swarm', 'migrated worker must detect new swarm within TTL');
+    assert.equal(afterMigrate.rootId, coordB, 'migrated worker must resolve new coordinator');
+
+    // O(1) ancestor coordinator detection in hasSwarmForConversation using cached parent meta
+    const childMeta = await ensureConversationMeta(childOfCoordB, 500, true);
+    assert.equal(childMeta?.parentConversationId, coordB);
+    assert.equal(
+      hasSwarmForConversation([root], childOfCoordB, false),
+      true,
+      'hasSwarmForConversation must detect parent coordinator swarm in O(1)',
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    resetConversationServiceForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

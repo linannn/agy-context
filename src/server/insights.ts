@@ -116,7 +116,7 @@ interface IndexedSessionSummary {
 }
 
 interface DiskCachePayload {
-  version: 6;
+  version: 7;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -436,7 +436,7 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
 
 function cacheFilePath(): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
-  return join(dir, 'insights-cache.v6.json');
+  return join(dir, 'insights-cache.v7.json');
 }
 
 function toLocalHourKey(ts: number): string {
@@ -462,7 +462,7 @@ function loadDiskCacheOnce(): void {
   try {
     if (!existsSync(p)) return;
     const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 6 && isPlainObj(parsed.sessions)) {
+    if (parsed?.version === 7 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (isUnsafeObjectKey(id)) continue;
         const clean = sanitizeLoadedSession(id, entry);
@@ -526,7 +526,7 @@ function flushDiskCache(targetPath?: string): void {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 6, sessions });
+    const payload = JSON.stringify({ version: 7, sessions });
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -649,9 +649,18 @@ function buildIndexedSummaryFromSnap(
     return hourly[hr];
   };
 
-  const nodeBySeq = new Map(snap.nodes.map((n) => [n.seq, n]));
-  const liveAnsW = Math.max(0, snap.summary.liveAnswerTokens || 0);
-  const liveCallW = Math.max(0, snap.summary.liveCallTokens || 0);
+  const nodeBySeq = new Map<number, (typeof snap.nodes)[number]>();
+  const nodeIdxBySeq = new Map<number, number>();
+  for (let i = 0; i < snap.nodes.length; i++) {
+    const n = snap.nodes[i];
+    nodeBySeq.set(n.seq, n);
+    nodeIdxBySeq.set(n.seq, i);
+  }
+  const genAnsW = Math.max(0, snap.summary.generatedAnswerTokens || 0);
+  const genCallW = Math.max(0, snap.summary.generatedCallTokens || 0);
+  let nodeCursor = 0;
+  let epochAnsW = 0;
+  let epochCallW = 0;
   const sessionSlices = emptyBilledSlices();
   const daySpan = new Map<string, { min: number; max: number }>();
   const trackDayTs = (day: string, ts: number): void => {
@@ -682,11 +691,44 @@ function buildIndexedSummaryFromSnap(
     cur.toolBusyMs += r.toolBusyMs;
     cur.overheadMs += r.overheadMs;
 
-    // Exact per-request 8-slice attribution (conserves r.total + r.outputTokens with zero last-frame drift)
+    // Exact per-request 8-slice attribution using epoch-local assistant weights up to this request
+    const rNodeIdx = nodeIdxBySeq.get(r.seq);
+    if (rNodeIdx !== undefined) {
+      if (rNodeIdx < nodeCursor) {
+        nodeCursor = 0;
+        epochAnsW = 0;
+        epochCallW = 0;
+      }
+      while (nodeCursor < rNodeIdx) {
+        const n = snap.nodes[nodeCursor++];
+        if (n.cat === 'checkpoint') {
+          epochAnsW = 0;
+          epochCallW = 0;
+        } else if (n.cat === 'assistant') {
+          const rawA = Math.max(0, n.answerTokens || 0);
+          const rawC = Math.max(0, n.callTokens || 0);
+          const weight = n.tokens > 0 ? n.tokens : n.estTokens;
+          if (weight > 0 && rawA + rawC > 0) {
+            const [aW, cW] = distributeInteger(weight, [rawA, rawC]);
+            epochAnsW += aW;
+            epochCallW += cW;
+          } else if (rawA + rawC > 0) {
+            epochAnsW += rawA;
+            epochCallW += rawC;
+          } else if (weight > 0) {
+            epochAnsW += weight;
+          }
+        }
+      }
+    }
     let pAns = r.assistant;
     let pCall = 0;
-    if (r.assistant > 0 && liveAnsW + liveCallW > 0) {
-      [pAns, pCall] = distributeInteger(r.assistant, [liveAnsW, liveCallW]);
+    if (r.assistant > 0) {
+      if (epochAnsW + epochCallW > 0) {
+        [pAns, pCall] = distributeInteger(r.assistant, [epochAnsW, epochCallW]);
+      } else if (genAnsW + genCallW > 0) {
+        [pAns, pCall] = distributeInteger(r.assistant, [genAnsW, genCallW]);
+      }
     }
     const rNode = nodeBySeq.get(r.seq);
     const rThinkW = Math.max(0, rNode?.reasoningTokens || 0);
@@ -1677,9 +1719,7 @@ export function buildInsightsSnapshot(
         ? sessCacheRead / sessPromptTotal
         : 0
       : s.cacheHitRate;
-    const sessSteps = sliceByDay
-      ? Math.min(s.steps, sessTurns + sessLlmCalls + sessToolCalls + sessCompactions)
-      : s.steps;
+    const sessSteps = sliceByDay ? Math.min(s.steps, sessLlmCalls) : s.steps;
 
     sessions.push({
       id: s.id,

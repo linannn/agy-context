@@ -206,11 +206,21 @@ export function OverviewResourcesCard(props: {
                     <div className="ci-res-main">
                       <span className="ci-res-title">
                         Step #{cp.stepIndex} · {fmtCompact(cp.beforeTokens)} →{' '}
-                        {cp.afterTokens ? fmtCompact(cp.afterTokens) : '—'}
+                        {cp.afterTokens
+                          ? fmtCompact(cp.afterTokens)
+                          : cp.estimatedAfterTokens
+                            ? `~${fmtCompact(cp.estimatedAfterTokens)}`
+                            : '—'}
                       </span>
                       <span className="ci-res-path">{cp.preview}</span>
                     </div>
-                    <div className="ci-res-meta">{cp.savedTokens ? `省 ${fmtCompact(cp.savedTokens)}` : ''}</div>
+                    <div className="ci-res-meta">
+                      {cp.savedTokens
+                        ? `省 ${fmtCompact(cp.savedTokens)}`
+                        : cp.estimatedSavedTokens
+                          ? `预计省 ~${fmtCompact(cp.estimatedSavedTokens)}`
+                          : ''}
+                    </div>
                   </button>
                 ))}
               </div>

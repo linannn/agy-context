@@ -23,6 +23,7 @@ import { HotspotsTab } from './components/HotspotsTab.tsx';
 import { InspectorTab, type InspectorJump } from './components/InspectorTab.tsx';
 import { FleetView } from './components/FleetView.tsx';
 import { InsightsView } from './components/InsightsView.tsx';
+import { ConversationPicker } from './components/ConversationPicker.tsx';
 import {
   buildQuotaBadgeSummary,
   loadSelectedQuotaIds,
@@ -77,6 +78,7 @@ export function App() {
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageSyncing, setUsageSyncing] = useState(false);
+  const [quotaNow, setQuotaNow] = useState(() => Date.now());
   const [selectedQuotaIds, setSelectedQuotaIds] = useState<string[]>(() => loadSelectedQuotaIds());
 
   const handleChangeSelectedQuotaIds = useCallback((next: string[]) => {
@@ -113,6 +115,7 @@ export function App() {
   const usageInFlightRef = useRef(false);
   const usageStaleTimerRef = useRef<number>(0);
   const usageStaleAttemptsRef = useRef(0);
+  const usageLastAutoRefreshRef = useRef(0);
   const warmedInsightsRef = useRef(false);
   const warmedFleetConvRef = useRef('');
 
@@ -401,13 +404,14 @@ export function App() {
   }, [tab, insightsBackfillRunning, insightsError, loadInsightsNow]);
 
   // Async account quota fetch (backed by server-side agy usage --json cache & SWR)
-  const loadUsageNow = useCallback(async (force = false, isStaleFollowup = false) => {
+  const loadUsageNow = useCallback(async (force = false, isStaleFollowup = false, silent = false) => {
     if (!force && usageInFlightRef.current) return;
     const seq = ++usageSeqRef.current;
     usageInFlightRef.current = true;
+    usageLastAutoRefreshRef.current = Date.now();
     window.clearTimeout(usageStaleTimerRef.current);
     if (!isStaleFollowup) usageStaleAttemptsRef.current = 0;
-    if (!isStaleFollowup) setUsageLoading(true);
+    if (!isStaleFollowup && !silent) setUsageLoading(true);
     try {
       const data = await fetchUsage(force);
       if (seq !== usageSeqRef.current) return;
@@ -418,7 +422,7 @@ export function App() {
         usageStaleAttemptsRef.current += 1;
         setUsageSyncing(true);
         usageStaleTimerRef.current = window.setTimeout(() => {
-          void loadUsageNow(false, true);
+          void loadUsageNow(false, true, true);
         }, 5500);
       } else {
         usageStaleAttemptsRef.current = 0;
@@ -447,6 +451,31 @@ export function App() {
       window.clearTimeout(usageStaleTimerRef.current);
     };
   }, [loadUsageNow]);
+
+  useEffect(() => {
+    if (!usage?.available) return;
+    setQuotaNow(Date.now());
+    const syncNow = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      setQuotaNow(now);
+      const cur = usageRef.current;
+      if (
+        cur &&
+        now - cur.fetchedAt >= 5 * 60_000 &&
+        now - usageLastAutoRefreshRef.current >= 5 * 60_000 &&
+        !usageInFlightRef.current
+      ) {
+        void loadUsageNow(false, false, true);
+      }
+    };
+    const timer = window.setInterval(syncNow, 60_000);
+    document.addEventListener('visibilitychange', syncNow);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', syncNow);
+    };
+  }, [usage?.available, usage?.fetchedAt, loadUsageNow]);
 
   useEffect(() => {
     if (tab !== 'insights') return;
@@ -602,17 +631,15 @@ export function App() {
       : '自动跟随当前会话';
 
   const quotaBadge = useMemo(
-    () => buildQuotaBadgeSummary(usage, s?.model || s?.shortModel, selectedQuotaIds),
-    [usage, s?.model, s?.shortModel, selectedQuotaIds],
+    () => buildQuotaBadgeSummary(usage, s?.model || s?.shortModel, selectedQuotaIds, quotaNow),
+    [usage, s?.model, s?.shortModel, selectedQuotaIds, quotaNow],
   );
-  const showMetaBar =
-    tab !== 'insights' &&
-    Boolean(
-      s?.model ||
-        (s?.isMultiModel && displaySnap && displaySnap.models.length > 1) ||
-        (displaySnap?.found && displaySnap.counts.compactions > 0) ||
-        quotaBadge,
-    );
+  const showMetaBar = Boolean(
+    s?.model ||
+      (s?.isMultiModel && displaySnap && displaySnap.models.length > 1) ||
+      (displaySnap?.found && displaySnap.counts.compactions > 0) ||
+      quotaBadge,
+  );
 
   const groupedRecent = useMemo(() => {
     const curProjId = s?.projectId || '';
@@ -694,66 +721,32 @@ export function App() {
       {/* Sticky Header with Unified Tab Bar */}
       <header ref={headerRef} className="ci-header">
         <div className="ci-header-row">
-          <div className="ci-title-select-wrap" title={`${displayTitle}（点击切换本地会话）`}>
-            <select
-              className="ci-title-select"
-              aria-label="选择会话"
-              value={manualConv}
-              onChange={(e) => {
-                const next = e.target.value;
-                setManualConv(next);
-                setReturnFromTab(null);
-                setInspectorJump(null);
-                setTimelineJump(null);
-                etagRef.current = '';
-                if (tab === 'insights') {
-                  setTab('overview');
-                  requestAnimationFrame(scrollPageToTop);
-                }
-              }}
-            >
-              <option value="">{defaultConvLabel}</option>
-              {manualConv && !groupedRecent.hasManualInList ? (
-                <option value={manualConv}>
-                  {snap?.conversationId === manualConv && snap?.title ? snap.title : manualConv.slice(0, 8)}
-                </option>
-              ) : null}
-              {groupedRecent.sameProject.length > 0 ? (
-                <optgroup label={groupedRecent.projectLabel ? `当前项目 · ${groupedRecent.projectLabel}` : '当前项目'}>
-                  {groupedRecent.sameProject.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.running ? '● ' : ''}
-                      {c.title || c.id.slice(0, 8)}
-                    </option>
-                  ))}
-                </optgroup>
-              ) : null}
-              {groupedRecent.otherProjects.length > 0 ? (
-                groupedRecent.sameProject.length > 0 ? (
-                  <optgroup label="其他项目">
-                    {groupedRecent.otherProjects.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.running ? '● ' : ''}
-                        {c.title || c.id.slice(0, 8)}
-                        {c.project ? ` [${c.project}]` : ''}
-                      </option>
-                    ))}
-                  </optgroup>
-                ) : (
-                  groupedRecent.otherProjects.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.running ? '● ' : ''}
-                      {c.title || c.id.slice(0, 8)}
-                      {c.project ? ` [${c.project}]` : ''}
-                    </option>
-                  ))
-                )
-              ) : null}
-            </select>
-            <svg className="ci-title-caret" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M5 6.2 8 3.2 11 6.2M5 9.8 8 12.8 11 9.8" />
-            </svg>
-          </div>
+          <ConversationPicker
+            value={manualConv}
+            displayTitle={displayTitle}
+            defaultConvLabel={defaultConvLabel}
+            manualFallbackLabel={
+              manualConv && !groupedRecent.hasManualInList
+                ? snap?.conversationId === manualConv && snap?.title
+                  ? snap.title
+                  : manualConv.slice(0, 8)
+                : null
+            }
+            sameProject={groupedRecent.sameProject}
+            otherProjects={groupedRecent.otherProjects}
+            projectLabel={groupedRecent.projectLabel}
+            onSelect={(next) => {
+              setManualConv(next);
+              setReturnFromTab(null);
+              setInspectorJump(null);
+              setTimelineJump(null);
+              etagRef.current = '';
+              if (tab === 'insights') {
+                setTab('overview');
+                requestAnimationFrame(scrollPageToTop);
+              }
+            }}
+          />
 
           <button
             type="button"
@@ -813,7 +806,7 @@ export function App() {
                 type="button"
                 className={`ci-badge ci-badge-quota tone-${quotaBadge.tone} ci-badge-btn`}
                 title={quotaBadge.title}
-                onClick={() => switchTab('insights')}
+                onClick={() => (tab === 'insights' ? scrollPageToTop() : switchTab('insights'))}
               >
                 <span className="ci-badge-text">{quotaBadge.text}</span>
               </button>
@@ -1006,6 +999,7 @@ export function App() {
             usage={usage}
             usageLoading={usageLoading}
             usageSyncing={usageSyncing}
+            quotaNow={quotaNow}
             selectedQuotaIds={selectedQuotaIds}
             onChangeSelectedQuotaIds={handleChangeSelectedQuotaIds}
             preset={insightsPreset}

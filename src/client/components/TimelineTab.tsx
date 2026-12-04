@@ -33,7 +33,12 @@ function formatEventTitle(ev: ContextEventRecord): string {
   }
   if (ev.kind === 'compaction') {
     const saved = ev.tokensDelta && ev.tokensDelta < 0 ? Math.abs(ev.tokensDelta) : 0;
-    return saved > 0 ? `上下文压缩（释放 ${fmtCompact(saved)}）` : '上下文压缩';
+    if (saved > 0) {
+      return ev.afterTokens
+        ? `上下文压缩（释放 ${fmtCompact(saved)}）`
+        : `上下文压缩（预计释放 ~${fmtCompact(saved)}）`;
+    }
+    return '上下文压缩';
   }
   if (ev.kind === 'model') {
     const pair = ev.label.replace(/^Model switched:\s*/i, '');
@@ -643,7 +648,16 @@ export function TimelineTab(props: {
                             触发上下文压缩 (Step #{cp.stepIndex})
                           </span>
                           <span className="ci-tl-time">{fmtTime(cp.createdAt)}</span>
-                          {cp.savedTokens > 0 ? <span className="ci-delta-pill">释放 {fmtCompact(cp.savedTokens)}</span> : null}
+                          {cp.savedTokens > 0 ? (
+                            <span className="ci-delta-pill">释放 {fmtCompact(cp.savedTokens)}</span>
+                          ) : cp.estimatedSavedTokens && cp.estimatedSavedTokens > 0 ? (
+                            <span
+                              className="ci-delta-pill"
+                              title="基于上轮系统底座与压缩摘要预估，下次模型请求后自动校准"
+                            >
+                              预计释放 ~{fmtCompact(cp.estimatedSavedTokens)}
+                            </span>
+                          ) : null}
                           <span className="spacer" />
                           <button type="button" className="ci-ghost-btn" onClick={() => onJumpStep(cp.stepIndex)}>
                             查看摘要

@@ -68,9 +68,9 @@ export function fmtTime(ts: number | string | undefined | null): string {
   return Number.isFinite(ms) && ms > 0 ? timeFmt.format(new Date(ms)) : '';
 }
 
-export function fmtRelativeTime(ts: number, locale: 'zh' | 'en' = 'zh'): string {
+export function fmtRelativeTime(ts: number, locale: 'zh' | 'en' = 'zh', nowMs = Date.now()): string {
   if (!ts) return '';
-  const diff = Math.max(0, Date.now() - ts);
+  const diff = Math.max(0, nowMs - ts);
   const sec = Math.floor(diff / 1000);
   if (sec < 60) return locale === 'zh' ? '刚刚' : 'just now';
   const min = Math.floor(sec / 60);

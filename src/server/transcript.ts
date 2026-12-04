@@ -521,6 +521,8 @@ export function buildContextSnapshot(
   let hasPendingTail = false;
   let pendingTailEstTokens = 0;
   let currentPromptTokens = 0;
+  let currentPromptEstimated = false;
+  let lastObservedBaselineTokens = 0;
   let activeCurrentBreakdown = emptyBreakdown();
 
   for (const ep of epochs) {
@@ -534,6 +536,22 @@ export function buildContextSnapshot(
 
     if (epPlanners.length === 0) {
       if (isActive) {
+        if (ep.cpIdx >= 0) {
+          // Immediately after /compact (before the next PLANNER_RESPONSE):
+          // estimate active context from prior epoch system baseline + checkpoint summary tokens
+          const cpStep = steps[ep.cpIdx];
+          const cpTok = cpStep.outputTokens > 0 ? cpStep.outputTokens : estimateTextTokens(cpStep.rawContent);
+          ep.checkpointTokens = cpTok;
+          ep.baselineTokens = lastObservedBaselineTokens;
+          cpStep.tokens = cpTok;
+          activeCurrentBreakdown = {
+            ...emptyBreakdown(),
+            system: ep.baselineTokens,
+            checkpoint: cpTok,
+          };
+          currentPromptTokens = ep.baselineTokens + cpTok;
+          currentPromptEstimated = currentPromptTokens > 0;
+        }
         let pendingCount = 0;
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
           if (steps[i].cat !== 'checkpoint') {
@@ -693,6 +711,9 @@ export function buildContextSnapshot(
         tool: rawCat.tool,
       };
       reqBreakdownByIdx.set(p.idx, bd);
+      if (p === latestP && bd.system > 0) {
+        lastObservedBaselineTokens = bd.system;
+      }
       if (isActive && p === latestP) {
         activeCurrentBreakdown = bd;
       }
@@ -723,6 +744,17 @@ export function buildContextSnapshot(
             catSteps[m].tokens = scaled[m];
           }
         }
+      }
+    }
+  }
+
+  // Populate estimated post-compaction footprint on the active checkpoint while awaiting next PLANNER_RESPONSE
+  if (currentPromptEstimated && currentPromptTokens > 0) {
+    const activeCp = checkpoints.find((c) => c.isActive);
+    if (activeCp && activeCp.afterTokens === 0) {
+      activeCp.estimatedAfterTokens = currentPromptTokens;
+      if (activeCp.beforeTokens > 0) {
+        activeCp.estimatedSavedTokens = Math.max(0, activeCp.beforeTokens - currentPromptTokens);
       }
     }
   }
@@ -775,6 +807,9 @@ export function buildContextSnapshot(
 
     if (s.type === 'CHECKPOINT' && !s.hasError) {
       const cp = checkpoints.find((c) => c.stepIndex === s.stepIndex);
+      const observedSaved = cp && cp.savedTokens > 0 ? cp.savedTokens : 0;
+      const estSaved = observedSaved === 0 && cp?.estimatedSavedTokens && cp.estimatedSavedTokens > 0 ? cp.estimatedSavedTokens : 0;
+      const displaySaved = observedSaved || estSaved;
       events.push({
         id: `ev-cp-${s.stepIndex}`,
         seq: s.stepIndex,
@@ -783,9 +818,14 @@ export function buildContextSnapshot(
         turn: s.turn,
         step: turnStepCounters.get(s.turn) || 0,
         kind: 'compaction',
-        label: cp && cp.savedTokens > 0 ? `Context compacted (saved ${cp.savedTokens.toLocaleString()} tok)` : 'Context compacted',
+        label:
+          observedSaved > 0
+            ? `Context compacted (saved ${observedSaved.toLocaleString()} tok)`
+            : estSaved > 0
+              ? `Context compacted (est. saved ~${estSaved.toLocaleString()} tok)`
+              : 'Context compacted',
         detail: cp?.preview,
-        tokensDelta: cp && cp.savedTokens > 0 ? -cp.savedTokens : undefined,
+        tokensDelta: displaySaved > 0 ? -displaySaved : undefined,
         beforeTokens: cp?.beforeTokens,
         afterTokens: cp?.afterTokens,
         inActiveWindow: s.inActiveWindow,
@@ -797,8 +837,13 @@ export function buildContextSnapshot(
         kind: 'compaction',
         anchor: 'boundary',
         label: 'Compaction',
-        detail: cp && cp.savedTokens > 0 ? `Saved ${cp.savedTokens.toLocaleString()} tok` : 'Compaction checkpoint',
-        value: cp?.savedTokens,
+        detail:
+          observedSaved > 0
+            ? `Saved ${observedSaved.toLocaleString()} tok`
+            : estSaved > 0
+              ? `Est. saved ~${estSaved.toLocaleString()} tok`
+              : 'Compaction checkpoint',
+        value: displaySaved || undefined,
       });
       prevPromptAny = 0;
       prevTurnModel = '';
@@ -1156,26 +1201,12 @@ export function buildContextSnapshot(
   let humanInputs = 0;
   let answers = 0;
   let errorCount = 0;
-  const liveReasoning = 0;
-  let liveAnswerTokens = 0;
-  let liveCallTokens = 0;
   const fileUriCache = new Map<string, string | null>();
 
   for (const s of steps) {
     if (s.type === 'USER_INPUT') humanInputs++;
-    if (s.type === 'PLANNER_RESPONSE') {
-      if (s.assistantKind === 'answer') answers++;
-      if (s.inActiveWindow && !s.pendingInNextPrompt) {
-        // Thinking does not re-enter subsequent prompts (matches Pass 1 estTokens), so split active prompt tokens across answers & tool calls only
-        const rawSum = s.rawAnswerTokens + s.rawCallTokens;
-        if (s.tokens > 0 && rawSum > 0) {
-          const [aL, cL] = distributeInteger(s.tokens, [s.rawAnswerTokens, s.rawCallTokens]);
-          liveAnswerTokens += aL;
-          liveCallTokens += cL;
-        } else {
-          liveAnswerTokens += s.tokens;
-        }
-      }
+    if (s.type === 'PLANNER_RESPONSE' && s.assistantKind === 'answer') {
+      answers++;
     }
     if (s.hasError) errorCount++;
 
@@ -1568,6 +1599,7 @@ export function buildContextSnapshot(
       compactionThresholdSource: compactionInfo.source,
       compactionThresholdSamples: compactionInfo.samples,
       currentPromptTokens,
+      ...(currentPromptEstimated ? { currentPromptEstimated: true } : {}),
       inputTokens: latestReq ? latestReq.inputTokens : 0,
       cacheReadTokens: latestReq ? latestReq.cacheReadTokens : 0,
       sessionInputTokens,
@@ -1593,9 +1625,6 @@ export function buildContextSnapshot(
       generatedReasoning,
       generatedAnswerTokens,
       generatedCallTokens,
-      liveReasoning,
-      liveAnswerTokens,
-      liveCallTokens,
       running,
       project,
       workspaceRoot: primaryWorkspaceRoot,

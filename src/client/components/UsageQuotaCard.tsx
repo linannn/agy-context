@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { UsageSnapshot } from '../../shared/types.ts';
 import { fmtRelativeTime } from '../../shared/format.ts';
 import {
@@ -73,23 +73,14 @@ export function UsageQuotaCard(props: {
   usage: UsageSnapshot | null;
   loading?: boolean;
   syncing?: boolean;
+  nowMs?: number;
   selectedBucketIds: readonly string[];
   onChangeSelectedBucketIds: (next: string[]) => void;
   locale: Locale;
 }) {
-  const { usage, loading, syncing = false, selectedBucketIds, onChangeSelectedBucketIds, locale } = props;
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const { usage, loading, syncing = false, nowMs, selectedBucketIds, onChangeSelectedBucketIds, locale } = props;
+  const effectiveNowMs = nowMs ?? Date.now();
   const [pickerOpen, setPickerOpen] = useState(false);
-
-  useEffect(() => {
-    setNowMs(Date.now());
-  }, [usage?.fetchedAt]);
-
-  useEffect(() => {
-    if (!usage?.available) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, [usage?.available]);
 
   const allGroups = useMemo(
     () =>
@@ -139,11 +130,11 @@ export function UsageQuotaCard(props: {
   const statusText = loading
     ? '更新中…'
     : usage.stale && !hasIssue && syncing
-      ? `同步中 · ${fmtRelativeTime(usage.fetchedAt, locale)}`
+      ? `同步中 · ${fmtRelativeTime(usage.fetchedAt, locale, effectiveNowMs)}`
       : usage.stale
-        ? `缓存快照 · ${fmtRelativeTime(usage.fetchedAt, locale)}`
+        ? `缓存快照 · ${fmtRelativeTime(usage.fetchedAt, locale, effectiveNowMs)}`
         : usage.fetchedAt > 0
-          ? `更新于 ${fmtRelativeTime(usage.fetchedAt, locale)}`
+          ? `更新于 ${fmtRelativeTime(usage.fetchedAt, locale, effectiveNowMs)}`
           : '';
 
   return (
@@ -213,7 +204,7 @@ export function UsageQuotaCard(props: {
               {group.buckets.map((bucket) => {
                 const pct = Math.round(bucket.remainingFraction * 100);
                 const tone = quotaToneOf(bucket.remainingFraction);
-                const resetText = fmtResetCountdown(bucket.resetTime, nowMs);
+                const resetText = fmtResetCountdown(bucket.resetTime, effectiveNowMs);
                 return (
                   <div
                     key={bucket.id}

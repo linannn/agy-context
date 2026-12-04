@@ -168,6 +168,66 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
+interface RawUsageBucketDraft {
+  rawId: string;
+  name: string;
+  window: UsageWindowKind;
+  remainingFraction: number;
+  resetTime: string;
+  description?: string;
+}
+
+interface RawUsageGroupDraft {
+  name: string;
+  description?: string;
+  buckets: RawUsageBucketDraft[];
+}
+
+function finalizeUsageGroups(drafts: readonly RawUsageGroupDraft[]): UsageGroup[] {
+  // Count raw IDs upfront so any cross-group collision prefixes ALL colliding groups consistently regardless of order
+  const rawIdCounts = new Map<string, number>();
+  for (const g of drafts) {
+    for (const b of g.buckets) {
+      if (b.rawId) {
+        rawIdCounts.set(b.rawId, (rawIdCounts.get(b.rawId) || 0) + 1);
+      }
+    }
+  }
+
+  const seenBucketIds = new Set<string>();
+  const groups: UsageGroup[] = [];
+  for (const g of drafts) {
+    const buckets: UsageBucket[] = [];
+    for (const b of g.buckets) {
+      const conflicts = Boolean(b.rawId) && (rawIdCounts.get(b.rawId) || 0) > 1;
+      const scopedBase = `${g.name}:${b.rawId || b.name}`;
+      const preferred = b.rawId && !conflicts ? b.rawId : scopedBase;
+      let candidate = seenBucketIds.has(preferred) ? scopedBase : preferred;
+      let suffix = 2;
+      while (seenBucketIds.has(candidate)) {
+        candidate = `${scopedBase}#${suffix++}`;
+      }
+      seenBucketIds.add(candidate);
+      buckets.push({
+        id: candidate,
+        name: b.name,
+        window: b.window,
+        remainingFraction: b.remainingFraction,
+        resetTime: b.resetTime,
+        ...(b.description ? { description: b.description } : {}),
+      });
+    }
+    if (buckets.length > 0) {
+      groups.push({
+        name: g.name,
+        ...(g.description ? { description: g.description } : {}),
+        buckets,
+      });
+    }
+  }
+  return groups;
+}
+
 export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): UsageSnapshot | null {
   const obj = extractJsonObject(stdout);
   if (!obj) return null;
@@ -177,19 +237,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
   const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
   const description = typeof data?.description === 'string' ? data.description.trim() : undefined;
 
-  const groups: UsageGroup[] = [];
-  const seenBucketIds = new Set<string>();
-  const allocUniqueBucketId = (groupName: string, rawId: string, fallbackName: string): string => {
-    const base = rawId || `${groupName}:${fallbackName}`;
-    let candidate = seenBucketIds.has(base) ? `${groupName}:${base}` : base;
-    let suffix = 2;
-    while (seenBucketIds.has(candidate)) {
-      candidate = `${groupName}:${base}#${suffix++}`;
-    }
-    seenBucketIds.add(candidate);
-    return candidate;
-  };
-
+  const drafts: RawUsageGroupDraft[] = [];
   for (const rg of rawGroups) {
     if (!rg || typeof rg !== 'object') continue;
     const gObj = rg as Record<string, unknown>;
@@ -197,7 +245,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
     if (!gName) continue;
     const gDesc = typeof gObj.description === 'string' ? gObj.description.trim() : undefined;
     const rawBuckets = Array.isArray(gObj.buckets) ? gObj.buckets : [];
-    const buckets: UsageBucket[] = [];
+    const buckets: RawUsageBucketDraft[] = [];
     for (const rb of rawBuckets) {
       if (!rb || typeof rb !== 'object') continue;
       const bObj = rb as Record<string, unknown>;
@@ -207,7 +255,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
       const name = typeof bObj.name === 'string' ? bObj.name.trim() : id;
       if (!name) continue;
       buckets.push({
-        id: allocUniqueBucketId(gName, id, name),
+        rawId: id,
         name,
         window: normalizeWindow(bObj.window, id, name),
         remainingFraction: frac,
@@ -218,7 +266,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
       });
     }
     if (buckets.length > 0) {
-      groups.push({
+      drafts.push({
         name: gName,
         ...(gDesc ? { description: gDesc } : {}),
         buckets,
@@ -227,8 +275,8 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
   }
 
   // Fallback: parse TSV lines in `response` if structured `command.data.groups` is absent
-  if (groups.length === 0 && typeof obj.response === 'string' && obj.response.trim()) {
-    const byGroup = new Map<string, UsageBucket[]>();
+  if (drafts.length === 0 && typeof obj.response === 'string' && obj.response.trim()) {
+    const byGroup = new Map<string, RawUsageBucketDraft[]>();
     for (const line of obj.response.split(/\r?\n/)) {
       const parts = line.split('\t').map((s) => s.trim());
       if (parts.length < 3) continue;
@@ -240,7 +288,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
       if (frac === null) continue;
       const list = byGroup.get(gName) || [];
       list.push({
-        id: allocUniqueBucketId(gName, '', bName),
+        rawId: '',
         name: bName,
         window: normalizeWindow(undefined, '', bName),
         remainingFraction: frac,
@@ -249,10 +297,11 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
       byGroup.set(gName, list);
     }
     for (const [gName, buckets] of byGroup.entries()) {
-      if (buckets.length > 0) groups.push({ name: gName, buckets });
+      if (buckets.length > 0) drafts.push({ name: gName, buckets });
     }
   }
 
+  const groups = finalizeUsageGroups(drafts);
   if (groups.length === 0) return null;
   return {
     available: true,
@@ -269,26 +318,20 @@ function sanitizeCachedUsage(raw: unknown): UsageSnapshot | null {
     return null;
   }
   if (!Array.isArray(obj.groups) || obj.groups.length === 0) return null;
-  const groups: UsageGroup[] = [];
-  const seenIds = new Set<string>();
+  const drafts: RawUsageGroupDraft[] = [];
   for (const rg of obj.groups) {
     if (!rg || typeof rg !== 'object') return null;
     const g = rg as Record<string, unknown>;
     if (typeof g.name !== 'string' || !g.name.trim() || !Array.isArray(g.buckets)) return null;
-    const buckets: UsageBucket[] = [];
+    const buckets: RawUsageBucketDraft[] = [];
     for (const rb of g.buckets) {
       if (!rb || typeof rb !== 'object') return null;
       const b = rb as Record<string, unknown>;
       const frac = clampFraction(b.remainingFraction);
       if (typeof b.id !== 'string' || !b.id.trim() || typeof b.name !== 'string' || frac === null) return null;
       const win: UsageWindowKind = b.window === '5h' || b.window === 'weekly' || b.window === 'other' ? b.window : 'other';
-      let id = b.id.trim();
-      if (seenIds.has(id)) id = `${g.name.trim()}:${id}`;
-      let suffix = 2;
-      while (seenIds.has(id)) id = `${g.name.trim()}:${b.id.trim()}#${suffix++}`;
-      seenIds.add(id);
       buckets.push({
-        id,
+        rawId: b.id.trim(),
         name: b.name,
         window: win,
         remainingFraction: frac,
@@ -297,12 +340,14 @@ function sanitizeCachedUsage(raw: unknown): UsageSnapshot | null {
       });
     }
     if (buckets.length === 0) return null;
-    groups.push({
-      name: g.name,
+    drafts.push({
+      name: g.name.trim(),
       ...(typeof g.description === 'string' && g.description ? { description: g.description } : {}),
       buckets,
     });
   }
+  const groups = finalizeUsageGroups(drafts);
+  if (groups.length === 0) return null;
   return {
     available: true,
     fetchedAt: obj.fetchedAt,

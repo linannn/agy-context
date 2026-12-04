@@ -121,6 +121,7 @@ export function OverviewTab(props: {
   const c = snap.counts;
   const cap = Math.max(1, windowCap);
   const used = s.currentPromptTokens || 0;
+  const isEstimated = Boolean(s.currentPromptEstimated);
   const effectiveBudget = Math.max(
     1,
     s.compactionThreshold || defaultCompactionThreshold(cap, s.maxOutputTokens),
@@ -170,7 +171,7 @@ export function OverviewTab(props: {
 
     const pctInt = Math.round(rawPct);
     const nearLabel = rawPct >= 100 ? '已达压缩阈值' : '接近压缩';
-    if (rawPct >= 85) {
+    if (!isEstimated && rawPct >= 85) {
       if ((isMajorSpike || isNotableSpike) && maxSpike) {
         reasons.push(`${nearLabel} (${pctInt}%)`);
         reasons.push(`峰值 Turn #${maxSpike.turn} +${fmtCompact(maxSpike.deltaTokens)}`);
@@ -197,7 +198,7 @@ export function OverviewTab(props: {
       text: reasons.join(' · '),
       spikeSeq,
     };
-  }, [snap.conversationId, snap.requests, rawPct, effectiveBudget, s.activeSwitchColdPrefillTokens, s.activeModelSwitches]);
+  }, [snap.conversationId, snap.requests, rawPct, isEstimated, effectiveBudget, s.activeSwitchColdPrefillTokens, s.activeModelSwitches]);
 
   const showAlert = Boolean(alertInfo && !dismissedAlerts.has(alertInfo.key));
 
@@ -297,15 +298,33 @@ export function OverviewTab(props: {
       <section className="ci-card ci-card-hero" style={{ '--ci-hero-accent': heroAccent } as CSSProperties}>
         <div className="ci-progress-head">
           <div>
-            <div className="ci-label-sm">活跃上下文占用</div>
-            <div className="ci-usage-main" title={`${fmtNum(used)} / ~${fmtNum(effectiveBudget)} tokens`}>
-              {fmtCompact(used)} <span className="ci-usage-cap">/ ~{fmtCompact(effectiveBudget)}</span>
+            <div className="ci-label-sm ci-label-row">
+              <span>活跃上下文占用</span>
+              {isEstimated ? (
+                <span
+                  className="ci-tag-est"
+                  title="刚完成 /compact，尚未有下一次模型请求；当前按「上轮系统底座 + 压缩摘要」预估，下条消息后自动校准为实测值"
+                >
+                  压缩后预估
+                </span>
+              ) : null}
+            </div>
+            <div
+              className="ci-usage-main"
+              title={
+                isEstimated
+                  ? `压缩后预估约 ${fmtNum(used)} / ~${fmtNum(effectiveBudget)} tokens（下次请求后校准为实测值）`
+                  : `${fmtNum(used)} / ~${fmtNum(effectiveBudget)} tokens`
+              }
+            >
+              {isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}{' '}
+              <span className="ci-usage-cap">/ ~{fmtCompact(effectiveBudget)}</span>
             </div>
           </div>
           <div className="ci-progress-right">
             <div className="ci-label-sm">压缩前已用</div>
             <div className="ci-usage-pct" style={{ color: heroAccent }}>
-              {fmtPct(rawPct)}
+              {isEstimated ? `~${fmtPct(rawPct)}` : fmtPct(rawPct)}
             </div>
           </div>
         </div>
@@ -382,7 +401,15 @@ export function OverviewTab(props: {
             <>
               {remainToCompact > 0 ? (
                 <span className="ci-progress-status" title={`距自动压缩余量约 ${fmtNum(remainToCompact)} tokens`}>
-                  距自动压缩约 <strong>{fmtCompact(remainToCompact)}</strong>
+                  距自动压缩约 <strong>{isEstimated ? '~' : ''}{fmtCompact(remainToCompact)}</strong>
+                </span>
+              ) : isEstimated ? (
+                <span
+                  className="ci-progress-status"
+                  style={{ color: 'var(--ci-fg-2)', fontWeight: 500 }}
+                  title={`压缩后预估占用已接近参考阈值 ${fmtNum(effectiveBudget)} tokens，待下次模型请求返回后校准`}
+                >
+                  压缩后预估已近阈值 · 下次请求后校准
                 </span>
               ) : (
                 <span
@@ -556,8 +583,15 @@ export function OverviewTab(props: {
           <span className={`ci-chevron ${breakdownOpen ? 'open' : ''}`}>▸</span>
           <h2 className="ci-card-title">上下文分类占比</h2>
           <span className="spacer" />
-          <span className="ci-card-sub" title={`当前已用合计 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`}>
-            按占比排序 · 合计 {fmtCompact(used)}
+          <span
+            className="ci-card-sub"
+            title={
+              isEstimated
+                ? `压缩后预估合计约 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
+                : `当前已用合计 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
+            }
+          >
+            按占比排序 · {isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}
           </span>
         </button>
         {breakdownOpen ? (
@@ -569,8 +603,8 @@ export function OverviewTab(props: {
                 <div className="lc-donut-row">
                   <Donut
                     size={104}
-                    centerBold={fmtCompact(used)}
-                    centerSub="已用上下文"
+                    centerBold={isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}
+                    centerSub={isEstimated ? '压缩后预估' : '已用上下文'}
                     slices={usedSortedParts.map((p) => ({
                       key: p.key,
                       color: p.color,
@@ -616,6 +650,11 @@ export function OverviewTab(props: {
                 </div>
               </div>
             )}
+            {isEstimated ? (
+              <div className="ci-pending-note">
+                刚完成 /compact，当前按「上轮系统底座 + 压缩摘要」预估；发送下条消息后将自动校准为实测值。
+              </div>
+            ) : null}
             {s.hasPendingTail && s.pendingTailEstTokens > 0 ? (
               <div className="ci-pending-note" title={`约 ${fmtNum(s.pendingTailEstTokens)} tokens`}>
                 另有未发送尾部步骤约 ~{fmtCompact(s.pendingTailEstTokens)}（将在下次模型调用时计入）。

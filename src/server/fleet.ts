@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type {
   FleetAgent,
@@ -67,12 +68,34 @@ interface DiscoveredSwarm extends SwarmDirRef {
   membersFile: SwarmMembersFile;
 }
 
-const swarmScanCache = new Map<
-  string,
-  { scannedAt: number; brainMtimeSig: string; byConv: Map<string, SwarmDirRef> }
->();
-const SWARM_SCAN_TTL_MS = 5000;
-const SESSION_SWARM_SCAN_TTL_MS = 45_000;
+interface SwarmScanBucket {
+  scannedAt: number;
+  brainMtimeSig: string;
+  byConv: Map<string, SwarmDirRef>;
+}
+
+const swarmScanCache = new Map<string, SwarmScanBucket>();
+const swarmScanInFlight = new Map<string, Promise<SwarmScanBucket>>();
+const swarmScanGen = new Map<string, number>();
+const SWARM_SCAN_TTL_MS = 45_000;
+const SWARM_SCAN_CONCURRENCY = 12;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isConvInSwarmMembers(
+  convId: string,
+  coordinatorId: string,
+  members: Record<string, unknown>,
+): boolean {
+  if (convId === coordinatorId) return true;
+  for (const m of Object.values(members)) {
+    if (!isPlainRecord(m)) continue;
+    if (m.conversation_id === convId) return true;
+  }
+  return false;
+}
 
 function brainDirsMtimeSig(appDataDirs: readonly string[]): string {
   const parts: string[] = [];
@@ -87,6 +110,20 @@ function brainDirsMtimeSig(appDataDirs: readonly string[]): string {
   return parts.join('|');
 }
 
+async function brainDirsMtimeSigAsync(appDataDirs: readonly string[]): Promise<string> {
+  const parts = await Promise.all(
+    appDataDirs.map(async (appData) => {
+      try {
+        const st = await stat(join(appData, 'brain'));
+        return `${appData}:${st.mtimeMs}`;
+      } catch {
+        return `${appData}:0`;
+      }
+    }),
+  );
+  return parts.join('|');
+}
+
 function readJsonSafe<T>(path: string): T | null {
   try {
     if (!existsSync(path)) return null;
@@ -96,66 +133,183 @@ function readJsonSafe<T>(path: string): T | null {
   }
 }
 
-function findSwarmForConversation(
+async function readJsonSafeAsync<T>(path: string): Promise<T | null> {
+  try {
+    const raw = await readFile(path, 'utf-8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function setSwarmScanBucket(dirKey: string, bucket: SwarmScanBucket): void {
+  swarmScanCache.delete(dirKey);
+  swarmScanCache.set(dirKey, bucket);
+  if (swarmScanCache.size > 16) {
+    const oldest = swarmScanCache.keys().next().value;
+    if (oldest !== undefined) {
+      swarmScanCache.delete(oldest);
+      if (!swarmScanInFlight.has(oldest)) swarmScanGen.delete(oldest);
+    }
+  }
+}
+
+function registerSwarmMembers(
+  byConv: Map<string, SwarmDirRef>,
+  ref: SwarmDirRef,
+  members: Record<string, unknown>,
+): void {
+  byConv.set(ref.coordinatorId, ref);
+  for (const m of Object.values(members)) {
+    if (!isPlainRecord(m)) continue;
+    const cid = typeof m.conversation_id === 'string' ? m.conversation_id : '';
+    if (cid && ID_RE.test(cid)) {
+      byConv.set(cid, ref);
+    }
+  }
+}
+
+function findCoordinatorSwarmSync(appDataDirs: readonly string[], convId: string): DiscoveredSwarm | null {
+  for (const appData of appDataDirs) {
+    const swarmDir = join(appData, 'brain', convId, '.system_generated', 'swarm');
+    const membersFile = readJsonSafe<SwarmMembersFile>(join(swarmDir, 'members.json'));
+    if (membersFile && isPlainRecord(membersFile.members)) {
+      return { coordinatorId: convId, appData, swarmDir, membersFile };
+    }
+  }
+  return null;
+}
+
+function scanSwarmIndexSync(appDataDirs: readonly string[], dirKey: string): SwarmScanBucket {
+  const gen = (swarmScanGen.get(dirKey) || 0) + 1;
+  swarmScanGen.set(dirKey, gen);
+  const mtimeSig = brainDirsMtimeSig(appDataDirs);
+  const byConv = new Map<string, SwarmDirRef>();
+  for (const appData of appDataDirs) {
+    const brainDir = join(appData, 'brain');
+    let ids: string[] = [];
+    try {
+      ids = readdirSync(brainDir);
+    } catch {
+      continue;
+    }
+    for (const id of ids) {
+      if (!ID_RE.test(id)) continue;
+      const swarmDir = join(appData, 'brain', id, '.system_generated', 'swarm');
+      const mPath = join(swarmDir, 'members.json');
+      if (!existsSync(mPath)) continue;
+      const membersFile = readJsonSafe<SwarmMembersFile>(mPath);
+      if (!membersFile || !isPlainRecord(membersFile.members)) continue;
+      registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
+    }
+  }
+  const bucket: SwarmScanBucket = { scannedAt: Date.now(), brainMtimeSig: mtimeSig, byConv };
+  setSwarmScanBucket(dirKey, bucket);
+  return bucket;
+}
+
+function triggerSwarmScanAsync(appDataDirs: readonly string[], force = false): Promise<SwarmScanBucket> {
+  const dirKey = appDataDirs.join('|');
+  if (!force) {
+    const existing = swarmScanInFlight.get(dirKey);
+    if (existing) return existing;
+  }
+  const gen = (swarmScanGen.get(dirKey) || 0) + 1;
+  swarmScanGen.set(dirKey, gen);
+  const dirsSnapshot = [...appDataDirs];
+  const task = (async (): Promise<SwarmScanBucket> => {
+    const mtimeSig = await brainDirsMtimeSigAsync(dirsSnapshot);
+    const byConv = new Map<string, SwarmDirRef>();
+    for (const appData of dirsSnapshot) {
+      const brainDir = join(appData, 'brain');
+      let ids: string[] = [];
+      try {
+        ids = (await readdir(brainDir)).filter((id) => ID_RE.test(id));
+      } catch {
+        continue;
+      }
+      let cursor = 0;
+      const workerCount = Math.min(SWARM_SCAN_CONCURRENCY, ids.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < ids.length) {
+            const id = ids[cursor++];
+            const swarmDir = join(appData, 'brain', id, '.system_generated', 'swarm');
+            const membersFile = await readJsonSafeAsync<SwarmMembersFile>(join(swarmDir, 'members.json'));
+            if (!membersFile || !isPlainRecord(membersFile.members)) continue;
+            registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
+          }
+        }),
+      );
+    }
+    const bucket: SwarmScanBucket = { scannedAt: Date.now(), brainMtimeSig: mtimeSig, byConv };
+    if (swarmScanGen.get(dirKey) === gen) {
+      setSwarmScanBucket(dirKey, bucket);
+    }
+    return swarmScanCache.get(dirKey) || bucket;
+  })().finally(() => {
+    if (swarmScanInFlight.get(dirKey) === task) {
+      swarmScanInFlight.delete(dirKey);
+    }
+  });
+  swarmScanInFlight.set(dirKey, task);
+  return task;
+}
+
+export function warmSwarmIndex(appDataDirs: readonly string[]): void {
+  if (appDataDirs.length === 0) return;
+  void triggerSwarmScanAsync(appDataDirs, false).catch(() => {});
+}
+
+async function findSwarmForConversationAsync(
   appDataDirs: readonly string[],
   convId: string,
   force = false,
   scanTtlMs = SWARM_SCAN_TTL_MS,
-): DiscoveredSwarm | null {
+): Promise<DiscoveredSwarm | null> {
   if (!convId || !ID_RE.test(convId)) return null;
 
   // Fast path: current conversation IS the coordinator
-  for (const appData of appDataDirs) {
-    const swarmDir = join(appData, 'brain', convId, '.system_generated', 'swarm');
-    const membersFile = readJsonSafe<SwarmMembersFile>(join(swarmDir, 'members.json'));
-    if (membersFile && membersFile.members) {
-      return { coordinatorId: convId, appData, swarmDir, membersFile };
-    }
-  }
+  const coord = findCoordinatorSwarmSync(appDataDirs, convId);
+  if (coord) return coord;
 
-  // Worker path: cache directory index per appDataDirs key; rescan only on TTL expiry or brain dir mtime change
+  // Worker path: use cached index, or refresh asynchronously without blocking the event loop
   const dirKey = appDataDirs.join('|');
   const now = Date.now();
-  const mtimeSig = brainDirsMtimeSig(appDataDirs);
+  const mtimeSig = await brainDirsMtimeSigAsync(appDataDirs);
   let bucket = swarmScanCache.get(dirKey);
-  if (force || !bucket || bucket.brainMtimeSig !== mtimeSig || now - bucket.scannedAt > scanTtlMs) {
-    const byConv = new Map<string, SwarmDirRef>();
-    for (const appData of appDataDirs) {
-      const brainDir = join(appData, 'brain');
-      let ids: string[] = [];
-      try {
-        ids = readdirSync(brainDir);
-      } catch {
-        continue;
-      }
-      for (const id of ids) {
-        if (!ID_RE.test(id)) continue;
-        const swarmDir = join(appData, 'brain', id, '.system_generated', 'swarm');
-        const mPath = join(swarmDir, 'members.json');
-        if (!existsSync(mPath)) continue;
-        const membersFile = readJsonSafe<SwarmMembersFile>(mPath);
-        if (!membersFile?.members) continue;
-        const ref: SwarmDirRef = { coordinatorId: id, appData, swarmDir };
-        byConv.set(id, ref);
-        for (const m of Object.values(membersFile.members)) {
-          if (m?.conversation_id && ID_RE.test(m.conversation_id)) {
-            byConv.set(m.conversation_id, ref);
-          }
-        }
-      }
-    }
-    bucket = { scannedAt: now, brainMtimeSig: mtimeSig, byConv };
-    swarmScanCache.set(dirKey, bucket);
-    if (swarmScanCache.size > 16) {
-      const oldest = swarmScanCache.keys().next().value;
-      if (oldest !== undefined) swarmScanCache.delete(oldest);
-    }
+  const didScan = force || !bucket || bucket.brainMtimeSig !== mtimeSig || now - bucket.scannedAt > scanTtlMs;
+  if (didScan) {
+    bucket = await triggerSwarmScanAsync(appDataDirs, force);
   }
 
-  const ref = bucket.byConv.get(convId);
+  const ref = bucket!.byConv.get(convId);
   if (!ref) return null;
-  const freshMembers = readJsonSafe<SwarmMembersFile>(join(ref.swarmDir, 'members.json'));
-  if (!freshMembers?.members) return null;
+  const freshMembers = await readJsonSafeAsync<SwarmMembersFile>(join(ref.swarmDir, 'members.json'));
+  if (
+    !freshMembers ||
+    !isPlainRecord(freshMembers.members) ||
+    !isConvInSwarmMembers(convId, ref.coordinatorId, freshMembers.members)
+  ) {
+    bucket!.byConv.delete(convId);
+    if (!didScan) {
+      // Worker may have migrated to another Swarm; trigger one fresh scan before concluding null
+      const rescanned = await triggerSwarmScanAsync(appDataDirs, true);
+      const nextRef = rescanned.byConv.get(convId);
+      if (nextRef) {
+        const nextMembers = await readJsonSafeAsync<SwarmMembersFile>(join(nextRef.swarmDir, 'members.json'));
+        if (
+          nextMembers &&
+          isPlainRecord(nextMembers.members) &&
+          isConvInSwarmMembers(convId, nextRef.coordinatorId, nextMembers.members)
+        ) {
+          return { ...nextRef, membersFile: nextMembers };
+        }
+        rescanned.byConv.delete(convId);
+      }
+    }
+    return null;
+  }
   return { ...ref, membersFile: freshMembers };
 }
 
@@ -164,7 +318,56 @@ export function hasSwarmForConversation(
   convId: string,
   force = false,
 ): boolean {
-  return Boolean(findSwarmForConversation(appDataDirs, convId, force, SESSION_SWARM_SCAN_TTL_MS));
+  if (!convId || !ID_RE.test(convId)) return false;
+
+  // Fast O(1) coordinator check (self or cached parent/root ancestor)
+  if (findCoordinatorSwarmSync(appDataDirs, convId)) return true;
+  const selfMeta = peekCachedConvMeta(convId);
+  const ancestorId = selfMeta?.rootConversationId || selfMeta?.parentConversationId || '';
+  if (ancestorId && ancestorId !== convId && ID_RE.test(ancestorId)) {
+    if (findCoordinatorSwarmSync(appDataDirs, ancestorId)) return true;
+  }
+
+  const dirKey = appDataDirs.join('|');
+  if (force) {
+    const bucket = scanSwarmIndexSync(appDataDirs, dirKey);
+    const ref = bucket.byConv.get(convId);
+    if (!ref) return false;
+    const fresh = readJsonSafe<SwarmMembersFile>(join(ref.swarmDir, 'members.json'));
+    const valid = Boolean(
+      fresh &&
+        isPlainRecord(fresh.members) &&
+        isConvInSwarmMembers(convId, ref.coordinatorId, fresh.members),
+    );
+    if (!valid) bucket.byConv.delete(convId);
+    return valid;
+  }
+
+  // Hot path (/api/session): strictly O(1) memory lookup + async SWR background refresh
+  const bucket = swarmScanCache.get(dirKey);
+  const mtimeSig = brainDirsMtimeSig(appDataDirs);
+  if (
+    !bucket ||
+    bucket.brainMtimeSig !== mtimeSig ||
+    Date.now() - bucket.scannedAt > SWARM_SCAN_TTL_MS
+  ) {
+    void triggerSwarmScanAsync(appDataDirs, false).catch(() => {});
+  }
+  const ref = bucket?.byConv.get(convId);
+  if (!ref) return false;
+  const fresh = readJsonSafe<SwarmMembersFile>(join(ref.swarmDir, 'members.json'));
+  const valid = Boolean(
+    fresh &&
+      isPlainRecord(fresh.members) &&
+      isConvInSwarmMembers(convId, ref.coordinatorId, fresh.members),
+  );
+  if (!valid) {
+    bucket?.byConv.delete(convId);
+    if (!swarmScanInFlight.has(dirKey)) {
+      void triggerSwarmScanAsync(appDataDirs, true).catch(() => {});
+    }
+  }
+  return valid;
 }
 
 function locateAppData(appDataDirs: readonly string[], convId: string): string | null {
@@ -207,11 +410,20 @@ function messageFingerprint(fromId: string, toId: string, text: string): string 
   return `${fromId}->${toId}:${norm}`;
 }
 
-function deriveStatus(runState: string | undefined, hasError: boolean, killed: boolean, lastType: string): FleetAgentStatus {
+function deriveStatus(
+  runState: string | undefined,
+  hasError: boolean,
+  killed: boolean,
+  lastType: string,
+  lastAssistantKind?: string,
+  lastTool?: string,
+  lastStatus?: string,
+): FleetAgentStatus {
   if (killed) return 'killed';
   if (runState === 'RUN_STATE_RUNNING') return 'running';
   if (hasError) return 'failed';
-  if (lastType === 'PLANNER_RESPONSE') return 'done';
+  if (lastType === 'PLANNER_RESPONSE' && lastAssistantKind !== 'tool') return 'done';
+  if (lastType === 'GENERIC' && lastTool === 'send_message' && lastStatus === 'DONE') return 'done';
   return 'idle';
 }
 
@@ -286,21 +498,40 @@ export async function buildFleetSnapshot(
     };
   }
 
-  let swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
-  const cacheKey = `${appDataDirs.join('|')}#${convId}`;
+  const dirKey = appDataDirs.join('|');
+  const cacheKey = `${dirKey}#${convId}`;
   const existing = fleetSnapCache.get(cacheKey);
-  if (!swarm && existing?.snapshot.rootId && existing.snapshot.rootId !== convId) {
-    swarm = findSwarmForConversation(appDataDirs, existing.snapshot.rootId, opts.force === true);
-  }
-  if (!opts.force && existing && existing.swarmDir === swarm?.swarmDir) {
+  const coordSwarm = findCoordinatorSwarmSync(appDataDirs, convId);
+  const rootCoordSwarm =
+    !coordSwarm && existing?.snapshot.rootId && existing.snapshot.rootId !== convId
+      ? findCoordinatorSwarmSync(appDataDirs, existing.snapshot.rootId)
+      : null;
+
+  // Fast cache check before any brain/ directory scan: O(1) coordinator/memory checks + fingerprint
+  if (!opts.force && existing) {
     const ttl = existing.snapshot.stats.running > 0 ? FLEET_CACHE_RUNNING_TTL_MS : FLEET_CACHE_IDLE_TTL_MS;
     if (Date.now() - existing.builtAt < ttl) {
-      const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir);
-      if (fp === existing.fingerprint) {
-        return existing.snapshot;
+      const memBucket = swarmScanCache.get(dirKey);
+      const memRef =
+        memBucket?.byConv.get(convId) ||
+        (existing.snapshot.rootId && existing.snapshot.rootId !== convId
+          ? memBucket?.byConv.get(existing.snapshot.rootId)
+          : undefined);
+      const quickSwarmDir = coordSwarm?.swarmDir || rootCoordSwarm?.swarmDir || memRef?.swarmDir;
+      const swarmAligned = existing.swarmDir
+        ? !coordSwarm || existing.swarmDir === coordSwarm.swarmDir
+        : !quickSwarmDir;
+      if (swarmAligned) {
+        const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir);
+        if (fp === existing.fingerprint) {
+          return existing.snapshot;
+        }
       }
     }
   }
+
+  let swarm =
+    coordSwarm || (await findSwarmForConversationAsync(appDataDirs, convId, opts.force === true));
 
   const allMeta = getAllCachedConvMeta();
   let selfMeta = getCachedConvMeta(convId);
@@ -310,7 +541,7 @@ export async function buildFleetSnapshot(
 
   let rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
   if (!swarm && rootId !== convId) {
-    swarm = findSwarmForConversation(appDataDirs, rootId, opts.force === true);
+    swarm = await findSwarmForConversationAsync(appDataDirs, rootId, opts.force === true);
     if (swarm?.coordinatorId) rootId = swarm.coordinatorId;
   }
 
@@ -321,19 +552,20 @@ export async function buildFleetSnapshot(
   const killedSet = new Set<string>();
   const swarmMemberIds = new Set<string>();
 
-  if (swarm?.membersFile?.members) {
+  if (swarm && isPlainRecord(swarm.membersFile.members)) {
     swarmMemberIds.add(swarm.coordinatorId);
     nameMap.set(swarm.coordinatorId, 'coordinator');
     roleMap.set(swarm.coordinatorId, 'Coordinator');
     for (const [rosterName, info] of Object.entries(swarm.membersFile.members)) {
-      const mid = info?.conversation_id;
+      if (!isPlainRecord(info)) continue;
+      const mid = typeof info.conversation_id === 'string' ? info.conversation_id : '';
       if (!mid || !ID_RE.test(mid)) continue;
       swarmMemberIds.add(mid);
       agentIds.add(mid);
       if (mid !== rootId) parentMap.set(mid, rootId);
       nameMap.set(mid, rosterName);
-      roleMap.set(mid, info.role || 'worker');
-      if (info.killed) killedSet.add(mid);
+      roleMap.set(mid, typeof info.role === 'string' && info.role ? info.role : 'worker');
+      if (info.killed === true) killedSet.add(mid);
     }
   }
 
@@ -408,6 +640,24 @@ export async function buildFleetSnapshot(
     ...rootChildren.map((c) => c.id),
     ...convChildren.map((c) => c.id),
   ]);
+  if (process.env.ANTIGRAVITY_LS_ADDRESS) {
+    const missingMetaIds = orderedIds
+      .filter((id) => !peekCachedConvMeta(id) && !justRefreshed.has(id))
+      .slice(0, 8);
+    if (missingMetaIds.length > 0) {
+      let cursor = 0;
+      const workerCount = Math.min(4, missingMetaIds.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < missingMetaIds.length) {
+            const mid = missingMetaIds[cursor++];
+            await ensureConversationMeta(mid, 250, false);
+            justRefreshed.add(mid);
+          }
+        }),
+      );
+    }
+  }
   const agents: FleetAgent[] = [];
   const events: FleetEvent[] = [];
   const tasks: FleetTask[] = [];
@@ -451,7 +701,15 @@ export async function buildFleetSnapshot(
       role: roleMap.get(id) || (isRoot ? 'Coordinator' : 'Subagent'),
       model: snap?.summary.model || '',
       shortModel: snap?.summary.shortModel || shortModelName(snap?.summary.model || ''),
-      status: deriveStatus(meta?.runState, Boolean(lastNode?.hasError), killedSet.has(id), lastNode?.type || ''),
+      status: deriveStatus(
+        meta?.runState,
+        Boolean(lastNode?.hasError),
+        killedSet.has(id),
+        lastNode?.type || '',
+        lastNode?.assistantKind,
+        lastNode?.tool,
+        lastNode?.status,
+      ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),
       isSelf,
@@ -498,10 +756,21 @@ export async function buildFleetSnapshot(
       }
       const descText = fullPrompt || target?.duty || '';
 
-      const delegationStatus =
-        sub.status === 'ERROR' && target?.status !== 'running'
-          ? 'failed'
-          : target?.status || sub.status;
+      const targetMeta = target ? peekCachedConvMeta(target.id) : null;
+      const explicitlyIdle =
+        Boolean(targetMeta?.runState) &&
+        targetMeta!.runState !== 'RUN_STATE_RUNNING' &&
+        targetMeta!.runState !== 'RUN_STATE_UNSPECIFIED';
+      const taskStatus: FleetTask['status'] =
+        target?.status === 'running'
+          ? 'in_progress'
+          : target?.status === 'failed' || target?.status === 'killed' || sub.status === 'ERROR'
+            ? 'failed'
+            : target?.status === 'done'
+              ? 'done'
+              : !explicitlyIdle && target?.hasTranscript && target.steps > 0
+                ? 'in_progress'
+                : 'pending';
 
       events.push({
         id: `del-${agent.id}-${sub.stepIndex}`,
@@ -514,19 +783,10 @@ export async function buildFleetSnapshot(
         toName,
         preview: oneLine(descText || `委派任务给 ${sub.role}`, 180),
         text: descText || `委派 ${sub.role} (${sub.typeName || 'subagent'}, model: ${sub.model})`,
-        status: delegationStatus,
+        status: taskStatus,
         convId: agent.id,
         stepIndex: sub.stepIndex,
       });
-
-      const taskStatus: FleetTask['status'] =
-        target?.status === 'running'
-          ? 'in_progress'
-          : target?.status === 'failed' || target?.status === 'killed' || sub.status === 'ERROR'
-            ? 'failed'
-            : target?.hasTranscript
-              ? 'done'
-              : 'pending';
 
       tasks.push({
         id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
@@ -620,21 +880,32 @@ export async function buildFleetSnapshot(
     if (existsSync(boardPath)) {
       try {
         const lines = readFileSync(boardPath, 'utf-8').split('\n').filter((l) => l.trim());
+        const seenBoardIds = new Set<string>();
         for (const line of lines.slice(-200)) {
           try {
-            const row = JSON.parse(line) as SwarmBoardLine;
-            const fromName = String(row.agent || 'unknown');
+            const rawRow: unknown = JSON.parse(line);
+            if (!isPlainRecord(rawRow)) continue;
+            const row = rawRow as SwarmBoardLine;
+            const fromName = typeof row.agent === 'string' && row.agent.trim() ? row.agent.trim() : 'unknown';
             const fromAgent = agentByName.get(fromName.toLowerCase());
-            const text = String(row.text || '');
+            const text = typeof row.text === 'string' ? row.text : '';
             const mentionMatches = [...text.matchAll(/@([a-z0-9_-]+)/gi)].map((m) => m[1]);
             const firstTarget = mentionMatches
               .map((m) => agentByName.get(m.toLowerCase()))
               .find(Boolean);
             const isAllMention = mentionMatches.some((m) => m.toLowerCase() === 'all');
-            const tMs = row.time ? Date.parse(row.time) : 0;
+            const tMs = typeof row.time === 'string' && row.time ? Date.parse(row.time) : 0;
+            const seq = typeof row.seq === 'number' && Number.isFinite(row.seq) ? row.seq : evtSeq++;
+            let boardId = `board-${seq}`;
+            if (seenBoardIds.has(boardId)) {
+              let suffix = 2;
+              while (seenBoardIds.has(`${boardId}-${suffix}`)) suffix++;
+              boardId = `${boardId}-${suffix}`;
+            }
+            seenBoardIds.add(boardId);
             events.push({
-              id: `board-${row.seq ?? evtSeq}`,
-              seq: row.seq ?? evtSeq++,
+              id: boardId,
+              seq,
               time: Number.isFinite(tMs) ? tMs : 0,
               kind: 'board',
               fromId: fromAgent?.id || fromName,
@@ -655,27 +926,46 @@ export async function buildFleetSnapshot(
     }
 
     const viewFile = readJsonSafe<SwarmViewFile>(join(swarm.swarmDir, 'view.json'));
-    if (Array.isArray(viewFile?.workstreams)) {
-      for (const ws of viewFile.workstreams) {
-        if (!ws?.title) continue;
-        const ownerName = ws.owners?.[0] || 'coordinator';
+    if (isPlainRecord(viewFile) && Array.isArray(viewFile.workstreams)) {
+      const seenWsIds = new Set<string>();
+      for (const rawWs of viewFile.workstreams) {
+        if (!isPlainRecord(rawWs)) continue;
+        const title = typeof rawWs.title === 'string' ? rawWs.title.trim() : '';
+        if (!title) continue;
+        const owners = Array.isArray(rawWs.owners) ? rawWs.owners : [];
+        const firstOwner = owners.find((o): o is string => typeof o === 'string' && o.trim().length > 0)?.trim();
+        const ownerName = firstOwner || 'coordinator';
         const owner = agentByName.get(ownerName.toLowerCase());
-        const st =
-          ws.state === 'active' || ws.state === 'review'
+        const rawState = typeof rawWs.state === 'string' ? rawWs.state : '';
+        const st: FleetTask['status'] =
+          rawState === 'active' || rawState === 'review'
             ? 'in_progress'
-            : ws.state === 'done'
+            : rawState === 'done'
               ? 'done'
-              : ws.state === 'failed' || ws.state === 'blocked'
+              : rawState === 'failed' || rawState === 'blocked'
                 ? 'failed'
                 : 'pending';
+        const rawId =
+          typeof rawWs.id === 'string' && rawWs.id.trim()
+            ? rawWs.id.trim()
+            : typeof rawWs.id === 'number' && Number.isFinite(rawWs.id)
+              ? String(rawWs.id)
+              : title;
+        let wsId = `ws-${rawId}`;
+        if (seenWsIds.has(wsId)) {
+          let suffix = 2;
+          while (seenWsIds.has(`${wsId}-${suffix}`)) suffix++;
+          wsId = `${wsId}-${suffix}`;
+        }
+        seenWsIds.add(wsId);
         tasks.push({
-          id: `ws-${ws.id || ws.title}`,
-          subject: ws.title,
+          id: wsId,
+          subject: title,
           ownerId: owner?.id || ownerName,
           ownerName: owner?.name || ownerName,
           status: st,
           kind: 'workstream',
-          description: ws.note,
+          description: typeof rawWs.note === 'string' ? rawWs.note : undefined,
         });
       }
     }
@@ -700,7 +990,7 @@ export async function buildFleetSnapshot(
     currentId: convId,
     etag: fingerprint,
     source,
-    swarmTitle: swarm?.membersFile?.title,
+    swarmTitle: typeof swarm?.membersFile?.title === 'string' ? swarm.membersFile.title : undefined,
     agents,
     events,
     tasks,
