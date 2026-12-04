@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-context",
   "displayName": "Agy Context",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Live context window observatory for Google Antigravity: 100-cell token grid, ECharts evolution timeline, treemap hotspots, workspace Rules inspector, multi-agent fleet & cross-session insights.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
