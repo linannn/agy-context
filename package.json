@@ -36,7 +36,7 @@
     "deploy": "node scripts/build.mjs && node scripts/sync-plugin.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.ts",
-    "validate": "agy plugin validate --strict .",
+    "validate": "node scripts/validate-plugin.mjs",
     "check": "pnpm run typecheck && pnpm run test && pnpm run build"
   },
   "dependencies": {

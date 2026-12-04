@@ -110,7 +110,7 @@ pnpm run install-plugin
 ```bash
 pnpm install
 pnpm run check           # TypeScript 类型检查 + 隔离单元测试 + esbuild 构建
-pnpm run validate        # 执行 `agy plugin validate --strict .`
+pnpm run validate        # 严格校验插件清单与产物（基于 `agy plugin validate`）
 pnpm run install-plugin  # 构建并同步安装到 ~/.gemini/config/plugins/agy-context
 ```
 
