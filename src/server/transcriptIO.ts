@@ -61,6 +61,10 @@ export function recordCompactionObservation(
   if (!bucket) {
     bucket = new Map();
     observedCompactionByModel.set(m, bucket);
+    if (observedCompactionByModel.size > 64) {
+      const oldestModel = observedCompactionByModel.keys().next().value;
+      if (oldestModel !== undefined) observedCompactionByModel.delete(oldestModel);
+    }
   }
   bucket.set(sampleKey, beforeTokens);
   if (bucket.size > 40) {
@@ -137,7 +141,10 @@ export function unquote(val: unknown): string {
 }
 
 export function oneLine(s: unknown, maxLen = 110): string {
-  const out = String(s || '')
+  const raw = String(s || '');
+  const cap = Math.max(maxLen * 8, 2048);
+  const head = raw.length > cap ? raw.slice(0, cap) : raw;
+  const out = head
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\s+/g, ' ')
@@ -167,10 +174,10 @@ export function inferContextWindow(model: string): {
   if (m.includes('gpt-4.1') || m.includes('gpt-5')) {
     return { contextWindow: 1_000_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
   }
-  if (m.includes('gpt-4') || m.includes('o1') || m.includes('o3') || m.includes('o4')) {
+  if (m.includes('gemini')) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'mapped' };
+  if (m.includes('gpt-4') || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
     return { contextWindow: 200_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
   }
-  if (m.includes('gemini')) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'mapped' };
   return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'default' };
 }
 
@@ -284,7 +291,7 @@ export function extractUserPreview(content: unknown): string {
 export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[]; offsets: OffsetEntry[] } {
   const rawSteps: RawStepRecord[] = [];
   const offsets: OffsetEntry[] = [];
-  let pos = 0;
+  let pos = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
   let lineIndex = 0;
 
   while (pos < buf.length) {
@@ -300,7 +307,10 @@ export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[];
           const obj = JSON.parse(slice);
           if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
             const rec = obj as Record<string, unknown>;
-            const stepIndex = Number.isFinite(rec.step_index) ? Math.floor(Number(rec.step_index)) : lineIndex;
+            const stepIndex =
+              typeof rec.step_index === 'number' && Number.isFinite(rec.step_index) && rec.step_index >= 0
+                ? Math.floor(rec.step_index)
+                : lineIndex;
             const offsetEntry: OffsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
             rawSteps.push({ obj: rec, offsetEntry });
             offsets.push(offsetEntry);
@@ -325,6 +335,50 @@ function truncateString(str: unknown, maxBytes: number): { value: unknown; trunc
   };
 }
 
+function truncateValue(
+  val: unknown,
+  maxBytes: number,
+  state: { truncated: boolean },
+  unquoteStrings: boolean,
+  depth = 0,
+): unknown {
+  if (typeof val === 'string') {
+    const s = unquoteStrings ? unquote(val) : val;
+    const res = truncateString(s, maxBytes);
+    if (res.truncated) state.truncated = true;
+    return res.value;
+  }
+  if (Array.isArray(val)) {
+    if (depth >= 8) {
+      state.truncated = true;
+      return '[Truncated nested array]';
+    }
+    return val.map((item) => truncateValue(item, maxBytes, state, false, depth + 1));
+  }
+  if (val && typeof val === 'object') {
+    if (depth >= 8) {
+      state.truncated = true;
+      return '[Truncated nested object]';
+    }
+    const out = Object.create(null) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (isUnsafeObjectKey(k)) continue;
+      out[k] = truncateValue(v, maxBytes, state, unquoteStrings && depth === 0, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function truncateArgsForDisplay(
+  args: Record<string, unknown>,
+  maxBytes = MAX_DISPLAY_BYTES,
+): { args: Record<string, unknown>; truncated: boolean } {
+  const state = { truncated: false };
+  const truncatedArgs = truncateValue(args, maxBytes, state, false, 0) as Record<string, unknown>;
+  return { args: truncatedArgs, truncated: state.truncated };
+}
+
 export function readStepDetail(
   transcriptPath: string,
   offsetEntry: OffsetEntry,
@@ -338,13 +392,13 @@ export function readStepDetail(
     const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
     const slice = buf.subarray(0, bytesRead).toString('utf-8');
     const step = JSON.parse(slice) as Record<string, unknown>;
-    let truncatedDisplay = false;
+    const truncState = { truncated: false };
 
     for (const field of ['content', 'thinking', 'error']) {
       if (typeof step[field] === 'string') {
         const res = truncateString(step[field], maxDisplayBytes);
         step[field] = res.value;
-        if (res.truncated) truncatedDisplay = true;
+        if (res.truncated) truncState.truncated = true;
       }
     }
     const rawToolCalls = typeof step.tool_calls === 'string' ? parseToolCalls(step.tool_calls) : step.tool_calls;
@@ -353,28 +407,20 @@ export function readStepDetail(
         if (!tc || typeof tc !== 'object') return tc;
         const copy = { ...(tc as Record<string, unknown>) };
         if (copy.args && typeof copy.args === 'object' && !Array.isArray(copy.args)) {
-          const nextArgs = Object.create(null) as Record<string, unknown>;
-          for (const [k, v] of Object.entries(copy.args as Record<string, unknown>)) {
-            if (isUnsafeObjectKey(k)) continue;
-            const unq = typeof v === 'string' ? unquote(v) : v;
-            if (typeof unq === 'string') {
-              const res = truncateString(unq, maxDisplayBytes);
-              nextArgs[k] = res.value;
-              if (res.truncated) truncatedDisplay = true;
-            } else {
-              nextArgs[k] = unq;
-            }
-          }
-          copy.args = nextArgs;
+          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, true, 0);
         } else if (typeof copy.args === 'string') {
           const res = truncateString(copy.args, maxDisplayBytes);
           copy.args = res.value;
-          if (res.truncated) truncatedDisplay = true;
+          if (res.truncated) truncState.truncated = true;
         }
         return copy;
       });
     }
-    return { step: step as StepDetailResponse['step'], truncatedDisplay };
+    if (Array.isArray(step.media)) {
+      const mediaMax = Math.min(maxDisplayBytes, 4096);
+      step.media = truncateValue(step.media, mediaMax, truncState, false, 0);
+    }
+    return { step: step as StepDetailResponse['step'], truncatedDisplay: truncState.truncated };
   } catch {
     return null;
   } finally {
@@ -398,12 +444,22 @@ export function peekConversationPromptSnippet(appData: string, convId: string): 
     if (maxBytes <= 0) return '';
     const buf = Buffer.allocUnsafe(maxBytes);
     const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-    const text = buf.subarray(0, bytesRead).toString('utf-8');
-    const firstNl = text.indexOf('\n');
-    const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
-    const obj = JSON.parse(firstLine) as { type?: string; content?: string };
-    if (obj?.type === 'USER_INPUT') {
-      return extractUserPreview(obj.content);
+    const text = buf.subarray(0, bytesRead).toString('utf-8').replace(/^\uFEFF/, '');
+    const lines = text.split('\n');
+    let scanned = 0;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      scanned++;
+      if (scanned > 32) break;
+      try {
+        const obj = JSON.parse(trimmed) as { type?: string; content?: string };
+        if (obj?.type === 'USER_INPUT') {
+          return extractUserPreview(obj.content);
+        }
+      } catch {
+        // ignore truncated final line or corrupt entry
+      }
     }
     return '';
   } catch {
@@ -430,7 +486,7 @@ export function listRecentConversations(appDataDirs: readonly string[], limit = 
   const key = appDataDirs.join('|');
   const now = Date.now();
   if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
-    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
+    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries.slice();
   }
 
   const entries: DiscoveredConversation[] = [];
@@ -458,5 +514,5 @@ export function listRecentConversations(appDataDirs: readonly string[], limit = 
   }
   entries.sort((a, b) => b.mtime - a.mtime);
   recentDirCache = { key, fetchedAt: now, entries };
-  return limit > 0 ? entries.slice(0, limit) : entries;
+  return limit > 0 ? entries.slice(0, limit) : entries.slice();
 }

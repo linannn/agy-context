@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { rename, unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
   BilledCategory,
@@ -57,8 +57,15 @@ interface IndexedDayData extends IndexedHourData {
   toolBusyMs: number;
   overheadMs: number;
   idleCarvedMs: number;
+  wallMs: number;
   billedSlices: Record<BilledCategory, number>;
-  models?: Record<string, IndexedModelStats>;
+  skills: Record<string, number>;
+  skillTokens: Record<string, number>;
+  tools: Record<string, number>;
+  toolTokens: Record<string, number>;
+  cmds: Record<string, number>;
+  cmdDurationMs: Record<string, number>;
+  models: Record<string, IndexedModelStats>;
 }
 
 interface IndexedSessionSummary {
@@ -104,7 +111,7 @@ interface IndexedSessionSummary {
 }
 
 interface DiskCachePayload {
-  version: 4;
+  version: 5;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -150,7 +157,14 @@ function emptyDayData(): IndexedDayData {
     toolBusyMs: 0,
     overheadMs: 0,
     idleCarvedMs: 0,
+    wallMs: 0,
     billedSlices: emptyBilledSlices(),
+    skills: Object.create(null) as Record<string, number>,
+    skillTokens: Object.create(null) as Record<string, number>,
+    tools: Object.create(null) as Record<string, number>,
+    toolTokens: Object.create(null) as Record<string, number>,
+    cmds: Object.create(null) as Record<string, number>,
+    cmdDurationMs: Object.create(null) as Record<string, number>,
     models: Object.create(null) as Record<string, IndexedModelStats>,
   };
 }
@@ -161,13 +175,13 @@ function ownNum(rec: Record<string, number> | undefined, key: string): number {
   return Number.isFinite(v) ? v : 0;
 }
 
-function sanitizeNumMap(raw: unknown): Record<string, number> {
+function sanitizeNumMapStrict(raw: unknown): Record<string, number> | null {
+  if (!isPlainObj(raw)) return null;
   const out = Object.create(null) as Record<string, number>;
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [k, v] of Object.entries(raw)) {
     if (isUnsafeObjectKey(k)) continue;
-    const n = Number(v);
-    if (Number.isFinite(n)) out[k] = n;
+    if (!isFiniteNum(v)) return null;
+    out[k] = v;
   }
   return out;
 }
@@ -280,13 +294,19 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
   const breakdown = sanitizeBreakdown(raw.breakdown);
   const billedSlices = sanitizeBilledSlices(raw.billedSlices);
   if (!breakdown || !billedSlices) return null;
-  if (!isPlainObj(raw.daily) || !isPlainObj(raw.skills) || !isPlainObj(raw.tools) || !isPlainObj(raw.cmds)) {
+  const skills = sanitizeNumMapStrict(raw.skills);
+  const skillTokens = sanitizeNumMapStrict(raw.skillTokens);
+  const tools = sanitizeNumMapStrict(raw.tools);
+  const toolTokens = sanitizeNumMapStrict(raw.toolTokens);
+  const cmds = sanitizeNumMapStrict(raw.cmds);
+  const cmdDurationMs = sanitizeNumMapStrict(raw.cmdDurationMs);
+  if (!isPlainObj(raw.daily) || !skills || !skillTokens || !tools || !toolTokens || !cmds || !cmdDurationMs) {
     return null;
   }
 
   const daily = Object.create(null) as Record<string, IndexedDayData>;
   for (const [day, d] of Object.entries(raw.daily)) {
-    if (!DATE_KEY_RE.test(day) || !isPlainObj(d)) return null;
+    if (!isValidDateKey(day) || !isPlainObj(d)) return null;
     if (
       !isFiniteNum(d.billedTokens) ||
       !isFiniteNum(d.inputTokens) ||
@@ -301,17 +321,21 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
       !isFiniteNum(d.llmMs) ||
       !isFiniteNum(d.toolBusyMs) ||
       !isFiniteNum(d.overheadMs) ||
-      !isFiniteNum(d.idleCarvedMs)
+      !isFiniteNum(d.idleCarvedMs) ||
+      !isFiniteNum(d.wallMs)
     ) {
       return null;
     }
     const daySlices = sanitizeBilledSlices(d.billedSlices);
-    if (!daySlices) return null;
-    let dayModels: Record<string, IndexedModelStats> | undefined;
-    if (d.models !== undefined) {
-      const m = sanitizeModelsMap(d.models);
-      if (!m) return null;
-      dayModels = m;
+    const daySkills = sanitizeNumMapStrict(d.skills);
+    const daySkillTokens = sanitizeNumMapStrict(d.skillTokens);
+    const dayTools = sanitizeNumMapStrict(d.tools);
+    const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
+    const dayCmds = sanitizeNumMapStrict(d.cmds);
+    const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
+    const dayModels = sanitizeModelsMap(d.models);
+    if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels) {
+      return null;
     }
     daily[day] = {
       billedTokens: d.billedTokens,
@@ -328,28 +352,28 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
       toolBusyMs: d.toolBusyMs,
       overheadMs: d.overheadMs,
       idleCarvedMs: d.idleCarvedMs,
+      wallMs: d.wallMs,
       billedSlices: daySlices,
-      ...(dayModels ? { models: dayModels } : {}),
+      skills: daySkills,
+      skillTokens: daySkillTokens,
+      tools: dayTools,
+      toolTokens: dayToolTokens,
+      cmds: dayCmds,
+      cmdDurationMs: dayCmdDurationMs,
+      models: dayModels,
     };
   }
 
-  let hourly: Record<string, IndexedHourData> | undefined;
-  if (raw.hourly !== undefined) {
-    if (!isPlainObj(raw.hourly)) return null;
-    hourly = Object.create(null) as Record<string, IndexedHourData>;
-    for (const [hr, h] of Object.entries(raw.hourly)) {
-      if (isUnsafeObjectKey(hr) || !isPlainObj(h)) return null;
-      if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
-      hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
-    }
+  if (!isPlainObj(raw.hourly)) return null;
+  const hourly = Object.create(null) as Record<string, IndexedHourData>;
+  for (const [hr, h] of Object.entries(raw.hourly)) {
+    if (isUnsafeObjectKey(hr) || !isPlainObj(h)) return null;
+    if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
+    hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
 
-  let models: Record<string, IndexedModelStats> | undefined;
-  if (raw.models !== undefined) {
-    const m = sanitizeModelsMap(raw.models);
-    if (!m) return null;
-    models = m;
-  }
+  const models = sanitizeModelsMap(raw.models);
+  if (!models) return null;
 
   return {
     id: raw.id,
@@ -383,20 +407,20 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
     firstSnippet: raw.firstSnippet,
     workspaceRoot: raw.workspaceRoot,
     daily,
-    ...(hourly ? { hourly } : {}),
-    skills: sanitizeNumMap(raw.skills),
-    skillTokens: sanitizeNumMap(raw.skillTokens),
-    tools: sanitizeNumMap(raw.tools),
-    toolTokens: sanitizeNumMap(raw.toolTokens),
-    cmds: sanitizeNumMap(raw.cmds),
-    cmdDurationMs: sanitizeNumMap(raw.cmdDurationMs),
-    ...(models ? { models } : {}),
+    hourly,
+    skills,
+    skillTokens,
+    tools,
+    toolTokens,
+    cmds,
+    cmdDurationMs,
+    models,
   };
 }
 
 function cacheFilePath(): string {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(tmpdir(), 'agy-context');
-  return join(dir, 'insights-cache.v4.json');
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
+  return join(dir, 'insights-cache.v5.json');
 }
 
 function toLocalHourKey(ts: number): string {
@@ -422,7 +446,7 @@ function loadDiskCacheOnce(): void {
   try {
     if (!existsSync(p)) return;
     const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 4 && isPlainObj(parsed.sessions)) {
+    if (parsed?.version === 5 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (isUnsafeObjectKey(id)) continue;
         const clean = sanitizeLoadedSession(id, entry);
@@ -440,6 +464,7 @@ let diskWriteInFlight = false;
 let diskWritePendingPath: string | null = null;
 let backfillTimer: ReturnType<typeof setTimeout> | null = null;
 let backfillGen = 0;
+let backfillPendingRecheck: { dirs: string[]; force: boolean } | null = null;
 
 function flushDiskCache(targetPath?: string): void {
   const p = targetPath || cacheFilePath();
@@ -451,7 +476,7 @@ function flushDiskCache(targetPath?: string): void {
   diskWritePendingPath = null;
   const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
   try {
-    mkdirSync(dirname(p), { recursive: true });
+    mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
     const sessions = Object.create(null) as Record<string, IndexedSessionSummary>;
     const entries = [...indexMap.entries()]
       .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
@@ -459,8 +484,8 @@ function flushDiskCache(targetPath?: string): void {
     for (const [k, v] of entries) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 4, sessions });
-    void writeFile(tmp, payload, 'utf-8')
+    const payload = JSON.stringify({ version: 5, sessions });
+    void writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => {
         void unlink(tmp).catch(() => {});
@@ -491,6 +516,7 @@ function saveDiskCache(): void {
 
 export function resetInsightsStateForTests(): void {
   backfillGen++;
+  backfillPendingRecheck = null;
   if (backfillTimer) {
     clearTimeout(backfillTimer);
     backfillTimer = null;
@@ -559,11 +585,22 @@ function indexSingleSession(
   const liveAnsW = Math.max(0, snap.summary.liveAnswerTokens || 0);
   const liveCallW = Math.max(0, snap.summary.liveCallTokens || 0);
   const sessionSlices = emptyBilledSlices();
+  const daySpan = new Map<string, { min: number; max: number }>();
+  const trackDayTs = (day: string, ts: number): void => {
+    if (!day || !Number.isFinite(ts) || ts <= 0) return;
+    const prev = daySpan.get(day);
+    if (!prev) daySpan.set(day, { min: ts, max: ts });
+    else {
+      if (ts < prev.min) prev.min = ts;
+      if (ts > prev.max) prev.max = ts;
+    }
+  };
 
   for (const r of snap.requests) {
     const ts = r.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
     if (!day) continue;
+    trackDayTs(day, ts);
     const cur = getDay(day);
     const reqBilled = r.total + r.outputTokens;
     cur.billedTokens += reqBilled;
@@ -633,31 +670,77 @@ function indexSingleSession(
     const ts = n.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
     if (!day) continue;
+    trackDayTs(day, ts);
+    const d = getDay(day);
     if (n.type === 'USER_INPUT') {
-      getDay(day).userTurns += 1;
+      d.userTurns += 1;
     } else if (n.type === 'GENERIC') {
-      getDay(day).toolCalls += 1;
+      d.toolCalls += 1;
+      const tok = n.tokens || n.estTokens;
+      const tName = n.tool || 'tool';
+      if (!isUnsafeObjectKey(tName)) {
+        d.tools[tName] = ownNum(d.tools, tName) + 1;
+        if (tok > 0) d.toolTokens[tName] = ownNum(d.toolTokens, tName) + tok;
+      }
+      if (n.skill && !isUnsafeObjectKey(n.skill)) {
+        d.skills[n.skill] = ownNum(d.skills, n.skill) + 1;
+        if (tok > 0) d.skillTokens[n.skill] = ownNum(d.skillTokens, n.skill) + tok;
+      }
       const hr = toLocalHourKey(ts);
       if (hr) getHour(hr).toolCalls += 1;
+    }
+  }
+  for (const c of snap.commands) {
+    const ts = c.time || mtime;
+    const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
+    if (!day || !c.program || isUnsafeObjectKey(c.program)) continue;
+    trackDayTs(day, ts);
+    const d = getDay(day);
+    d.cmds[c.program] = ownNum(d.cmds, c.program) + 1;
+    if (c.durationMs > 0) {
+      d.cmdDurationMs[c.program] = ownNum(d.cmdDurationMs, c.program) + c.durationMs;
     }
   }
   for (const cp of snap.checkpoints) {
     const ts = cp.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
-    if (day) getDay(day).compactions += 1;
+    if (day) {
+      trackDayTs(day, ts);
+      getDay(day).compactions += 1;
+    }
   }
 
-  const activeDayKeys = Object.keys(daily);
+  const activeDayKeys = Object.keys(daily).sort();
   if (activeDayKeys.length === 0) {
     const fallbackDay = toLocalDateKey(mtime);
-    if (fallbackDay) getDay(fallbackDay);
-  } else if (snap.timing.idleCarvedMs > 0) {
-    const idleAlloc = distributeInteger(
-      snap.timing.idleCarvedMs,
-      activeDayKeys.map((dk) => Math.max(1, daily[dk].llmCalls)),
-    );
-    for (let i = 0; i < activeDayKeys.length; i++) {
-      daily[activeDayKeys[i]].idleCarvedMs += idleAlloc[i];
+    if (fallbackDay) {
+      const fd = getDay(fallbackDay);
+      fd.wallMs = snap.timing.wallMs;
+      fd.userTurns = snap.counts.turns;
+    }
+  } else {
+    if (snap.timing.idleCarvedMs > 0) {
+      const idleAlloc = distributeInteger(
+        snap.timing.idleCarvedMs,
+        activeDayKeys.map((dk) => Math.max(1, daily[dk].llmCalls)),
+      );
+      for (let i = 0; i < activeDayKeys.length; i++) {
+        daily[activeDayKeys[i]].idleCarvedMs += idleAlloc[i];
+      }
+    }
+    if (activeDayKeys.length === 1) {
+      daily[activeDayKeys[0]].wallMs = snap.timing.wallMs;
+    } else {
+      for (const dk of activeDayKeys) {
+        const sp = daySpan.get(dk);
+        const spanWall = sp && sp.max >= sp.min ? sp.max - sp.min : 0;
+        daily[dk].wallMs = Math.max(daily[dk].activeMs, spanWall);
+      }
+    }
+    // Keep sum(d.userTurns) aligned with snap.counts.turns when a session has requests but zero USER_INPUT steps
+    const totalDayUserTurns = activeDayKeys.reduce((acc, dk) => acc + daily[dk].userTurns, 0);
+    if (totalDayUserTurns === 0 && snap.counts.turns > 0) {
+      daily[activeDayKeys[0]].userTurns = snap.counts.turns;
     }
   }
 
@@ -760,7 +843,21 @@ export function triggerInsightsBackfill(
   skipIds?: ReadonlySet<string>,
 ): void {
   loadDiskCacheOnce();
-  if (backfillState.running) return;
+  if (backfillState.running) {
+    if (force) {
+      // Cancel superseded background pass so manual forceRefresh re-indexes all stale sessions
+      backfillGen++;
+      backfillPendingRecheck = null;
+      if (backfillTimer) {
+        clearTimeout(backfillTimer);
+        backfillTimer = null;
+      }
+      backfillState.running = false;
+    } else {
+      backfillPendingRecheck = { dirs: [...appDataDirs], force: false };
+      return;
+    }
+  }
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
 
@@ -810,6 +907,11 @@ export function triggerInsightsBackfill(
       } else {
         backfillState.running = false;
         saveDiskCache();
+        const recheck = backfillPendingRecheck;
+        backfillPendingRecheck = null;
+        if (recheck) {
+          triggerInsightsBackfill(recheck.dirs, recheck.force);
+        }
       }
     } catch {
       if (myGen === backfillGen) backfillState.running = false;
@@ -1075,7 +1177,7 @@ export function buildInsightsSnapshot(
 
   let earliestActiveDay = '';
   for (const [day, b] of dayAgg.entries()) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day > todayStr) continue;
+    if (!isValidDateKey(day) || day > todayStr) continue;
     if (b.billedTokens <= 0 && b.sessions.size <= 0) continue;
     if (!earliestActiveDay || day < earliestActiveDay) earliestActiveDay = day;
   }
@@ -1173,6 +1275,9 @@ export function buildInsightsSnapshot(
 
     let sessBilled = 0;
     const sessSlices = emptyBilledSlices();
+    const sessSkillNames = new Set<string>();
+    const sessToolNames = new Set<string>();
+    const sessCmdNames = new Set<string>();
     if (sliceByDay) {
       for (const [day, d] of Object.entries(s.daily)) {
         if (day < from || day > to) continue;
@@ -1188,6 +1293,7 @@ export function buildInsightsSnapshot(
         llmMs += d.llmMs;
         overheadMs += d.overheadMs;
         idleCarvedMs += d.idleCarvedMs;
+        wallMs += d.wallMs;
         llmCalls += d.llmCalls;
         compactions += d.compactions;
         for (const key of RING_ORDER) {
@@ -1196,8 +1302,40 @@ export function buildInsightsSnapshot(
           sliceTotals[key] += sv;
         }
         mergeModels(d.models);
+        for (const [name, cnt] of Object.entries(d.skills)) {
+          if (isUnsafeObjectKey(name)) continue;
+          const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+          e.count += cnt;
+          if (!sessSkillNames.has(name)) {
+            sessSkillNames.add(name);
+            e.sessions += 1;
+          }
+          e.tokens += ownNum(d.skillTokens, name);
+          skillMap.set(name, e);
+        }
+        for (const [name, cnt] of Object.entries(d.tools)) {
+          if (isUnsafeObjectKey(name)) continue;
+          const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+          e.count += cnt;
+          if (!sessToolNames.has(name)) {
+            sessToolNames.add(name);
+            e.sessions += 1;
+          }
+          e.tokens += ownNum(d.toolTokens, name);
+          toolMap.set(name, e);
+        }
+        for (const [name, cnt] of Object.entries(d.cmds)) {
+          if (isUnsafeObjectKey(name)) continue;
+          const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
+          e.count += cnt;
+          if (!sessCmdNames.has(name)) {
+            sessCmdNames.add(name);
+            e.sessions += 1;
+          }
+          e.durationMs += ownNum(d.cmdDurationMs, name);
+          cmdMap.set(name, e);
+        }
       }
-      wallMs += s.wallMs;
     } else {
       sessBilled = s.billedTokens;
       billedTokens += s.billedTokens;
@@ -1220,6 +1358,33 @@ export function buildInsightsSnapshot(
         sliceTotals[key] += sv;
       }
       mergeModels(s.models);
+      for (const [name, cnt] of Object.entries(s.skills)) {
+        if (isUnsafeObjectKey(name)) continue;
+        const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+        e.count += cnt;
+        e.sessions += 1;
+        e.tokens += ownNum(s.skillTokens, name);
+        skillMap.set(name, e);
+        sessSkillNames.add(name);
+      }
+      for (const [name, cnt] of Object.entries(s.tools)) {
+        if (isUnsafeObjectKey(name)) continue;
+        const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+        e.count += cnt;
+        e.sessions += 1;
+        e.tokens += ownNum(s.toolTokens, name);
+        toolMap.set(name, e);
+        sessToolNames.add(name);
+      }
+      for (const [name, cnt] of Object.entries(s.cmds)) {
+        if (isUnsafeObjectKey(name)) continue;
+        const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
+        e.count += cnt;
+        e.sessions += 1;
+        e.durationMs += ownNum(s.cmdDurationMs, name);
+        cmdMap.set(name, e);
+        sessCmdNames.add(name);
+      }
     }
 
     for (const key of RING_ORDER) {
@@ -1237,31 +1402,6 @@ export function buildInsightsSnapshot(
     pEntry.tokens += sessBilled;
     if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
-
-    for (const [name, cnt] of Object.entries(s.skills)) {
-      if (isUnsafeObjectKey(name)) continue;
-      const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
-      e.count += cnt;
-      e.sessions += 1;
-      e.tokens += ownNum(s.skillTokens, name);
-      skillMap.set(name, e);
-    }
-    for (const [name, cnt] of Object.entries(s.tools)) {
-      if (isUnsafeObjectKey(name)) continue;
-      const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
-      e.count += cnt;
-      e.sessions += 1;
-      e.tokens += ownNum(s.toolTokens, name);
-      toolMap.set(name, e);
-    }
-    for (const [name, cnt] of Object.entries(s.cmds)) {
-      if (isUnsafeObjectKey(name)) continue;
-      const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
-      e.count += cnt;
-      e.sessions += 1;
-      e.durationMs += ownNum(s.cmdDurationMs, name);
-      cmdMap.set(name, e);
-    }
 
     sessions.push({
       id: s.id,
@@ -1292,9 +1432,9 @@ export function buildInsightsSnapshot(
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
       days: Object.keys(s.daily),
-      skillNames: Object.keys(s.skills),
-      toolNames: Object.keys(s.tools),
-      cmdNames: Object.keys(s.cmds),
+      skillNames: [...sessSkillNames],
+      toolNames: [...sessToolNames],
+      cmdNames: [...sessCmdNames],
     });
   }
 

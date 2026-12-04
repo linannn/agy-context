@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { FleetAgent } from '../../shared/types.ts';
 import { CATS, pressureColorOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtPct, fmtRelativeTime, fmtTime, initialsOf } from '../../shared/format.ts';
@@ -201,6 +201,22 @@ export function FleetNetworkGraph(props: {
     [visibleAgents, foldedGroup],
   );
   const posById = useMemo(() => new Map(tree.nodes.map((n) => [n.id, n])), [tree.nodes]);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const rootCenterX = useMemo(() => {
+    const rootNode = tree.nodes.find((n) => n.kind === 'agent' && n.agent.isRoot) || tree.nodes[0];
+    return rootNode ? rootNode.x + rootNode.w / 2 : tree.width / 2;
+  }, [tree]);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    if (tree.width <= el.clientWidth) {
+      el.scrollLeft = 0;
+      return;
+    }
+    const target = Math.max(0, Math.min(tree.width - el.clientWidth, rootCenterX - el.clientWidth / 2));
+    el.scrollLeft = target;
+  }, [tree.width, rootCenterX]);
 
   const hostConvId = currentHostConversationId();
   const isSelectedHost = Boolean(activeAgent && hostConvId && activeAgent.id === hostConvId);
@@ -232,7 +248,7 @@ export function FleetNetworkGraph(props: {
         )
       }
     >
-      <div className="lc-agents-stage">
+      <div ref={stageRef} className="lc-agents-stage">
         <div className="lc-agents-canvas" style={{ width: tree.width, height: tree.height }}>
           <svg className="lc-agents-svg" width={tree.width} height={tree.height}>
             <defs>

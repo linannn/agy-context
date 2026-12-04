@@ -4,7 +4,6 @@ import {
   DataZoomComponent,
   GridComponent,
   LegendComponent,
-  MarkLineComponent,
   TooltipComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
@@ -15,7 +14,6 @@ echarts.use([
   GridComponent,
   TooltipComponent,
   DataZoomComponent,
-  MarkLineComponent,
   LegendComponent,
   CanvasRenderer,
 ]);

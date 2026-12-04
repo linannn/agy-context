@@ -37,8 +37,16 @@ export function renderSimpleMarkdown(text: string): string {
       continue;
     }
     let line = esc(rawLine);
-    line = line.replace(/`([^`]+)`/g, '<code class="ci-md-inline">$1</code>');
+    const codeTokens: string[] = [];
+    line = line.replace(/`([^`]+)`/g, (_m, code: string) => {
+      const token = `\u0000CODE${codeTokens.length}\u0000`;
+      codeTokens.push(`<code class="ci-md-inline">${code}</code>`);
+      return token;
+    });
     line = line.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    if (codeTokens.length > 0) {
+      line = line.replace(/\u0000CODE(\d+)\u0000/g, (_m, idx: string) => codeTokens[Number(idx)] ?? '');
+    }
     if (/^###\s+/.test(rawLine)) out.push(`<h4>${line.replace(/^###\s+/, '')}</h4>`);
     else if (/^##\s+/.test(rawLine)) out.push(`<h3>${line.replace(/^##\s+/, '')}</h3>`);
     else if (/^#\s+/.test(rawLine)) out.push(`<h2>${line.replace(/^#\s+/, '')}</h2>`);

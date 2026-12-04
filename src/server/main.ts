@@ -3,6 +3,7 @@
  *
  * Zero external runtime dependencies: runs on Antigravity's bundled Node + sidecar_sdk.
  */
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -248,7 +249,8 @@ app.api(
     const cfgTag = cfgRef
       ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(',')}`
       : '';
-    const etag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const rawEtag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const etag = createHash('sha256').update(rawEtag).digest('hex').slice(0, 32);
     if (!forceRefresh && data.etag && data.etag === etag) {
       return {
         conversationId: conv,

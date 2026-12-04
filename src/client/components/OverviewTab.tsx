@@ -197,12 +197,10 @@ export function OverviewTab(props: {
 
   const dismissCurrentAlert = () => {
     if (!alertInfo) return;
-    setDismissedAlerts((prev) => {
-      const next = new Set(prev);
-      next.add(alertInfo.key);
-      saveDismissedAlerts(next);
-      return next;
-    });
+    const next = new Set(dismissedAlerts);
+    next.add(alertInfo.key);
+    saveDismissedAlerts(next);
+    setDismissedAlerts(next);
   };
 
   const usedSortedParts = useMemo(
@@ -309,7 +307,7 @@ export function OverviewTab(props: {
         <div className="ci-bar-wrap">
           <div
             className="ci-stacked-bar"
-            role="img"
+            role="group"
             aria-label="上下文分类占用条"
             onMouseLeave={() => {
               setHoverCat(null);
@@ -322,13 +320,15 @@ export function OverviewTab(props: {
                 const w = Math.max(0.4, (p.value / barDenom) * 100);
                 const dimmed = (hoverCat !== null && hoverCat !== p.key) || hoverFree;
                 const active = hoverCat === p.key;
+                const segLabel = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`;
                 return (
                   <button
                     key={p.key}
                     type="button"
                     className={`ci-bar-seg ${dimmed ? 'dim' : ''} ${active ? 'on' : ''}`}
                     style={{ width: `${w.toFixed(3)}%`, background: p.color }}
-                    title={`${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`}
+                    aria-label={segLabel}
+                    title={segLabel}
                     onMouseEnter={() => {
                       setHoverFree(false);
                       setHoverCat(p.key);

@@ -1,6 +1,6 @@
 import type { AssembledView } from './assemble.ts';
 import type { ContextCategory } from './types.ts';
-import { MESSAGE_CATS } from './categories.ts';
+import { distributeInteger, MESSAGE_CATS } from './categories.ts';
 
 const MAX_BLOCKS = 8;
 const TOP_BLOCKS = MAX_BLOCKS - 1;
@@ -76,13 +76,17 @@ export function mapOf(
   }
 
   for (const cat of MESSAGE_CATS) {
-    const blocks: MapBlock[] = [];
+    const targetCat = Math.max(0, Math.round(view.breakdown[cat] || 0));
+    if (targetCat <= 0) continue;
+
+    const catNodes = view.nodes.filter((n) => !n.pending && n.cat === cat);
+    const hasPositiveTokens = catNodes.some((n) => n.tokens > 0);
+    let blocks: MapBlock[] = [];
     const groups = new Map<string, MapBlock & { seq: number }>();
 
-    for (const n of view.nodes) {
-      if (n.pending) continue;
-      const tok = n.tokens;
-      if (n.cat !== cat || tok <= 0) continue;
+    for (const n of catNodes) {
+      const tok = hasPositiveTokens ? n.tokens : Math.max(1, n.estTokens);
+      if (tok <= 0) continue;
       if (cat === 'user' || cat === 'assistant' || cat === 'checkpoint') {
         const label =
           cat === 'assistant' && n.calls && n.calls.length > 0
@@ -120,6 +124,21 @@ export function mapOf(
           ? { key: g.key, label: g.label, tokens: g.tokens, count: 1, elem: `n${g.seq}` }
           : { key: g.key, label: g.label, tokens: g.tokens, count: g.count, query: g.label },
       );
+    }
+
+    if (blocks.length === 0) {
+      blocks = [{ key: `cat:${cat}`, label: catLabel(cat), tokens: targetCat, count: 1 }];
+    } else {
+      const rawSum = blocks.reduce((acc, b) => acc + b.tokens, 0);
+      if (rawSum !== targetCat) {
+        const scaled = distributeInteger(
+          targetCat,
+          blocks.map((b) => Math.max(1, b.tokens)),
+        );
+        blocks = blocks
+          .map((b, i) => ({ ...b, tokens: scaled[i] }))
+          .filter((b) => b.tokens > 0);
+      }
     }
 
     pushCat(cats, cat, blocks, othersLabel);

@@ -20,7 +20,6 @@
   --color-neutral-500: oklch(55.6% 0 none);
 
   /* Semantic surfaces (Light mode: aligned with host canvas + crisp white cards + 0.5px hairlines) */
-  --lc-gap: 9px;
   --lc-canvas: var(--background, #f7f7f8);
   --lc-layer-1: var(--card, #ffffff);
   --lc-layer-2: var(--muted, #f2f4f8);
@@ -30,9 +29,7 @@
   --lc-fg: var(--foreground, #1d1f21);
   --lc-fg-2: var(--muted-foreground, #5b6470);
   --lc-fg-3: var(--placeholder, #8792a0);
-  --lc-fg-inv: #ffffff;
 
-  --lc-border-1: var(--border, rgba(15, 23, 42, 0.08));
   --lc-border-2: var(--card-border, rgba(15, 23, 42, 0.11));
   --lc-border-3: rgba(15, 23, 42, 0.09);
   --lc-border-4: rgba(15, 23, 42, 0.17);
@@ -41,7 +38,6 @@
   --lc-line-dashed: 0.5px dashed var(--lc-border-3);
 
   --lc-hover: color-mix(in srgb, var(--lc-fg) 5%, transparent);
-  --lc-active: color-mix(in srgb, var(--lc-fg) 8.5%, transparent);
   --lc-list-stripe: color-mix(in srgb, var(--lc-fg) 2.8%, transparent);
 
   --lc-brand: var(--primary, #3b82f6);
@@ -52,8 +48,6 @@
 
   --lc-btn-primary-bg: #18181b;
   --lc-btn-primary-fg: #ffffff;
-  --lc-btn-info-bg: #2563eb;
-  --lc-btn-info-fg: #ffffff;
 
   --lc-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.045), 0 4px 12px rgba(15, 23, 42, 0.035);
   --lc-shadow-tile: 0 1px 2px rgba(15, 23, 42, 0.045);
@@ -67,7 +61,6 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --color-slate-500: oklch(65% 0.032 256);
-  --lc-gap: 7px;
   --lc-canvas: var(--background, #161618);
   --lc-layer-1: var(--card, #1e1f23);
   --lc-layer-2: color-mix(in srgb, var(--foreground, #eceef2) 6.5%, var(--lc-layer-1));
@@ -77,9 +70,7 @@
   --lc-fg: var(--foreground, #eceef2);
   --lc-fg-2: var(--muted-foreground, #9aa2ae);
   --lc-fg-3: var(--placeholder, #6d7684);
-  --lc-fg-inv: #111113;
 
-  --lc-border-1: color-mix(in srgb, var(--lc-fg) 8%, transparent);
   --lc-border-2: color-mix(in srgb, var(--lc-fg) 11%, transparent);
   --lc-border-3: color-mix(in srgb, var(--lc-fg) 10%, transparent);
   --lc-border-4: color-mix(in srgb, var(--lc-fg) 19%, transparent);
@@ -88,7 +79,6 @@
   --lc-line-dashed: 1px dashed var(--lc-border-2);
 
   --lc-hover: color-mix(in srgb, var(--lc-fg) 6.5%, transparent);
-  --lc-active: color-mix(in srgb, var(--lc-fg) 11%, transparent);
   --lc-list-stripe: color-mix(in srgb, var(--lc-fg) 3.5%, transparent);
 
   --lc-success: #22c55e;
@@ -97,8 +87,6 @@
 
   --lc-btn-primary-bg: #f4f4f5;
   --lc-btn-primary-fg: #111113;
-  --lc-btn-info-bg: #3b82f6;
-  --lc-btn-info-fg: #ffffff;
 
   --lc-shadow-card: none;
   --lc-shadow-tile: none;

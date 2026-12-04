@@ -4,7 +4,6 @@ import type { BarSeriesOption } from 'echarts/charts';
 import type {
   DataZoomComponentOption,
   GridComponentOption,
-  MarkLineComponentOption,
   TooltipComponentOption,
 } from 'echarts/components';
 import type { CheckpointRecord, ContextCategory, RequestRecord } from '../../shared/types.ts';
@@ -18,7 +17,6 @@ type ECOption = ComposeOption<
   | GridComponentOption
   | TooltipComponentOption
   | DataZoomComponentOption
-  | MarkLineComponentOption
 >;
 
 export type ChartMetric = 'total' | 'delta';
@@ -147,6 +145,9 @@ export function TimelineChart(props: {
   const programmaticZoomRef = useRef<boolean>(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const [brushBox, setBrushBox] = useState<{ left: number; width: number; label: string } | null>(null);
+  const [cpLines, setCpLines] = useState<Array<{ key: string; left: number; title: string; flip: boolean }>>([]);
+  const cpMarkersRef = useRef<Array<{ key: string; idx: number; name: string }>>([]);
+  const syncCpLinesRef = useRef<() => void>(() => {});
   const onSelectRef = useRef(onSelectSeq);
   onSelectRef.current = onSelectSeq;
   const onRangeChangeRef = useRef(onRangeChange);
@@ -188,6 +189,45 @@ export function TimelineChart(props: {
       if (req) onSelectRef.current(req.seq);
     });
 
+    const syncCompactionLines = () => {
+      const items = cpMarkersRef.current;
+      if (items.length === 0) {
+        setCpLines((prev) => (prev.length === 0 ? prev : []));
+        return;
+      }
+      const minX = PLOT_LEFT;
+      const maxX = el.clientWidth - PLOT_RIGHT;
+      if (maxX <= minX) return;
+      const next: Array<{ key: string; left: number; title: string; flip: boolean }> = [];
+      const reqCount = requestsRef.current.length;
+      for (const m of items) {
+        const xPrev = chart.convertToPixel({ xAxisIndex: 0 }, m.idx - 1);
+        const xCurr = chart.convertToPixel({ xAxisIndex: 0 }, m.idx);
+        let midX = NaN;
+        if (typeof xPrev === 'number' && typeof xCurr === 'number' && Number.isFinite(xPrev) && Number.isFinite(xCurr)) {
+          midX = (xPrev + xCurr) / 2;
+        } else if (typeof xCurr === 'number' && Number.isFinite(xCurr) && m.idx + 1 < reqCount) {
+          const xNext = chart.convertToPixel({ xAxisIndex: 0 }, m.idx + 1);
+          if (typeof xNext === 'number' && Number.isFinite(xNext) && xNext > xCurr) {
+            midX = xCurr - (xNext - xCurr) / 2;
+          }
+        }
+        if (Number.isFinite(midX) && midX >= minX - 1 && midX <= maxX + 1) {
+          next.push({ key: m.key, left: midX, title: m.name, flip: midX > maxX - 30 });
+        }
+      }
+      setCpLines((prev) => {
+        if (
+          prev.length === next.length &&
+          prev.every((p, i) => p.key === next[i].key && p.flip === next[i].flip && Math.abs(p.left - next[i].left) < 0.5)
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+    syncCpLinesRef.current = syncCompactionLines;
+
     chart.on('datazoom', () => {
       const opt = chart.getOption() as { dataZoom?: Array<{ start?: number; end?: number }> };
       const dz = opt.dataZoom?.[0];
@@ -198,6 +238,7 @@ export function TimelineChart(props: {
           onRangeChangeRef.current?.(dz.start <= 0.05 && dz.end >= 99.95 ? 'all' : 'custom');
         }
       }
+      syncCompactionLines();
     });
 
     const minSpanPct = () => {
@@ -370,7 +411,13 @@ export function TimelineChart(props: {
     el.addEventListener('mousedown', onMouseDown);
     el.addEventListener('dblclick', onDblClick);
 
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => chart.resize()) : null;
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            chart.resize();
+            syncCompactionLines();
+          })
+        : null;
     ro?.observe(el);
 
     return () => {
@@ -391,6 +438,8 @@ export function TimelineChart(props: {
 
     const n = requests.length;
     if (n === 0) {
+      cpMarkersRef.current = [];
+      setCpLines((prev) => (prev.length === 0 ? prev : []));
       chart.clear();
       return;
     }
@@ -436,39 +485,19 @@ export function TimelineChart(props: {
 
     const categories = requests.map((r) => `#${r.globalStep}`);
 
-    // Map each compaction checkpoint to the x-axis category right after it
-    const markLineData: Array<{ xAxis: number; name: string }> = [];
+    // Compute exact between-bar compaction divider indices (deduped by idx for consecutive checkpoints)
+    const cpByIdx = new Map<number, { key: string; idx: number; name: string }>();
     for (const cp of checkpoints) {
       const idx = requests.findIndex((r) => r.seq > cp.stepIndex);
       if (idx > 0) {
-        markLineData.push({
-          xAxis: idx - 0.5,
+        cpByIdx.set(idx, {
+          key: `cp-${cp.stepIndex}`,
+          idx,
           name: cp.savedTokens > 0 ? `压缩 -${fmtCompact(cp.savedTokens)}` : '压缩',
         });
       }
     }
-
-    const markLine: MarkLineComponentOption | undefined =
-      markLineData.length > 0
-        ? {
-            silent: true,
-            symbol: ['none', 'none'],
-            lineStyle: {
-              color: colors.purple,
-              type: 'dashed',
-              width: 1.5,
-            },
-            label: {
-              show: true,
-              position: 'insideEndTop',
-              formatter: '压缩',
-              color: colors.purple,
-              fontSize: 9,
-              distance: 2,
-            },
-            data: markLineData.map((m) => ({ xAxis: m.xAxis, name: m.name })),
-          }
-        : undefined;
+    cpMarkersRef.current = [...cpByIdx.values()];
 
     const series: BarSeriesOption[] = [];
 
@@ -477,23 +506,25 @@ export function TimelineChart(props: {
         name: '净增量',
         type: 'bar',
         barMaxWidth: 26,
-        markLine,
-        data: requests.map((r) => {
+        data: requests.map((r, idx) => {
           const isSel = pinnedSeq === r.seq;
+          const prevReq = idx > 0 ? requests[idx - 1] : null;
+          const effDelta = r.isPostCheckpoint && prevReq ? r.total - prevReq.total : r.deltaTokens;
+          const isNormalStep = !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched;
           const color =
-            r.deltaTokens < 0
+            effDelta < 0
               ? colors.purple
-              : r.deltaTokens >= 25000
+              : isNormalStep && effDelta >= 25000
                 ? colors.error
-                : r.deltaTokens >= 10000
+                : isNormalStep && effDelta >= 10000
                   ? colors.warning
                   : colors.blue;
           return {
-            value: r.deltaTokens,
+            value: effDelta,
             itemStyle: {
               color,
               opacity: isSel ? 1 : r.inActiveWindow ? 0.92 : 0.4,
-              borderRadius: r.deltaTokens >= 0 ? [2, 2, 0, 0] : [0, 0, 2, 2],
+              borderRadius: effDelta >= 0 ? [2, 2, 0, 0] : [0, 0, 2, 2],
               borderColor: isSel ? colors.fg : undefined,
               borderWidth: isSel ? 1.5 : 0,
             },
@@ -501,13 +532,12 @@ export function TimelineChart(props: {
         }),
       });
     } else if (colorMode === 'cats') {
-      CATS.forEach((cat, catIdx) => {
+      CATS.forEach((cat) => {
         series.push({
           name: CAT_ZH_LABEL[cat.key].split(' ')[0],
           type: 'bar',
           stack: 'ctx',
           barMaxWidth: 26,
-          markLine: catIdx === 0 ? markLine : undefined,
           data: requests.map((r) => {
             const isSel = pinnedSeq === r.seq;
             return {
@@ -529,7 +559,6 @@ export function TimelineChart(props: {
         type: 'bar',
         stack: 'cache',
         barMaxWidth: 26,
-        markLine,
         data: requests.map((r) => {
           const isSel = pinnedSeq === r.seq;
           return {
@@ -600,7 +629,9 @@ export function TimelineChart(props: {
           if (!r) return '';
           const hitPct = (r.cacheHitRate * 100).toFixed(1);
           const dur = r.activeMs > 0 ? ` · ${fmtDuration(r.activeMs)}` : '';
-          const deltaStr = fmtSigned(r.deltaTokens);
+          const prevReq = idx > 0 ? requests[idx - 1] : null;
+          const effDelta = r.isPostCheckpoint && prevReq ? r.total - prevReq.total : r.deltaTokens;
+          const deltaStr = fmtSigned(effDelta);
           return [
             `<div style="font-weight:600;margin-bottom:3px">#${r.globalStep} (Turn ${r.turn}) · ${escHtml(r.shortModel || r.model)}</div>`,
             `<div style="font-variant-numeric:tabular-nums">总计: <b>${fmtCompact(r.total)}</b> (${deltaStr})</div>`,
@@ -671,6 +702,7 @@ export function TimelineChart(props: {
     };
 
     chart.setOption(option, { notMerge: true });
+    syncCpLinesRef.current();
   }, [conversationId, requests, checkpoints, metric, colorMode, pinnedSeq, colors]);
 
   // Apply explicit range preset only when user actively triggers a new rangeNonce
@@ -684,12 +716,24 @@ export function TimelineChart(props: {
     chartRef.current?.dispatchAction({ type: 'dataZoom', dataZoomIndex: 0, start: target.start, end: target.end });
     queueMicrotask(() => {
       programmaticZoomRef.current = false;
+      syncCpLinesRef.current();
     });
   }, [rangeNonce, rangePreset]);
 
   return (
     <div className="ci-echarts-wrap">
       <div ref={containerRef} className="ci-echarts-box" />
+      {cpLines.map((line) => (
+        <div
+          key={line.key}
+          className="ci-chart-cp-line"
+          style={{ left: line.left, top: PLOT_TOP, bottom: PLOT_BOTTOM }}
+          title={line.title}
+          aria-hidden="true"
+        >
+          <span className={`ci-chart-cp-tag ${line.flip ? 'flip' : ''}`}>压缩</span>
+        </div>
+      ))}
       {brushBox ? (
         <div
           className="ci-chart-brush"

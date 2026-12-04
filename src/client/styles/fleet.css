@@ -171,8 +171,11 @@
   border-top-color: var(--lc-brand);
   background: color-mix(in srgb, var(--lc-brand) 7%, var(--lc-layer-1));
 }
-.lc-agent-card-pinned {
+.lc-agent-card.lc-agent-card-pinned {
   box-shadow: 0 0 0 2px var(--lc-member-hue, var(--lc-brand));
+}
+.lc-agent-card.lc-agent-card-pinned:hover {
+  box-shadow: 0 0 0 2px var(--lc-member-hue, var(--lc-brand)), var(--lc-shadow-hover);
 }
 .lc-agent-roles {
   display: flex;
@@ -225,7 +228,6 @@
   color: color-mix(in srgb, var(--lc-av-hue) 75%, var(--lc-fg));
 }
 .lc-avatar-sm { width: 22px; height: 22px; font-size: 9px; }
-.lc-avatar-md { width: 26px; height: 26px; font-size: 10px; }
 .lc-agent-name {
   flex: 1 1 auto;
   min-width: 0;
@@ -602,7 +604,11 @@
 @container pulse (max-width: 340px) {
   .lc-agent-actions {
     flex-direction: column;
-    align-items: flex-start;
+    align-items: stretch;
+  }
+  .lc-agent-actions-info {
+    width: 100%;
+    max-width: 100%;
   }
   .lc-agent-actions-btns {
     justify-content: flex-start;

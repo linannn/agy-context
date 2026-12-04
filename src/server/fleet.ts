@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -237,7 +238,7 @@ function computeFleetFingerprint(
   } else {
     parts.push('sw:none');
   }
-  return parts.join('|');
+  return createHash('sha256').update(parts.join('|')).digest('hex').slice(0, 32);
 }
 
 export async function buildFleetSnapshot(
@@ -258,9 +259,12 @@ export async function buildFleetSnapshot(
     };
   }
 
-  const swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
+  let swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
   const cacheKey = `${appDataDirs.join('|')}#${convId}`;
   const existing = fleetSnapCache.get(cacheKey);
+  if (!swarm && existing?.snapshot.rootId && existing.snapshot.rootId !== convId) {
+    swarm = findSwarmForConversation(appDataDirs, existing.snapshot.rootId, opts.force === true);
+  }
   if (!opts.force && existing && existing.swarmDir === swarm?.swarmDir) {
     const ttl = existing.snapshot.stats.running > 0 ? FLEET_CACHE_RUNNING_TTL_MS : FLEET_CACHE_IDLE_TTL_MS;
     if (Date.now() - existing.builtAt < ttl) {
@@ -277,7 +281,11 @@ export async function buildFleetSnapshot(
     selfMeta = await ensureConversationMeta(convId, 800, opts.force === true);
   }
 
-  const rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
+  let rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
+  if (!swarm && rootId !== convId) {
+    swarm = findSwarmForConversation(appDataDirs, rootId, opts.force === true);
+    if (swarm?.coordinatorId) rootId = swarm.coordinatorId;
+  }
 
   const agentIds = new Set<string>([rootId, convId]);
   const parentMap = new Map<string, string | null>([[rootId, null]]);

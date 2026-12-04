@@ -41,6 +41,7 @@ import {
   resolveCompactionThreshold,
   resolveTranscriptPath,
   shortModelName,
+  truncateArgsForDisplay,
   UUID_RE,
 } from './transcriptIO.ts';
 import {
@@ -94,13 +95,17 @@ function safeNonNegInt(v: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
+interface CachedMatchedTool extends NormalizedToolCall {
+  truncated?: boolean;
+}
+
 interface CacheEntry {
   key: string;
   path: string;
   sourceFile: string;
   offsets: OffsetEntry[];
   offsetMap: Map<number, OffsetEntry>;
-  matchedToolByStep: Map<number, NormalizedToolCall>;
+  matchedToolByStep: Map<number, CachedMatchedTool>;
   localConfigBuiltAt: number;
   snapshot: SessionSnapshot;
 }
@@ -191,6 +196,7 @@ export function buildContextSnapshot(
     project?: string;
     includeLocalConfig?: boolean;
     forceLocalConfig?: boolean;
+    matchedToolOut?: Map<number, CachedMatchedTool>;
   } = {},
 ): SessionSnapshot {
   const {
@@ -202,6 +208,7 @@ export function buildContextSnapshot(
     project,
     includeLocalConfig = true,
     forceLocalConfig = false,
+    matchedToolOut,
   } = meta;
 
   const steps: InternalStep[] = [];
@@ -214,10 +221,14 @@ export function buildContextSnapshot(
     const entry = rawStepsInput[i];
     const isWrapped = 'obj' in entry && entry.obj && typeof entry.obj === 'object' && 'offsetEntry' in entry;
     const raw = (isWrapped ? (entry as RawStepRecord).obj : entry) as Record<string, unknown>;
+    const validStepIdx =
+      typeof raw.step_index === 'number' && Number.isFinite(raw.step_index) && raw.step_index >= 0
+        ? Math.floor(raw.step_index)
+        : null;
     const offsetEntry: OffsetEntry = isWrapped
       ? (entry as RawStepRecord).offsetEntry
       : {
-          stepIndex: Number.isFinite(raw.step_index) ? Math.floor(Number(raw.step_index)) : i,
+          stepIndex: validStepIdx ?? i,
           lineIndex: i,
           start: 0,
           length: 0,
@@ -229,12 +240,12 @@ export function buildContextSnapshot(
     const createdAt = typeof raw.created_at === 'string' ? raw.created_at : '';
     const parsedTime = createdAt ? Date.parse(createdAt) : 0;
     const time = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : 0;
-    const stepIndex = Number.isFinite(raw.step_index) ? Math.floor(Number(raw.step_index)) : offsetEntry.stepIndex;
+    const stepIndex = validStepIdx ?? offsetEntry.stepIndex;
 
     if (type === 'USER_INPUT') {
       currentTurn++;
     }
-    const turn = Math.max(1, currentTurn || (type === 'PLANNER_RESPONSE' ? 1 : 0));
+    const turn = Math.max(1, currentTurn);
 
     let calls: NormalizedToolCall[] = [];
     let matchedTool: NormalizedToolCall | null = null;
@@ -285,6 +296,15 @@ export function buildContextSnapshot(
     } else if (type === 'GENERIC') {
       if (pendingIdx < pendingCalls.length) {
         matchedTool = pendingCalls[pendingIdx++];
+        if (matchedToolOut) {
+          const { args: dispArgs, truncated } = truncateArgsForDisplay(matchedTool.args);
+          matchedToolOut.set(stepIndex, {
+            name: matchedTool.name,
+            label: matchedTool.label,
+            args: dispArgs,
+            truncated,
+          });
+        }
       }
       cat = 'tool';
       const tName = matchedTool?.name || '';
@@ -472,6 +492,7 @@ export function buildContextSnapshot(
     let beforeTokens = s.inputTokens + s.cacheReadTokens;
     if (beforeTokens === 0) {
       for (let j = cpIdx - 1; j >= 0; j--) {
+        if (steps[j].cat === 'checkpoint') break;
         if (steps[j].type === 'PLANNER_RESPONSE' && steps[j].promptTokens > 0) {
           beforeTokens = steps[j].promptTokens;
           break;
@@ -480,6 +501,7 @@ export function buildContextSnapshot(
     }
     let nextPlanner: InternalStep | null = null;
     for (let j = cpIdx + 1; j < steps.length; j++) {
+      if (steps[j].cat === 'checkpoint') break;
       if (steps[j].type === 'PLANNER_RESPONSE' && steps[j].promptTokens > 0) {
         nextPlanner = steps[j];
         break;
@@ -579,6 +601,9 @@ export function buildContextSnapshot(
         for (let m = 0; m < intervalSteps.length; m++) {
           intervalSteps[m].tokens = alloc[m];
         }
+      } else if (intervalSteps.length > 0) {
+        // Prompt shrunk (e.g. ephemeral injection evicted): keep relative estimates for Pass 3 conservation scaling
+        for (const st of intervalSteps) st.tokens = st.estTokens;
       }
     }
 
@@ -673,6 +698,34 @@ export function buildContextSnapshot(
         activeCurrentBreakdown = bd;
       }
     }
+
+    // Reconcile active-window non-pending step tokens with conserved activeCurrentBreakdown so Hotspots/Treemap/live stats match strictly
+    if (isActive) {
+      if (ep.cpIdx >= 0) {
+        steps[ep.cpIdx].tokens = activeCurrentBreakdown.checkpoint;
+      }
+      for (const cat of ['user', 'inject', 'skill', 'assistant', 'tool'] as const) {
+        const target = activeCurrentBreakdown[cat];
+        const catSteps: InternalStep[] = [];
+        let curSum = 0;
+        for (let i = ep.startIdx; i < latestP.idx; i++) {
+          const st = steps[i];
+          if (st.cat === cat && !st.pendingInNextPrompt) {
+            catSteps.push(st);
+            curSum += st.tokens;
+          }
+        }
+        if (catSteps.length > 0 && curSum !== target) {
+          const scaled = distributeInteger(
+            target,
+            catSteps.map((st) => Math.max(1, st.tokens || st.estTokens)),
+          );
+          for (let m = 0; m < catSteps.length; m++) {
+            catSteps[m].tokens = scaled[m];
+          }
+        }
+      }
+    }
   }
 
   // Pass 4: Build Requests (Timeline), Multi-Model Aggregates, Timing Spans, Events, Milestones, FileOps, Commands
@@ -714,7 +767,6 @@ export function buildContextSnapshot(
   // Map each step index to the turn/step number of its owning request
   const stepToTurnStep = new Map<number, { turn: number; step: number }>();
 
-  let lastActivityMs = steps.find((s) => s.time > 0)?.time || 0;
   let lastPlannerIdx = -1;
 
   for (let i = 0; i < steps.length; i++) {
@@ -762,7 +814,7 @@ export function buildContextSnapshot(
         createdAt: s.createdAt,
         turn: s.turn,
         step: turnStepCounters.get(s.turn) || 0,
-        kind: s.type === 'ERROR_MESSAGE' ? 'error' : 'inject',
+        kind: s.type === 'ERROR_MESSAGE' || s.form === 'error' ? 'error' : 'inject',
         label: s.label,
         detail: s.preview,
         tokensDelta: s.tokens || s.estTokens,
@@ -910,16 +962,24 @@ export function buildContextSnapshot(
     // Timing for this planner request + its following tool batch
     let stepStartMs = s.time;
     if (i > 0) {
-      for (let j = i - 1; j >= Math.max(0, lastPlannerIdx); j--) {
+      let latestPrevT = 0;
+      let earliestPrevT = 0;
+      for (let j = Math.max(0, lastPlannerIdx); j < i; j++) {
         const prevT = steps[j].toolTiming?.endMs || steps[j].time;
         if (prevT > 0) {
-          if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
-            totalIdleCarvedMs += s.time - prevT;
-            stepStartMs = s.time;
-          } else {
-            stepStartMs = prevT;
+          if (earliestPrevT === 0 || prevT < earliestPrevT) earliestPrevT = prevT;
+          if ((s.time <= 0 || prevT <= s.time) && prevT > latestPrevT) {
+            latestPrevT = prevT;
           }
-          break;
+        }
+      }
+      const prevT = latestPrevT || earliestPrevT;
+      if (prevT > 0) {
+        if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
+          totalIdleCarvedMs += s.time - prevT;
+          stepStartMs = s.time;
+        } else if (s.time <= 0 || prevT <= s.time) {
+          stepStartMs = prevT;
         }
       }
     }
@@ -970,7 +1030,6 @@ export function buildContextSnapshot(
     totalLlmMs += llmMs;
     totalToolBusyMs += toolBusyMs;
     totalOverheadMs += overheadMs;
-    if (activeEnd > lastActivityMs) lastActivityMs = activeEnd;
 
     if (llmMs > 0) {
       timingSpans.push({
@@ -1140,7 +1199,7 @@ export function buildContextSnapshot(
         name: s.skillName,
         count: 0,
         tokens: 0,
-        path: String(tc?.args?.Path || tc?.args?.AbsolutePath || ''),
+        path: String(tc?.args?.Path || tc?.args?.AbsolutePath || tc?.args?.TargetFile || tc?.args?.path || ''),
         lastTime: s.time,
       };
       sg.count += 1;
@@ -1621,6 +1680,7 @@ export function analyzeConversation(
   const { rawSteps, offsets } = parseTranscriptBuffer(buf);
   const etag = `${convId}|${sourceFile}|${stat.mtime}:${stat.size}:${stat.ino}`;
   const includeCfg = options.includeLocalConfig !== false;
+  const matchedToolByStep = new Map<number, CachedMatchedTool>();
   const snapshot = buildContextSnapshot(rawSteps, {
     conversationId: convId,
     sourceFile,
@@ -1630,31 +1690,11 @@ export function analyzeConversation(
     project: options.project,
     includeLocalConfig: includeCfg,
     forceLocalConfig: options.forceLocalConfig === true,
+    matchedToolOut: matchedToolByStep,
   });
 
   const offsetMap = new Map<number, OffsetEntry>();
   for (const off of offsets) offsetMap.set(off.stepIndex, off);
-
-  const matchedToolByStep = new Map<number, NormalizedToolCall>();
-  let pending: NormalizedToolCall[] = [];
-  let pIdx = 0;
-  for (let i = 0; i < rawSteps.length; i++) {
-    const obj = rawSteps[i].obj;
-    const stIdx = offsets[i].stepIndex;
-    if (obj.type === 'USER_INPUT' || (obj.type === 'CHECKPOINT' && obj.status !== 'ERROR' && !obj.error)) {
-      pending = [];
-      pIdx = 0;
-    } else if (obj.type === 'PLANNER_RESPONSE') {
-      pending = parseToolCalls(obj.tool_calls).map((tc) => ({
-        name: String(tc?.name || ''),
-        args: normalizeArgs(tc?.args),
-        label: describeToolCall(tc),
-      }));
-      pIdx = 0;
-    } else if (obj.type === 'GENERIC' && pIdx < pending.length) {
-      matchedToolByStep.set(stIdx, pending[pIdx++]);
-    }
-  }
 
   setParseCache(path, {
     key,
@@ -1681,13 +1721,16 @@ export function loadStepDetail(appData: string, convId: string, stepIndex: numbe
   if (!offsetEntry) return null;
   const detail = readStepDetail(resolved.path, offsetEntry);
   if (!detail) return null;
+  const cachedTool = cached.matchedToolByStep.get(stepIndex);
   return {
     found: true,
     conversationId: convId,
     stepIndex,
     sourceFile: resolved.sourceFile,
     step: detail.step,
-    matchedTool: cached.matchedToolByStep.get(stepIndex) || null,
-    truncatedDisplay: detail.truncatedDisplay,
+    matchedTool: cachedTool
+      ? { name: cachedTool.name, label: cachedTool.label, args: cachedTool.args }
+      : null,
+    truncatedDisplay: detail.truncatedDisplay || Boolean(cachedTool?.truncated),
   };
 }

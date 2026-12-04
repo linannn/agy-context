@@ -56,16 +56,27 @@ export function getLocalSkillCatalog(): Map<string, { name: string; description:
   ];
 
   for (const base of dirs) {
+    const baseReal = resolveRealDir(base);
+    if (!baseReal) continue;
     let names: string[] = [];
     try {
-      names = readdirSync(base);
+      names = readdirSync(baseReal);
     } catch {
       continue;
     }
     for (const dir of names) {
       const p = join(base, dir, 'SKILL.md');
+      let fd: number | undefined;
       try {
-        const text = readFileSync(p, 'utf-8').slice(0, 2048);
+        const real = realpathSync(p);
+        if (!isPathWithinRoot(real, baseReal) || !real.toLowerCase().endsWith('.md')) continue;
+        const st = statSync(real);
+        if (!st.isFile() || st.size <= 0) continue;
+        const readLen = Math.min(st.size, 4096);
+        fd = openSync(real, 'r');
+        const buf = Buffer.allocUnsafe(readLen);
+        const bytesRead = readSync(fd, buf, 0, readLen, 0);
+        const text = buf.subarray(0, bytesRead).toString('utf-8').slice(0, 2048);
         const nameMatch = /^name:\s*(.+)$/m.exec(text);
         const descMatch = /^description:\s*(?:>-\s*\n\s*)?(.+)$/m.exec(text);
         const name = (nameMatch?.[1] || dir).trim().replace(/^['"]|['"]$/g, '');
@@ -78,6 +89,14 @@ export function getLocalSkillCatalog(): Map<string, { name: string; description:
         }
       } catch {
         // ignore missing SKILL.md
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            // ignore
+          }
+        }
       }
     }
   }
@@ -242,11 +261,6 @@ export function peekWorkspaceRootFromResolved(
   resolved: ResolvedTranscriptPath,
   parsedRoot?: string,
 ): string {
-  const cached = convWorkspaceCache.get(convId);
-  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
-    return cached.root;
-  }
-
   if (parsedRoot) {
     convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root: parsedRoot });
     if (convWorkspaceCache.size > 300) {
@@ -254,6 +268,11 @@ export function peekWorkspaceRootFromResolved(
       if (first !== undefined) convWorkspaceCache.delete(first);
     }
     return parsedRoot;
+  }
+
+  const cached = convWorkspaceCache.get(convId);
+  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
+    return cached.root;
   }
 
   let fd: number | undefined;
@@ -335,7 +354,7 @@ export function getLocalConfigRef(workspaceRoots: readonly string[] = [], force 
     if (!allowedRootReal) return null;
     try {
       const real = realpathSync(p);
-      if (!isPathWithinRoot(real, allowedRootReal)) return null;
+      if (!isPathWithinRoot(real, allowedRootReal) || !real.toLowerCase().endsWith('.md')) return null;
       const st = statSync(real);
       if (!st.isFile()) return null;
       if (seenRealPaths.has(real)) return null;
@@ -457,6 +476,7 @@ export function loadRuleDetail(
   } catch {
     return null;
   }
+  if (!targetReal.toLowerCase().endsWith('.md')) return null;
 
   // Strict allowlist + realpath containment: only read files discovered by getLocalConfigRef within allowed roots
   const ref = getLocalConfigRef(workspaceRoots);
@@ -469,7 +489,7 @@ export function loadRuleDetail(
   });
   if (!matched) return null;
 
-  // Defense-in-depth containment check scoped strictly to matched.scope (prevents cross-scope symlink swaps)
+  // Defense-in-depth containment check scoped strictly to matched.scope (prevents cross-scope/cross-plugin symlink swaps)
   const home = homedir();
   const allowedRoots: string[] = [];
   if (matched.scope === 'global') {
@@ -477,20 +497,22 @@ export function loadRuleDetail(
     if (geminiReal) allowedRoots.push(geminiReal);
   } else if (matched.scope === 'plugin') {
     const globalPluginsDir = join(home, '.gemini', 'config', 'plugins');
-    try {
-      for (const dir of readdirSync(globalPluginsDir)) {
-        const pReal = resolveRealDir(join(globalPluginsDir, dir));
-        if (!pReal) continue;
-        try {
-          const pj = JSON.parse(readFileSync(join(pReal, 'plugin.json'), 'utf-8')) as { disabled?: boolean };
-          if (pj?.disabled === true) continue;
-        } catch {
-          // ignore missing/malformed plugin.json
+    const ownerDirName = matched.label.split('/')[0];
+    if (ownerDirName && ownerDirName !== '.' && ownerDirName !== '..' && !ownerDirName.includes('/')) {
+      const ownerPath = join(globalPluginsDir, ownerDirName);
+      if (isUnderDir(matched.path, ownerPath)) {
+        const pReal = resolveRealDir(ownerPath);
+        if (pReal) {
+          let disabled = false;
+          try {
+            const pj = JSON.parse(readFileSync(join(pReal, 'plugin.json'), 'utf-8')) as { disabled?: boolean };
+            disabled = pj?.disabled === true;
+          } catch {
+            // ignore missing/malformed plugin.json
+          }
+          if (!disabled) allowedRoots.push(pReal);
         }
-        allowedRoots.push(pReal);
       }
-    } catch {
-      // ignore
     }
   } else {
     for (const ws of workspaceRoots) {

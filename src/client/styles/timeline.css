@@ -42,6 +42,28 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.ci-chart-cp-line {
+  position: absolute;
+  pointer-events: none;
+  width: 0;
+  border-left: 1.5px dashed var(--color-purple-500);
+  transform: translateX(-0.75px);
+  z-index: 4;
+}
+.ci-chart-cp-tag {
+  position: absolute;
+  top: 0;
+  left: 3px;
+  font-size: 9px;
+  line-height: 1.1;
+  font-weight: 600;
+  color: var(--color-purple-500);
+  white-space: nowrap;
+}
+.ci-chart-cp-tag.flip {
+  left: auto;
+  right: 3px;
+}
 
 .ci-tl-detail {
   padding: 9px 10px;

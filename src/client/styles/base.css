@@ -16,7 +16,6 @@ html, body, #root {
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 .mono { font-family: var(--lc-mono); }
-.tnum { font-variant-numeric: tabular-nums; }
 .spacer { flex: 1 1 auto; }
 
 * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--lc-fg) 22%, transparent) transparent; }
@@ -149,6 +148,10 @@ button { cursor: pointer; }
 }
 .lc-searchbox > input:focus { border-color: var(--lc-business); }
 .lc-searchbox > input::placeholder { color: var(--lc-fg-3); }
+.lc-searchbox > input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
 .lc-searchbox-x {
   position: absolute;
   top: 50%;

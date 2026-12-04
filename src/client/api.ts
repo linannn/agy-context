@@ -5,7 +5,6 @@ import type {
   RecentConversationItem,
   RuleDetailResponse,
   SessionSnapshot,
-  StepDeltaResponse,
   StepDetailResponse,
 } from '../shared/types.ts';
 
@@ -99,18 +98,6 @@ export function fetchRuleDetail(
   const q = new URLSearchParams({ path: rulePath });
   if (conversationId) q.set('conversationId', conversationId);
   return apiGet<RuleDetailResponse>(`/api/session/rule?${q.toString()}`, signal);
-}
-
-export function fetchStepDelta(
-  conversationId: string,
-  seq: number | null,
-  baseSeq: number | null,
-  signal?: AbortSignal,
-): Promise<StepDeltaResponse> {
-  const q = new URLSearchParams({ conversationId });
-  if (seq !== null) q.set('seq', String(seq));
-  if (baseSeq !== null) q.set('baseSeq', String(baseSeq));
-  return apiGet<StepDeltaResponse>(`/api/session/delta?${q.toString()}`, signal);
 }
 
 export function fetchRecent(

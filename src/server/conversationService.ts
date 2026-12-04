@@ -188,12 +188,16 @@ export function refreshConversationList(force = false): Promise<void> {
     const seenTokens = new Set<string>();
     const nextTopLevel = new Set<string>();
     let gotAnyPage = false;
+    let completed = true;
 
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const body: Record<string, unknown> = { pageSize: 100, includeArchived: true };
       if (pageToken) body.pageToken = pageToken;
       const res = await callConversationService('ListConversations', body);
-      if (!res || !Array.isArray(res.conversations)) break;
+      if (!res || !Array.isArray(res.conversations)) {
+        completed = false;
+        break;
+      }
       gotAnyPage = true;
       for (const item of res.conversations) {
         const parsed = parseMeta(item);
@@ -207,14 +211,23 @@ export function refreshConversationList(force = false): Promise<void> {
       }
       const nextTok = typeof res.nextPageToken === 'string' ? res.nextPageToken.trim() : '';
       if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      if (page === MAX_LIST_PAGES - 1) {
+        completed = false;
+        break;
+      }
       seenTokens.add(nextTok);
       pageToken = nextTok;
     }
 
     listState.fetchedAt = Date.now();
     if (gotAnyPage) {
-      listState.loaded = true;
-      topLevelIds.clear();
+      if (completed) {
+        listState.loaded = true;
+        topLevelIds.clear();
+      } else {
+        // Incomplete/truncated pagination must not mark topLevelIds authoritative or drop existing entries
+        listState.loaded = false;
+      }
       for (const id of nextTopLevel) topLevelIds.add(id);
     }
   })().finally(() => {
@@ -304,4 +317,15 @@ export function getCachedConvMeta(convId: string): ConvMeta | null {
 export function getAllCachedConvMeta(): Map<string, ConvMeta> {
   refreshConversationList();
   return metaCache;
+}
+
+export function resetConversationServiceForTests(): void {
+  metaCache.clear();
+  inFlightConv.clear();
+  failedMetaAt.clear();
+  topLevelIds.clear();
+  childListCache.clear();
+  listState.fetchedAt = 0;
+  listState.inFlight = null;
+  listState.loaded = false;
 }

@@ -21,7 +21,7 @@ export function assembleAt(
   seq: number | null,
 ): AssembledView {
   if (seq === null) {
-    const activeNodes = nodes.filter((n) => n.inActiveWindow);
+    const activeNodes = nodes.filter((n) => n.inActiveWindow && !n.pending);
     const total = Object.values(current).reduce((acc, v) => acc + v, 0);
     return {
       live: true,
@@ -61,7 +61,25 @@ export function assembleAt(
   }
 
   const breakdown = emptyBreakdown();
-  breakdown.system = current.system;
+  let prevCpSeq = -1;
+  let nextCpSeq = Infinity;
+  for (const n of nodes) {
+    if (n.cat !== 'checkpoint') continue;
+    if (n.seq <= seq && n.seq > prevCpSeq) prevCpSeq = n.seq;
+    if (n.seq > seq && n.seq < nextCpSeq) nextCpSeq = n.seq;
+  }
+  if (nextCpSeq === Infinity) {
+    breakdown.system = current.system;
+  } else {
+    let epochReq: RequestRecord | null = null;
+    for (const r of requests) {
+      if (r.seq > prevCpSeq && r.seq < nextCpSeq) {
+        if (r.seq <= seq) epochReq = r;
+        else if (!epochReq) epochReq = r;
+      }
+    }
+    breakdown.system = epochReq ? epochReq.system : 0;
+  }
   for (const n of visible) {
     if (!n.pending) breakdown[n.cat] += n.tokens;
   }

@@ -216,12 +216,18 @@ export function App() {
   const loadFleetNow = useCallback(
     async (force = false, silent = false) => {
       const conv = targetConv() || snapConvRef.current;
-      if (!conv) return;
+      if (!conv) {
+        fleetConvRef.current = '';
+        fleetEtagRef.current = '';
+        setFleetError(null);
+        return;
+      }
       const seq = ++fleetSeqRef.current;
       fleetInFlightRef.current = true;
       if (conv !== fleetConvRef.current || force) {
         fleetConvRef.current = conv;
         fleetEtagRef.current = '';
+        setFleetError(null);
       }
       if (!silent) setFleetLoading(true);
       try {
@@ -238,6 +244,7 @@ export function App() {
       } catch (err) {
         if (seq !== fleetSeqRef.current) return;
         fleetRunningRef.current = false;
+        fleetEtagRef.current = '';
         fleetFailCountRef.current = Math.min(fleetFailCountRef.current + 1, 5);
         setFleetError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -374,7 +381,7 @@ export function App() {
   // Silent Fleet prefetch per conversation whenever subagents/swarm are present
   useEffect(() => {
     const convId = snap?.conversationId || '';
-    if (!snap?.found || !snap.summary.hasFleet || !convId || warmedFleetConvRef.current === convId) return;
+    if (!snap?.found || !snap.summary?.hasFleet || !convId || warmedFleetConvRef.current === convId) return;
     const t = window.setTimeout(() => {
       warmedFleetConvRef.current = convId;
       if (tabRef.current !== 'fleet' && !fleetInFlightRef.current) {
@@ -382,7 +389,7 @@ export function App() {
       }
     }, 550);
     return () => window.clearTimeout(t);
-  }, [snap?.found, snap?.summary.hasFleet, snap?.conversationId, loadFleetNow]);
+  }, [snap?.found, snap?.summary?.hasFleet, snap?.conversationId, loadFleetNow]);
 
   const switchTab = useCallback((next: ActiveTab) => {
     if (next === 'inspector') setInspectorJump(null);
@@ -457,11 +464,13 @@ export function App() {
   );
 
   const handleReturnToHost = useCallback((targetTab?: ActiveTab) => {
-    setManualConv('');
+    if (currentHostConversationId()) {
+      setManualConv('');
+      etagRef.current = '';
+    }
     setReturnFromTab(null);
     setInspectorJump(null);
     setTimelineJump(null);
-    etagRef.current = '';
     if (targetTab) {
       setTab(targetTab);
       requestAnimationFrame(scrollPageToTop);
@@ -677,6 +686,13 @@ export function App() {
           (() => {
             const matchedSnap = snap?.conversationId === manualConv ? snap : null;
             const ms = matchedSnap?.summary;
+            const showParentBtn = Boolean(ms?.parentConversationId && ms.parentConversationId !== hostConv);
+            const showInsightsBtn = returnFromTab === 'insights';
+            const showFleetBtn =
+              returnFromTab === 'fleet' && (!ms?.parentConversationId || ms.parentConversationId === hostConv);
+            const showHostBtn = Boolean(hostConv);
+            const hasActions = showParentBtn || showInsightsBtn || showFleetBtn || showHostBtn;
+            if (matchedSnap && !hasActions) return null;
             return (
               <div className="ci-return-bar" role="status">
                 <span className="ci-return-text">
@@ -697,47 +713,49 @@ export function App() {
                       ) : null}
                     </>
                   ) : (
-                    <>正在查看其他会话 · 可随时一键回到当前对话</>
+                    <>正在查看其他会话{showHostBtn ? ' · 可随时一键回到当前对话' : ''}</>
                   )}
                 </span>
-                <div className="ci-return-actions">
-                  {ms?.parentConversationId && ms.parentConversationId !== hostConv ? (
-                    <button
-                      type="button"
-                      className="ci-return-btn"
-                      onClick={() => handleInspectSession(ms.parentConversationId!)}
-                    >
-                      ← 返回上级会话
-                    </button>
-                  ) : null}
-                  {returnFromTab === 'insights' ? (
-                    <button
-                      type="button"
-                      className="ci-return-btn secondary"
-                      onClick={() => handleReturnToHost('insights')}
-                    >
-                      回到洞察
-                    </button>
-                  ) : null}
-                  {returnFromTab === 'fleet' && (!ms?.parentConversationId || ms.parentConversationId === hostConv) ? (
-                    <button
-                      type="button"
-                      className="ci-return-btn secondary"
-                      onClick={() => handleReturnToHost('fleet')}
-                    >
-                      回到多代理
-                    </button>
-                  ) : null}
-                  {hostConv ? (
-                    <button
-                      type="button"
-                      className="ci-return-btn"
-                      onClick={() => handleReturnToHost('overview')}
-                    >
-                      ← {ms?.parentConversationId && ms.parentConversationId === hostConv ? '返回主会话' : '返回当前会话'}
-                    </button>
-                  ) : null}
-                </div>
+                {hasActions ? (
+                  <div className="ci-return-actions">
+                    {showParentBtn ? (
+                      <button
+                        type="button"
+                        className="ci-return-btn"
+                        onClick={() => handleInspectSession(ms!.parentConversationId!)}
+                      >
+                        ← 返回上级会话
+                      </button>
+                    ) : null}
+                    {showInsightsBtn ? (
+                      <button
+                        type="button"
+                        className="ci-return-btn secondary"
+                        onClick={() => handleReturnToHost('insights')}
+                      >
+                        回到洞察
+                      </button>
+                    ) : null}
+                    {showFleetBtn ? (
+                      <button
+                        type="button"
+                        className="ci-return-btn secondary"
+                        onClick={() => handleReturnToHost('fleet')}
+                      >
+                        回到多代理
+                      </button>
+                    ) : null}
+                    {showHostBtn ? (
+                      <button
+                        type="button"
+                        className="ci-return-btn"
+                        onClick={() => handleReturnToHost('overview')}
+                      >
+                        ← {ms?.parentConversationId && ms.parentConversationId === hostConv ? '返回主会话' : '返回当前会话'}
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             );
           })()

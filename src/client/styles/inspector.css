@@ -20,6 +20,10 @@
   font-size: var(--text-xs);
   outline: none;
 }
+.ci-search input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
 .ci-search-x {
   border: 0;
   background: transparent;

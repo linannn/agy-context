@@ -147,7 +147,6 @@ export interface RequestRecord {
   overheadMs: number;
   tps: number;
   hasError: boolean;
-  stepCount?: number;
   brief: StepBrief;
 }
 
@@ -443,7 +442,7 @@ export interface StepDetailResponse {
     content?: string;
     thinking?: string;
     error?: string;
-    tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
+    tool_calls?: Array<{ name?: string; args?: Record<string, unknown> | string }>;
     media?: Array<{ mime_type?: string; uri?: string; name?: string; [k: string]: unknown }>;
     input_tokens?: number;
     cache_read_tokens?: number;
@@ -675,17 +674,4 @@ export interface InsightsSnapshot {
   models: InsightsModelRow[];
   categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>>;
   sessions: InsightsSessionCard[];
-}
-
-// ---------- Settings ----------
-
-export interface InspectorSettings {
-  locale: 'zh' | 'en';
-  defaultGranularity: 'step' | 'turn';
-  defaultTimelineMode: 'total' | 'delta';
-  defaultDeltaBase: 'step' | 'turn';
-  defaultDurationCurve: boolean;
-  overviewAutoSteps: 0 | 60 | 100 | 200;
-  windowOverride: 'auto' | '200000' | '500000' | '1000000' | '2000000';
-  defaultFileSort: 'count' | 'lines' | 'latest' | 'path' | 'name';
 }

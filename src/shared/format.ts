@@ -1,7 +1,8 @@
 export function fmtNum(n: number | undefined | null): string {
   const v = Number(n ?? 0);
   if (!Number.isFinite(v)) return '0';
-  return Math.round(v).toLocaleString('en-US');
+  const r = Math.round(v);
+  return (r === 0 ? 0 : r).toLocaleString('en-US');
 }
 
 function trimZeros(s: string): string {
@@ -30,9 +31,10 @@ export function fmtSigned(n: number): string {
 export function fmtPct(p: number | undefined | null, digits = 1): string {
   const v = Number(p ?? 0);
   if (!Number.isFinite(v)) return '0%';
-  const threshold = digits <= 0 ? 1 : 0.1;
+  const d = Math.max(0, Math.floor(digits));
+  const threshold = d === 0 ? 1 : Number((10 ** -d).toFixed(d));
   if (v > 0 && v < threshold) return `<${threshold}%`;
-  return `${v.toFixed(digits)}%`;
+  return `${v.toFixed(d)}%`;
 }
 
 export function fmtDuration(ms: number | undefined | null): string {

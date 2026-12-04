@@ -200,10 +200,23 @@ export function TimelineTab(props: {
     return list.map((x) => x.item);
   }, [filteredRequests, snap.checkpoints]);
 
+  const prevTotalBySeq = useMemo(() => {
+    const map = new Map<number, number>();
+    for (let i = 1; i < snap.requests.length; i++) {
+      map.set(snap.requests[i].seq, snap.requests[i - 1].total);
+    }
+    return map;
+  }, [snap.requests]);
+
   const focusedReq = useMemo(
     () => (pinnedSeq !== null ? snap.requests.find((r) => r.seq === pinnedSeq) || null : null),
     [snap.requests, pinnedSeq],
   );
+  const focusedEffDelta = useMemo(() => {
+    if (!focusedReq) return 0;
+    const prevTot = prevTotalBySeq.get(focusedReq.seq);
+    return focusedReq.isPostCheckpoint && prevTot !== undefined ? focusedReq.total - prevTot : focusedReq.deltaTokens;
+  }, [focusedReq, prevTotalBySeq]);
 
   const listItems = useMemo(() => {
     const filtered = allItems.filter((it) => {
@@ -378,7 +391,7 @@ export function TimelineTab(props: {
                 输入 {fmtCompact(focusedReq.total)} · 输出 {fmtCompact(focusedReq.outputTokens)}
               </span>
               <span className="ci-card-sub">
-                增量 {fmtSigned(focusedReq.deltaTokens)} · Cache 命中 {(focusedReq.cacheHitRate * 100).toFixed(1)}%
+                增量 {fmtSigned(focusedEffDelta)} · Cache 命中 {(focusedReq.cacheHitRate * 100).toFixed(1)}%
                 {focusedReq.activeMs > 0 ? ` · ${fmtDuration(focusedReq.activeMs)}` : ''}
               </span>
               <span className="spacer" />
@@ -637,8 +650,12 @@ export function TimelineTab(props: {
 
                   const r = item.req;
                   const mColor = modelColors.get(r.model) || 'var(--ci-primary)';
-                  const deltaSign = fmtSigned(r.deltaTokens);
-                  const deltaCls = r.deltaTokens >= 25000 ? 'spike' : r.deltaTokens >= 10000 ? 'warn' : '';
+                  const prevTot = prevTotalBySeq.get(r.seq);
+                  const effDelta = r.isPostCheckpoint && prevTot !== undefined ? r.total - prevTot : r.deltaTokens;
+                  const isNormalStep = !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched;
+                  const deltaSign = fmtSigned(effDelta);
+                  const deltaCls =
+                    isNormalStep && effDelta >= 25000 ? 'spike' : isNormalStep && effDelta >= 10000 ? 'warn' : '';
 
                   return (
                     <div

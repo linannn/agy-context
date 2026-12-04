@@ -5,7 +5,6 @@
 :root {
   --ci-bg: var(--background, #f7f7f8);
   --ci-card: var(--card, #ffffff);
-  --ci-muted: var(--muted, #eff0f1);
   --ci-fg: var(--foreground, #1d1f21);
   --ci-fg-2: var(--secondary-foreground, #3d4348);
   --ci-fg-muted: var(--muted-foreground, #5d676f);
@@ -19,7 +18,6 @@
   --ci-fill: color-mix(in srgb, var(--ci-fg) 6%, transparent);
   --ci-field: color-mix(in srgb, var(--ci-fg) 4.5%, transparent);
   --ci-line: color-mix(in srgb, var(--ci-fg) 8%, transparent);
-  --ci-ring: color-mix(in srgb, var(--ci-primary) 70%, transparent);
 
   /* Category semantic hues (synced with src/shared/categories.ts CATS) */
   --cat-system: var(--color-indigo-500);
@@ -49,7 +47,6 @@
 :root[data-theme="dark"] {
   --ci-bg: var(--background, #181a1f);
   --ci-card: var(--card, #1e2128);
-  --ci-muted: var(--muted, #262a33);
   --ci-fg: var(--foreground, #eef1f5);
   --ci-fg-2: var(--secondary-foreground, #c7cfd9);
   --ci-fg-muted: var(--muted-foreground, #8e98a6);
@@ -168,21 +165,6 @@ html, body, #root {
   color: var(--ci-fg-muted);
 }
 .ci-icon-btn:hover { background: var(--ci-hover); color: var(--ci-fg); }
-.ci-icon-btn.on {
-  background: color-mix(in srgb, var(--ci-primary) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ci-primary) 35%, transparent);
-  color: var(--ci-primary);
-}
-.ci-icon-badge {
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1;
-  padding: 1px 4px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--cat-tool) 22%, transparent);
-  color: var(--cat-tool);
-  font-variant-numeric: tabular-nums;
-}
 
 .ci-meta-bar {
   display: flex;
@@ -345,14 +327,6 @@ html, body, #root {
   font-size: var(--text-2xs);
   color: var(--ci-fg-muted);
   font-variant-numeric: tabular-nums;
-}
-
-.ci-subview-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-bottom: 8px;
 }
 
 /* Main Content */

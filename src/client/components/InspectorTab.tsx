@@ -20,6 +20,8 @@ import {
 import { SCOPE_LABEL } from './OverviewTab.tsx';
 
 const PAGE_SIZE = 100;
+const EMPTY_STEP_MAP = new Map<number, LoadedDetail>();
+const EMPTY_RULE_MAP = new Map<string, LoadedRuleDetail>();
 
 export type InspectorFilterType = 'all' | 'rules' | ContextCategory | 'error';
 
@@ -62,8 +64,20 @@ export function InspectorTab(props: {
   const [filterType, setFilterType] = useState<InspectorFilterType>('all');
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const [expanded, setExpanded] = useState<Map<number, LoadedDetail>>(() => new Map());
-  const [expandedRules, setExpandedRules] = useState<Map<string, LoadedRuleDetail>>(() => new Map());
+  const [expandedState, setExpandedState] = useState<{ convId: string; map: Map<number, LoadedDetail> }>(() => ({
+    convId: snap.conversationId,
+    map: new Map(),
+  }));
+  const [expandedRulesState, setExpandedRulesState] = useState<{
+    convId: string;
+    map: Map<string, LoadedRuleDetail>;
+  }>(() => ({
+    convId: snap.conversationId,
+    map: new Map(),
+  }));
+  const activeExpanded = expandedState.convId === snap.conversationId ? expandedState.map : EMPTY_STEP_MAP;
+  const activeExpandedRules =
+    expandedRulesState.convId === snap.conversationId ? expandedRulesState.map : EMPTY_RULE_MAP;
 
   // DSH highlight: Step/Turn Delta comparison mode
   const [deltaMode, setDeltaMode] = useState(false);
@@ -73,10 +87,10 @@ export function InspectorTab(props: {
 
   const convIdRef = useRef(snap.conversationId);
   convIdRef.current = snap.conversationId;
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const expandedRulesRef = useRef(expandedRules);
-  expandedRulesRef.current = expandedRules;
+  const expandedRef = useRef(activeExpanded);
+  expandedRef.current = activeExpanded;
+  const expandedRulesRef = useRef(activeExpandedRules);
+  expandedRulesRef.current = activeExpandedRules;
   const stepReqSeqRef = useRef<Map<number, number>>(new Map());
   const ruleReqSeqRef = useRef<Map<string, number>>(new Map());
   const nextReqSeqRef = useRef(0);
@@ -90,8 +104,8 @@ export function InspectorTab(props: {
     expandedRulesRef.current = emptyRules;
     stepReqSeqRef.current.clear();
     ruleReqSeqRef.current.clear();
-    setExpanded(emptySteps);
-    setExpandedRules(emptyRules);
+    setExpandedState({ convId: snap.conversationId, map: emptySteps });
+    setExpandedRulesState({ convId: snap.conversationId, map: emptyRules });
     setScope('active');
     setSort('order-desc');
     setFilterType('all');
@@ -110,11 +124,11 @@ export function InspectorTab(props: {
         const nextSnap = new Map(expandedRef.current);
         nextSnap.delete(stepIndex);
         expandedRef.current = nextSnap;
-        setExpanded((prev) => {
-          if (!prev.has(stepIndex)) return prev;
-          const next = new Map(prev);
+        setExpandedState((prev) => {
+          if (prev.convId !== convId || !prev.map.has(stepIndex)) return prev;
+          const next = new Map(prev.map);
           next.delete(stepIndex);
-          return next;
+          return { convId, map: next };
         });
         return;
       }
@@ -127,10 +141,10 @@ export function InspectorTab(props: {
       const nextSnap = new Map(expandedRef.current);
       nextSnap.set(stepIndex, loadingEntry);
       expandedRef.current = nextSnap;
-      setExpanded((prev) => {
-        const next = new Map(prev);
+      setExpandedState((prev) => {
+        const next = new Map(prev.convId === convId ? prev.map : EMPTY_STEP_MAP);
         next.set(stepIndex, loadingEntry);
-        return next;
+        return { convId, map: next };
       });
       try {
         const data = await fetchStepDetail(convId, stepIndex);
@@ -141,11 +155,11 @@ export function InspectorTab(props: {
           updated.set(stepIndex, doneEntry);
           expandedRef.current = updated;
         }
-        setExpanded((prev) => {
-          if (!prev.has(stepIndex)) return prev;
-          const next = new Map(prev);
+        setExpandedState((prev) => {
+          if (prev.convId !== convId || !prev.map.has(stepIndex)) return prev;
+          const next = new Map(prev.map);
           next.set(stepIndex, doneEntry);
-          return next;
+          return { convId, map: next };
         });
       } catch (err) {
         if (convIdRef.current !== convId || stepReqSeqRef.current.get(stepIndex) !== reqSeq) return;
@@ -159,11 +173,11 @@ export function InspectorTab(props: {
           updated.set(stepIndex, errEntry);
           expandedRef.current = updated;
         }
-        setExpanded((prev) => {
-          if (!prev.has(stepIndex)) return prev;
-          const next = new Map(prev);
+        setExpandedState((prev) => {
+          if (prev.convId !== convId || !prev.map.has(stepIndex)) return prev;
+          const next = new Map(prev.map);
           next.set(stepIndex, errEntry);
-          return next;
+          return { convId, map: next };
         });
       }
     },
@@ -179,11 +193,11 @@ export function InspectorTab(props: {
         const nextSnap = new Map(expandedRulesRef.current);
         nextSnap.delete(rulePath);
         expandedRulesRef.current = nextSnap;
-        setExpandedRules((prev) => {
-          if (!prev.has(rulePath)) return prev;
-          const next = new Map(prev);
+        setExpandedRulesState((prev) => {
+          if (prev.convId !== convId || !prev.map.has(rulePath)) return prev;
+          const next = new Map(prev.map);
           next.delete(rulePath);
-          return next;
+          return { convId, map: next };
         });
         return;
       }
@@ -196,10 +210,10 @@ export function InspectorTab(props: {
       const nextSnap = new Map(expandedRulesRef.current);
       nextSnap.set(rulePath, loadingEntry);
       expandedRulesRef.current = nextSnap;
-      setExpandedRules((prev) => {
-        const next = new Map(prev);
+      setExpandedRulesState((prev) => {
+        const next = new Map(prev.convId === convId ? prev.map : EMPTY_RULE_MAP);
         next.set(rulePath, loadingEntry);
-        return next;
+        return { convId, map: next };
       });
       try {
         const data = await fetchRuleDetail(convId, rulePath);
@@ -210,11 +224,11 @@ export function InspectorTab(props: {
           updated.set(rulePath, doneEntry);
           expandedRulesRef.current = updated;
         }
-        setExpandedRules((prev) => {
-          if (!prev.has(rulePath)) return prev;
-          const next = new Map(prev);
+        setExpandedRulesState((prev) => {
+          if (prev.convId !== convId || !prev.map.has(rulePath)) return prev;
+          const next = new Map(prev.map);
           next.set(rulePath, doneEntry);
-          return next;
+          return { convId, map: next };
         });
       } catch (err) {
         if (convIdRef.current !== convId || ruleReqSeqRef.current.get(rulePath) !== reqSeq) return;
@@ -228,11 +242,11 @@ export function InspectorTab(props: {
           updated.set(rulePath, errEntry);
           expandedRulesRef.current = updated;
         }
-        setExpandedRules((prev) => {
-          if (!prev.has(rulePath)) return prev;
-          const next = new Map(prev);
+        setExpandedRulesState((prev) => {
+          if (prev.convId !== convId || !prev.map.has(rulePath)) return prev;
+          const next = new Map(prev.map);
           next.set(rulePath, errEntry);
-          return next;
+          return { convId, map: next };
         });
       }
     },
@@ -542,7 +556,7 @@ export function InspectorTab(props: {
       {matchingRules.length > 0 ? (
         <div className="ci-insp-list">
           {matchingRules.map((rule, idx) => {
-            const detail = expandedRules.get(rule.path);
+            const detail = activeExpandedRules.get(rule.path);
             return (
               <div key={rule.path} id={`insp-rule-${idx}`} className="ci-step-card">
                 <button type="button" className="ci-step-summary" onClick={() => loadRule(rule.path)}>
@@ -568,12 +582,13 @@ export function InspectorTab(props: {
                   <RuleDetailPanel
                     detail={detail}
                     onToggleMode={() => {
-                      setExpandedRules((prev) => {
-                        const cur = prev.get(rule.path);
+                      setExpandedRulesState((prev) => {
+                        if (prev.convId !== snap.conversationId) return prev;
+                        const cur = prev.map.get(rule.path);
                         if (!cur) return prev;
-                        const next = new Map(prev);
+                        const next = new Map(prev.map);
                         next.set(rule.path, { ...cur, renderMode: cur.renderMode === 'raw' ? 'md' : 'raw' });
-                        return next;
+                        return { convId: prev.convId, map: next };
                       });
                     }}
                     onOpenIde={(uri) => {
@@ -605,7 +620,11 @@ export function InspectorTab(props: {
               (() => {
                 const isChrono = sort === 'order-desc' || sort === 'order-asc';
                 const renderStepCard = (n: SurfaceNode) => {
-                  const detail = expanded.get(n.seq);
+                  const rawDetail = activeExpanded.get(n.seq);
+                  const detail =
+                    rawDetail && (!rawDetail.data || rawDetail.data.conversationId === snap.conversationId)
+                      ? rawDetail
+                      : undefined;
                   const isAdded = deltaInfo?.addedSet.has(n.seq);
                   const isRemoved = deltaInfo?.removedSet.has(n.seq);
                   const exactTok = n.pending ? n.estTokens : n.tokens || n.estTokens;
@@ -650,12 +669,13 @@ export function InspectorTab(props: {
                         <StepDetailPanel
                           detail={detail}
                           onToggleMode={() => {
-                            setExpanded((prev) => {
-                              const cur = prev.get(n.seq);
+                            setExpandedState((prev) => {
+                              if (prev.convId !== snap.conversationId) return prev;
+                              const cur = prev.map.get(n.seq);
                               if (!cur) return prev;
-                              const next = new Map(prev);
+                              const next = new Map(prev.map);
                               next.set(n.seq, { ...cur, renderMode: cur.renderMode === 'raw' ? 'md' : 'raw' });
-                              return next;
+                              return { convId: prev.convId, map: next };
                             });
                           }}
                           onCopy={async (text) => {

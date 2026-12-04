@@ -273,7 +273,7 @@ export function InsightsView(props: {
             ) : (
               <InsightsHeatmap
                 heatmapDays={heatmapDays}
-                preset={preset}
+                preset={data.range.preset}
                 rangeFrom={data.range.from}
                 rangeTo={data.range.to}
                 selectedDay={selectedDay}
@@ -412,17 +412,38 @@ export function InsightsView(props: {
             <div className="lc-ov-active-filters">
               <span className="lc-card-sub" style={{ marginLeft: 0 }}>已筛选：</span>
               {selectedDay ? (
-                <button type="button" className="lc-ov-day-chip" onClick={() => setSelectedDay(null)}>
+                <button
+                  type="button"
+                  className="lc-ov-day-chip"
+                  onClick={() => {
+                    setSelectedDay(null);
+                    setPage(1);
+                  }}
+                >
                   日期 {selectedDay} ×
                 </button>
               ) : null}
               {projectHiddenFromPills ? (
-                <button type="button" className="lc-ov-day-chip" onClick={() => setSelectedProject(null)}>
+                <button
+                  type="button"
+                  className="lc-ov-day-chip"
+                  onClick={() => {
+                    setSelectedProject(null);
+                    setPage(1);
+                  }}
+                >
                   项目 {selectedProject} ×
                 </button>
               ) : null}
               {selectedPick ? (
-                <button type="button" className="lc-ov-day-chip" onClick={() => setSelectedPick(null)}>
+                <button
+                  type="button"
+                  className="lc-ov-day-chip"
+                  onClick={() => {
+                    setSelectedPick(null);
+                    setPage(1);
+                  }}
+                >
                   {selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'}{' '}
                   {selectedPick.name} ×
                 </button>
@@ -552,7 +573,7 @@ export function InsightsView(props: {
               type="button"
               className="lc-gran-btn"
               disabled={safePage <= 1}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              onClick={() => setPage(Math.max(1, safePage - 1))}
             >
               ‹ 上一页
             </button>
@@ -563,7 +584,7 @@ export function InsightsView(props: {
               type="button"
               className="lc-gran-btn"
               disabled={safePage >= totalPages}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              onClick={() => setPage(Math.min(totalPages, safePage + 1))}
             >
               下一页 ›
             </button>

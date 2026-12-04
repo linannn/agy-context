@@ -56,6 +56,7 @@ export function SearchBox(props: {
   onChange: (v: string) => void;
   placeholder: string;
   className?: string;
+  clearLabel?: string;
 }) {
   return (
     <span className={`lc-searchbox ${props.className || ''}`}>
@@ -70,7 +71,7 @@ export function SearchBox(props: {
         <button
           type="button"
           className="lc-searchbox-x"
-          aria-label="Clear"
+          aria-label={props.clearLabel || '清除'}
           onClick={() => props.onChange('')}
         >
           ×

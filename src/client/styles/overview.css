@@ -317,15 +317,6 @@
 
 /* Tracked Resources */
 .ci-resources-body { display: flex; flex-direction: column; gap: 10px; }
-.ci-res-group { display: flex; flex-direction: column; gap: 5px; }
-.ci-res-group-title {
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--ci-fg-2);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
 .ci-res-list { display: flex; flex-direction: column; gap: 4px; }
 .ci-res-item {
   width: 100%;

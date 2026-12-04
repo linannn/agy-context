@@ -23,6 +23,9 @@ const WRAPPER_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
   timeout: new Set(['-s', '--signal', '-k', '--kill-after']),
   nice: new Set(['-n', '--adjustment']),
   time: new Set(['-f', '--format', '-o', '--output']),
+  xargs: new Set(['-a', '--arg-file', '-d', '--delimiter', '-E', '-I', '-L', '--max-lines', '-n', '--max-args', '-P', '--max-procs', '-s', '--max-chars']),
+  stdbuf: new Set(['-i', '--input', '-o', '--output', '-e', '--error']),
+  exec: new Set(['-a']),
 };
 
 const SHELL_KEYWORDS = new Set([
@@ -64,18 +67,19 @@ export function extractProgram(cmd: string): string {
   }
   rest = active || rest;
 
-  // Strip leading `cd <dir> && ` or `cd <dir>; `
-  for (let guard = 0; guard < 4; guard++) {
+  // Strip leading `cd <dir> &&` / `export X=Y &&` prefixes in any order
+  for (let guard = 0; guard < 8; guard++) {
     const cdMatch = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
-    if (!cdMatch) break;
-    rest = rest.slice(cdMatch[0].length).trim();
-  }
-
-  // Strip leading `export X=Y && `
-  for (let guard = 0; guard < 4; guard++) {
+    if (cdMatch) {
+      rest = rest.slice(cdMatch[0].length).trim();
+      continue;
+    }
     const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
-    if (!expMatch) break;
-    rest = rest.slice(expMatch[0].length).trim();
+    if (expMatch) {
+      rest = rest.slice(expMatch[0].length).trim();
+      continue;
+    }
+    break;
   }
 
   // Tokenize first pipeline segment
@@ -131,7 +135,7 @@ export function extractProgram(cmd: string): string {
         if (valFlags?.has(cur) && idx < tokens.length) idx++;
         continue;
       }
-      if (base === 'timeout' && /^\d+[smhd]?$/.test(cur)) {
+      if (base === 'timeout' && /^\d+(?:\.\d+)?[smhd]?$/.test(cur)) {
         idx++;
         continue;
       }
@@ -161,6 +165,53 @@ export function parseToolTimingFromOutput(output: string): { startMs: number; en
   const endMs = Date.parse(eMatch[1].trim());
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
   return { startMs, endMs, durationMs: Math.max(0, endMs - startMs) };
+}
+
+function extractRunCommandExitCode(output: string, error: string): number | undefined {
+  // Prefer Antigravity metadata header before `Command output:` so stdout lines cannot spoof exit codes
+  const outIdx = output.indexOf('\nCommand output:');
+  const header = outIdx >= 0 ? output.slice(0, outIdx) : output.split('\n', 6).join('\n');
+  const hdrMatch = /^Command exited with code (\d+)\.?$/m.exec(header);
+  if (hdrMatch) return Number(hdrMatch[1]);
+
+  if (outIdx < 0) {
+    // Fallback for footer-style output without `Command output:` marker: take the last standalone exit line
+    let lastCode: number | undefined;
+    const re = /^Command exited with code (\d+)\.?$/gm;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(output)) !== null) {
+      lastCode = Number(m[1]);
+    }
+    if (lastCode !== undefined) return lastCode;
+  }
+
+  const errMatch = /exit status (\d+)/i.exec(error);
+  if (errMatch) return Number(errMatch[1]);
+  const outErrMatch = /^exit status (\d+)\.?$/im.exec(header);
+  return outErrMatch ? Number(outErrMatch[1]) : undefined;
+}
+
+function unwrapMcpFastArgs(
+  toolName: string,
+  args: Record<string, unknown>,
+): { effTool: string; effArgs: Record<string, unknown> } {
+  if (toolName === 'call_mcp_tool' && typeof args.ToolName === 'string') {
+    const tn = args.ToolName;
+    if (tn === 'fast_run_checks' || tn === 'run_checks') {
+      let inner = args.Arguments;
+      if (typeof inner === 'string') {
+        try {
+          inner = JSON.parse(inner);
+        } catch {
+          inner = undefined;
+        }
+      }
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        return { effTool: 'mcp_agy-fast_fast_run_checks', effArgs: inner as Record<string, unknown> };
+      }
+    }
+  }
+  return { effTool: toolName, effArgs: args };
 }
 
 export function extractCommandRecords(input: {
@@ -201,10 +252,9 @@ export function extractCommandRecords(input: {
     const summary = typeof args.toolSummary === 'string' ? args.toolSummary.trim() : undefined;
     const background =
       args.IsDaemon === true ||
-      /running as a background task/i.test(output);
+      /running (?:in the background|as a background task)/i.test(output);
     const bypassSandbox = args.BypassSandbox === true;
-    const exitMatch = /Command exited with code (\d+)/.exec(output) || /exit status (\d+)/i.exec(error || output);
-    const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+    const exitCode = extractRunCommandExitCode(output, error);
     const isErr = status === 'ERROR' || Boolean(error) || (exitCode !== undefined && exitCode !== 0);
     const killed =
       (isErr || status !== 'DONE') &&
@@ -214,7 +264,7 @@ export function extractCommandRecords(input: {
       ? 'killed'
       : isErr
         ? 'failed'
-        : background && exitCode === undefined && status !== 'DONE'
+        : background && exitCode === undefined
           ? 'running'
           : 'completed';
 
@@ -239,14 +289,15 @@ export function extractCommandRecords(input: {
         tokens,
         chars,
         truncated: /\[\s*truncated|output truncated|truncated at \d+/i.test(output),
-        hasStderr: /(?:^|\n)\s*(?:stderr:|error:)/i.test(output) || Boolean(error),
+        hasStderr: /^[ \t]*(?:stderr:|error:)/im.test(output) || Boolean(error),
         inActiveWindow,
       },
     ];
   }
 
-  if (toolName === 'mcp_agy-fast_fast_run_checks' && Array.isArray(args.commands)) {
-    const list = args.commands as Array<{ command?: string; name?: string; cwd?: string }>;
+  const { effTool, effArgs } = unwrapMcpFastArgs(toolName, args);
+  if (effTool === 'mcp_agy-fast_fast_run_checks' && Array.isArray(effArgs.commands)) {
+    const list = effArgs.commands as Array<{ command?: string; name?: string; cwd?: string }>;
     const validCount = Math.max(1, list.filter((it) => typeof it?.command === 'string' && it.command.trim()).length);
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
@@ -265,7 +316,7 @@ export function extractCommandRecords(input: {
         firstLine: firstLineOf(cmd),
         program: extractProgram(cmd),
         summary: typeof item.name === 'string' ? item.name : undefined,
-        cwd: typeof item.cwd === 'string' ? item.cwd : typeof args.cwd === 'string' ? args.cwd : undefined,
+        cwd: typeof item.cwd === 'string' ? item.cwd : typeof effArgs.cwd === 'string' ? effArgs.cwd : undefined,
         status: isErr ? 'failed' : 'completed',
         exitCode: isErr ? 1 : 0,
         durationMs: perDur,

@@ -1,38 +1,3 @@
-import type { InspectorSettings } from '../shared/types.ts';
-
-const STORAGE_KEY = 'agy-context-settings-v1';
-const LEGACY_STORAGE_KEY = 'agy-context-inspector-settings-v1';
-
-export const DEFAULT_SETTINGS: InspectorSettings = {
-  locale: 'zh',
-  defaultGranularity: 'step',
-  defaultTimelineMode: 'total',
-  defaultDeltaBase: 'step',
-  defaultDurationCurve: false,
-  overviewAutoSteps: 100,
-  windowOverride: 'auto',
-  defaultFileSort: 'count',
-};
-
-export function loadSettings(): InspectorSettings {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
-    const parsed = JSON.parse(raw) as Partial<InspectorSettings>;
-    return { ...DEFAULT_SETTINGS, ...parsed };
-  } catch {
-    return { ...DEFAULT_SETTINGS };
-  }
-}
-
-export function saveSettings(next: InspectorSettings): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage blocked inside sandboxed frames
-  }
-}
-
 let themeProbeCtx: CanvasRenderingContext2D | null | undefined;
 
 function resolveRgb255(cssColor: string): [number, number, number] | null {

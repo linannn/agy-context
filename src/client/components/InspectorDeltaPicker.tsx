@@ -63,6 +63,14 @@ export function InspectorDeltaPicker(props: {
     [requests],
   );
 
+  const prevTotalBySeq = useMemo(() => {
+    const map = new Map<number, number>();
+    for (let i = 1; i < requests.length; i++) {
+      map.set(requests[i].seq, requests[i - 1].total);
+    }
+    return map;
+  }, [requests]);
+
   const pickerRequests = useMemo(() => {
     if (!pickerOpen) return [];
     const q = pickerQuery.trim().toLowerCase().replace(/^#/, '');
@@ -160,7 +168,9 @@ export function InspectorDeltaPicker(props: {
               ) : (
                 pickerRequests.map((r) => {
                   const isCur = r.seq === target.seq;
-                  const isSpike = r.deltaTokens >= 25_000;
+                  const prevTot = prevTotalBySeq.get(r.seq);
+                  const effDelta = r.isPostCheckpoint && prevTot !== undefined ? r.total - prevTot : r.deltaTokens;
+                  const isSpike = !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched && effDelta >= 25_000;
                   return (
                     <button
                       key={r.seq}
@@ -177,7 +187,7 @@ export function InspectorDeltaPicker(props: {
                       {isSpike ? <span className="ci-ev-tag warn">暴涨</span> : null}
                       {!r.inActiveWindow ? <span className="ci-ev-hist">历史</span> : null}
                       <span className="spacer" />
-                      <span className="ci-step-pop-delta">{fmtSigned(r.deltaTokens)}</span>
+                      <span className="ci-step-pop-delta">{fmtSigned(effDelta)}</span>
                       <span className="ci-step-pop-tot">{fmtCompact(r.total)}</span>
                     </button>
                   );

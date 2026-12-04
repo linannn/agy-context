@@ -99,14 +99,14 @@ export function HotspotsTab(props: {
     };
   }, [viewMode, snap.nodes, snap.requests, snap.current]);
 
-  const activeCommands = useMemo(
-    () =>
-      snap.commands
-        .filter((c) => c.inActiveWindow)
-        .sort((a, b) => (b.status === 'failed' ? 1 : 0) - (a.status === 'failed' ? 1 : 0) || b.tokens - a.tokens)
-        .slice(0, 12),
-    [snap.commands],
-  );
+  const activeCommands = useMemo(() => {
+    const list = snap.commands.filter((c) => c.inActiveWindow);
+    const failedCount = list.filter((c) => c.status === 'failed').length;
+    const items = [...list]
+      .sort((a, b) => (b.status === 'failed' ? 1 : 0) - (a.status === 'failed' ? 1 : 0) || b.tokens - a.tokens)
+      .slice(0, 12);
+    return { items, totalCount: list.length, failedCount };
+  }, [snap.commands]);
 
   return (
     <div className="ci-tab-stack">
@@ -215,7 +215,7 @@ export function HotspotsTab(props: {
                               above,
                             });
                           };
-                          const updateHoverPos = (ev: React.MouseEvent<HTMLButtonElement>) => {
+                          const updateHoverPos = (ev: React.MouseEvent<HTMLElement>) => {
                             const box = treemapRef.current?.getBoundingClientRect();
                             if (!box) return;
                             positionTooltip(ev.clientX - box.left, ev.clientY - box.top, box);
@@ -226,17 +226,42 @@ export function HotspotsTab(props: {
                             const r = ev.currentTarget.getBoundingClientRect();
                             positionTooltip(r.left - box.left + r.width / 2, r.top - box.top + r.height / 2, box);
                           };
+                          const leafAria = `${leaf.label} (${fmtCompact(leaf.tokens)})`;
+                          const leafStyle = {
+                            left: `${lr.x.toFixed(2)}%`,
+                            top: `${lr.y.toFixed(2)}%`,
+                            width: `${lr.w.toFixed(2)}%`,
+                            height: `${lr.h.toFixed(2)}%`,
+                          };
+                          const leafContent = showFull ? (
+                            <span className="ci-tm-leaf-txt">
+                              {leaf.label} ({fmtCompact(leaf.tokens)})
+                            </span>
+                          ) : showCompact ? (
+                            <span className="ci-tm-leaf-txt">{fmtCompact(leaf.tokens)}</span>
+                          ) : null;
+                          if (!clickable) {
+                            return (
+                              <div
+                                key={leaf.key}
+                                className="ci-tm-leaf static"
+                                role="note"
+                                aria-label={leafAria}
+                                style={leafStyle}
+                                onMouseEnter={updateHoverPos}
+                                onMouseMove={updateHoverPos}
+                              >
+                                {leafContent}
+                              </div>
+                            );
+                          }
                           return (
                             <button
                               key={leaf.key}
                               type="button"
-                              className={`ci-tm-leaf ${clickable ? '' : 'static'}`}
-                              style={{
-                                left: `${lr.x.toFixed(2)}%`,
-                                top: `${lr.y.toFixed(2)}%`,
-                                width: `${lr.w.toFixed(2)}%`,
-                                height: `${lr.h.toFixed(2)}%`,
-                              }}
+                              className="ci-tm-leaf"
+                              aria-label={leafAria}
+                              style={leafStyle}
                               onMouseEnter={updateHoverPos}
                               onMouseMove={updateHoverPos}
                               onFocus={showFocusTip}
@@ -246,13 +271,7 @@ export function HotspotsTab(props: {
                                 else if (leaf.query) onFilterTool(leaf.query);
                               }}
                             >
-                              {showFull ? (
-                                <span className="ci-tm-leaf-txt">
-                                  {leaf.label} ({fmtCompact(leaf.tokens)})
-                                </span>
-                              ) : showCompact ? (
-                                <span className="ci-tm-leaf-txt">{fmtCompact(leaf.tokens)}</span>
-                              ) : null}
+                              {leafContent}
                             </button>
                           );
                         })}
@@ -377,7 +396,7 @@ export function HotspotsTab(props: {
       </section>
 
       {/* 3. Command Output Occupancy (always visible) */}
-      {activeCommands.length > 0 ? (
+      {activeCommands.totalCount > 0 ? (
         <section className="ci-card">
           <button
             type="button"
@@ -386,19 +405,20 @@ export function HotspotsTab(props: {
             onClick={() => setCmdsOpen((v) => !v)}
           >
             <span className={`ci-chevron ${cmdsOpen ? 'open' : ''}`}>▸</span>
-            <h2 className="ci-card-title">命令输出占用 ({activeCommands.length})</h2>
+            <h2 className="ci-card-title">
+              命令输出占用 ({activeCommands.totalCount}
+              {activeCommands.totalCount > activeCommands.items.length ? ` · Top ${activeCommands.items.length}` : ''})
+            </h2>
             <span className="spacer" />
-            {activeCommands.some((c) => c.status === 'failed') ? (
-              <span className="ci-delta-badge del">
-                {activeCommands.filter((c) => c.status === 'failed').length} 失败
-              </span>
+            {activeCommands.failedCount > 0 ? (
+              <span className="ci-delta-badge del">{activeCommands.failedCount} 失败</span>
             ) : (
               <span className="ci-card-sub">点击展开明细</span>
             )}
           </button>
           {cmdsOpen ? (
             <div className="ci-hs-top">
-              {activeCommands.map((cmd, idx) => (
+              {activeCommands.items.map((cmd, idx) => (
                 <button
                   key={`${cmd.seq}-${idx}`}
                   type="button"

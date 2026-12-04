@@ -42,6 +42,39 @@ function resolveMaybeRelative(p: string, cwd?: string): string {
   return cwd && isAbsolute(cwd) ? join(cwd, p) : p;
 }
 
+function resolveLazyMcpFastTool(
+  toolName: string,
+  args: Record<string, unknown>,
+): { effToolName: string; effArgs: Record<string, unknown> } {
+  if (toolName === 'call_mcp_tool' && typeof args.ToolName === 'string') {
+    const tn = args.ToolName;
+    const mapped =
+      tn === 'fast_apply_edits' || tn === 'apply_edits'
+        ? 'mcp_agy-fast_fast_apply_edits'
+        : tn === 'fast_quick_outline' || tn === 'quick_outline'
+          ? 'mcp_agy-fast_fast_quick_outline'
+          : tn === 'fast_read_slices' || tn === 'read_slices'
+            ? 'mcp_agy-fast_fast_read_slices'
+            : tn === 'fast_batch_search' || tn === 'batch_search'
+              ? 'mcp_agy-fast_fast_batch_search'
+              : '';
+    if (mapped) {
+      let inner = args.Arguments;
+      if (typeof inner === 'string') {
+        try {
+          inner = JSON.parse(inner);
+        } catch {
+          inner = undefined;
+        }
+      }
+      if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+        return { effToolName: mapped, effArgs: inner as Record<string, unknown> };
+      }
+    }
+  }
+  return { effToolName: toolName, effArgs: args };
+}
+
 export function extractFileOps(input: {
   seq: number;
   turn: number;
@@ -54,7 +87,8 @@ export function extractFileOps(input: {
   inActiveWindow: boolean;
   uriCache?: Map<string, string | null>;
 }): FileOpRecord[] {
-  const { seq, turn, step, time, toolName, args, err, tokens, inActiveWindow, uriCache } = input;
+  const { seq, turn, step, time, err, tokens, inActiveWindow, uriCache } = input;
+  const { effToolName: toolName, effArgs: args } = resolveLazyMcpFastTool(input.toolName, input.args);
   const out: FileOpRecord[] = [];
 
   const pushOp = (
@@ -159,7 +193,7 @@ export function extractFileOps(input: {
 
   if (toolName === 'mcp_agy-fast_fast_read_slices') {
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
-    const items: Array<{ path: string; detail?: string }> = [];
+    const items: Array<{ path: string; readRange?: string; detail?: string }> = [];
     if (Array.isArray(args.outlines)) {
       for (const p of args.outlines) {
         if (typeof p === 'string') items.push({ path: resolveMaybeRelative(p, cwd), detail: 'outline' });
@@ -171,7 +205,7 @@ export function extractFileOps(input: {
           const rangeStr = Array.isArray(s.ranges)
             ? s.ranges.map((r) => (Array.isArray(r) && r.length >= 2 ? `L${r[0]}-L${r[1]}` : '')).filter(Boolean).join(',')
             : undefined;
-          items.push({ path: resolveMaybeRelative(s.path, cwd), detail: rangeStr });
+          items.push({ path: resolveMaybeRelative(s.path, cwd), readRange: rangeStr });
         }
       }
     }
@@ -187,7 +221,7 @@ export function extractFileOps(input: {
               return b ? `L${a}-L${b}` : `L${a}`;
             })
             .join(',');
-          items.push({ path: resolveMaybeRelative(m[1], cwd), detail: rangeStr });
+          items.push({ path: resolveMaybeRelative(m[1], cwd), readRange: rangeStr });
         } else if (spec.trim()) {
           items.push({ path: resolveMaybeRelative(spec.trim(), cwd) });
         }
@@ -195,7 +229,7 @@ export function extractFileOps(input: {
     }
     const perTok = items.length > 0 ? Math.round(tokens / items.length) : tokens;
     for (const it of items) {
-      pushOp(it.path, 'read', { readRange: it.detail, tok: perTok });
+      pushOp(it.path, 'read', { readRange: it.readRange, detail: it.detail, tok: perTok });
     }
     return out;
   }

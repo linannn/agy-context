@@ -1,4 +1,5 @@
 // src/server/main.ts
+import { createHash as createHash2 } from "node:crypto";
 import { readFileSync as readFileSync5 } from "node:fs";
 import { dirname as dirname4, join as join7 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -79,7 +80,7 @@ function memberHueOf(index, isRoot) {
 // src/shared/assemble.ts
 function assembleAt(nodes, requests, current, seq) {
   if (seq === null) {
-    const activeNodes = nodes.filter((n) => n.inActiveWindow);
+    const activeNodes = nodes.filter((n) => n.inActiveWindow && !n.pending);
     const total2 = Object.values(current).reduce((acc, v) => acc + v, 0);
     return {
       live: true,
@@ -116,7 +117,25 @@ function assembleAt(nodes, requests, current, seq) {
     };
   }
   const breakdown = emptyBreakdown();
-  breakdown.system = current.system;
+  let prevCpSeq = -1;
+  let nextCpSeq = Infinity;
+  for (const n of nodes) {
+    if (n.cat !== "checkpoint") continue;
+    if (n.seq <= seq && n.seq > prevCpSeq) prevCpSeq = n.seq;
+    if (n.seq > seq && n.seq < nextCpSeq) nextCpSeq = n.seq;
+  }
+  if (nextCpSeq === Infinity) {
+    breakdown.system = current.system;
+  } else {
+    let epochReq = null;
+    for (const r of requests) {
+      if (r.seq > prevCpSeq && r.seq < nextCpSeq) {
+        if (r.seq <= seq) epochReq = r;
+        else if (!epochReq) epochReq = r;
+      }
+    }
+    breakdown.system = epochReq ? epochReq.system : 0;
+  }
   for (const n of visible) {
     if (!n.pending) breakdown[n.cat] += n.tokens;
   }
@@ -341,11 +360,15 @@ function refreshConversationList(force = false) {
     const seenTokens = /* @__PURE__ */ new Set();
     const nextTopLevel = /* @__PURE__ */ new Set();
     let gotAnyPage = false;
+    let completed = true;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const body = { pageSize: 100, includeArchived: true };
       if (pageToken) body.pageToken = pageToken;
       const res = await callConversationService("ListConversations", body);
-      if (!res || !Array.isArray(res.conversations)) break;
+      if (!res || !Array.isArray(res.conversations)) {
+        completed = false;
+        break;
+      }
       gotAnyPage = true;
       for (const item of res.conversations) {
         const parsed = parseMeta(item);
@@ -359,13 +382,21 @@ function refreshConversationList(force = false) {
       }
       const nextTok = typeof res.nextPageToken === "string" ? res.nextPageToken.trim() : "";
       if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      if (page === MAX_LIST_PAGES - 1) {
+        completed = false;
+        break;
+      }
       seenTokens.add(nextTok);
       pageToken = nextTok;
     }
     listState.fetchedAt = Date.now();
     if (gotAnyPage) {
-      listState.loaded = true;
-      topLevelIds.clear();
+      if (completed) {
+        listState.loaded = true;
+        topLevelIds.clear();
+      } else {
+        listState.loaded = false;
+      }
       for (const id of nextTopLevel) topLevelIds.add(id);
     }
   })().finally(() => {
@@ -449,6 +480,7 @@ function getAllCachedConvMeta() {
 }
 
 // src/server/fleet.ts
+import { createHash } from "node:crypto";
 import { existsSync as existsSync3, readdirSync as readdirSync4, readFileSync as readFileSync3, statSync as statSync4 } from "node:fs";
 import { join as join5 } from "node:path";
 
@@ -477,7 +509,10 @@ var WRAPPER_VALUE_FLAGS = {
   sudo: /* @__PURE__ */ new Set(["-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "-D", "-h", "-r", "-t", "-U"]),
   timeout: /* @__PURE__ */ new Set(["-s", "--signal", "-k", "--kill-after"]),
   nice: /* @__PURE__ */ new Set(["-n", "--adjustment"]),
-  time: /* @__PURE__ */ new Set(["-f", "--format", "-o", "--output"])
+  time: /* @__PURE__ */ new Set(["-f", "--format", "-o", "--output"]),
+  xargs: /* @__PURE__ */ new Set(["-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "--max-lines", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars"]),
+  stdbuf: /* @__PURE__ */ new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+  exec: /* @__PURE__ */ new Set(["-a"])
 };
 var SHELL_KEYWORDS = /* @__PURE__ */ new Set([
   "if",
@@ -527,15 +562,18 @@ function extractProgram(cmd) {
     break;
   }
   rest = active || rest;
-  for (let guard = 0; guard < 4; guard++) {
+  for (let guard = 0; guard < 8; guard++) {
     const cdMatch = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
-    if (!cdMatch) break;
-    rest = rest.slice(cdMatch[0].length).trim();
-  }
-  for (let guard = 0; guard < 4; guard++) {
+    if (cdMatch) {
+      rest = rest.slice(cdMatch[0].length).trim();
+      continue;
+    }
     const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
-    if (!expMatch) break;
-    rest = rest.slice(expMatch[0].length).trim();
+    if (expMatch) {
+      rest = rest.slice(expMatch[0].length).trim();
+      continue;
+    }
+    break;
   }
   const tokens = [];
   let i = 0;
@@ -585,7 +623,7 @@ function extractProgram(cmd) {
         if (valFlags?.has(cur) && idx < tokens.length) idx++;
         continue;
       }
-      if (base === "timeout" && /^\d+[smhd]?$/.test(cur)) {
+      if (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(cur)) {
         idx++;
         continue;
       }
@@ -610,6 +648,44 @@ function parseToolTimingFromOutput(output) {
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
   return { startMs, endMs, durationMs: Math.max(0, endMs - startMs) };
 }
+function extractRunCommandExitCode(output, error) {
+  const outIdx = output.indexOf("\nCommand output:");
+  const header = outIdx >= 0 ? output.slice(0, outIdx) : output.split("\n", 6).join("\n");
+  const hdrMatch = /^Command exited with code (\d+)\.?$/m.exec(header);
+  if (hdrMatch) return Number(hdrMatch[1]);
+  if (outIdx < 0) {
+    let lastCode;
+    const re = /^Command exited with code (\d+)\.?$/gm;
+    let m;
+    while ((m = re.exec(output)) !== null) {
+      lastCode = Number(m[1]);
+    }
+    if (lastCode !== void 0) return lastCode;
+  }
+  const errMatch = /exit status (\d+)/i.exec(error);
+  if (errMatch) return Number(errMatch[1]);
+  const outErrMatch = /^exit status (\d+)\.?$/im.exec(header);
+  return outErrMatch ? Number(outErrMatch[1]) : void 0;
+}
+function unwrapMcpFastArgs(toolName, args) {
+  if (toolName === "call_mcp_tool" && typeof args.ToolName === "string") {
+    const tn = args.ToolName;
+    if (tn === "fast_run_checks" || tn === "run_checks") {
+      let inner = args.Arguments;
+      if (typeof inner === "string") {
+        try {
+          inner = JSON.parse(inner);
+        } catch {
+          inner = void 0;
+        }
+      }
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        return { effTool: "mcp_agy-fast_fast_run_checks", effArgs: inner };
+      }
+    }
+  }
+  return { effTool: toolName, effArgs: args };
+}
 function extractCommandRecords(input) {
   const {
     seq,
@@ -631,14 +707,13 @@ function extractCommandRecords(input) {
     const cmd = String(args.CommandLine || args.command || "").trim();
     if (!cmd) return [];
     const summary = typeof args.toolSummary === "string" ? args.toolSummary.trim() : void 0;
-    const background = args.IsDaemon === true || /running as a background task/i.test(output);
+    const background = args.IsDaemon === true || /running (?:in the background|as a background task)/i.test(output);
     const bypassSandbox = args.BypassSandbox === true;
-    const exitMatch = /Command exited with code (\d+)/.exec(output) || /exit status (\d+)/i.exec(error || output);
-    const exitCode = exitMatch ? Number(exitMatch[1]) : void 0;
+    const exitCode = extractRunCommandExitCode(output, error);
     const isErr = status === "ERROR" || Boolean(error) || exitCode !== void 0 && exitCode !== 0;
     const killed = (isErr || status !== "DONE") && (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${output}
 ${error}`) || /\bterminated\b/i.test(error));
-    const cmdStatus = killed ? "killed" : isErr ? "failed" : background && exitCode === void 0 && status !== "DONE" ? "running" : "completed";
+    const cmdStatus = killed ? "killed" : isErr ? "failed" : background && exitCode === void 0 ? "running" : "completed";
     return [
       {
         seq,
@@ -660,13 +735,14 @@ ${error}`) || /\bterminated\b/i.test(error));
         tokens,
         chars,
         truncated: /\[\s*truncated|output truncated|truncated at \d+/i.test(output),
-        hasStderr: /(?:^|\n)\s*(?:stderr:|error:)/i.test(output) || Boolean(error),
+        hasStderr: /^[ \t]*(?:stderr:|error:)/im.test(output) || Boolean(error),
         inActiveWindow
       }
     ];
   }
-  if (toolName === "mcp_agy-fast_fast_run_checks" && Array.isArray(args.commands)) {
-    const list = args.commands;
+  const { effTool, effArgs } = unwrapMcpFastArgs(toolName, args);
+  if (effTool === "mcp_agy-fast_fast_run_checks" && Array.isArray(effArgs.commands)) {
+    const list = effArgs.commands;
     const validCount = Math.max(1, list.filter((it) => typeof it?.command === "string" && it.command.trim()).length);
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
@@ -685,7 +761,7 @@ ${error}`) || /\bterminated\b/i.test(error));
         firstLine: firstLineOf(cmd),
         program: extractProgram(cmd),
         summary: typeof item.name === "string" ? item.name : void 0,
-        cwd: typeof item.cwd === "string" ? item.cwd : typeof args.cwd === "string" ? args.cwd : void 0,
+        cwd: typeof item.cwd === "string" ? item.cwd : typeof effArgs.cwd === "string" ? effArgs.cwd : void 0,
         status: isErr ? "failed" : "completed",
         exitCode: isErr ? 1 : 0,
         durationMs: perDur,
@@ -743,8 +819,29 @@ function resolveMaybeRelative(p, cwd) {
   if (isAbsolute(p)) return p;
   return cwd && isAbsolute(cwd) ? join2(cwd, p) : p;
 }
+function resolveLazyMcpFastTool(toolName, args) {
+  if (toolName === "call_mcp_tool" && typeof args.ToolName === "string") {
+    const tn = args.ToolName;
+    const mapped = tn === "fast_apply_edits" || tn === "apply_edits" ? "mcp_agy-fast_fast_apply_edits" : tn === "fast_quick_outline" || tn === "quick_outline" ? "mcp_agy-fast_fast_quick_outline" : tn === "fast_read_slices" || tn === "read_slices" ? "mcp_agy-fast_fast_read_slices" : tn === "fast_batch_search" || tn === "batch_search" ? "mcp_agy-fast_fast_batch_search" : "";
+    if (mapped) {
+      let inner = args.Arguments;
+      if (typeof inner === "string") {
+        try {
+          inner = JSON.parse(inner);
+        } catch {
+          inner = void 0;
+        }
+      }
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        return { effToolName: mapped, effArgs: inner };
+      }
+    }
+  }
+  return { effToolName: toolName, effArgs: args };
+}
 function extractFileOps(input) {
-  const { seq, turn, step, time, toolName, args, err, tokens, inActiveWindow, uriCache } = input;
+  const { seq, turn, step, time, err, tokens, inActiveWindow, uriCache } = input;
+  const { effToolName: toolName, effArgs: args } = resolveLazyMcpFastTool(input.toolName, input.args);
   const out = [];
   const pushOp = (path, kind, opts = {}) => {
     const clean = path.trim();
@@ -839,7 +936,7 @@ function extractFileOps(input) {
       for (const s of args.slices) {
         if (typeof s?.path === "string") {
           const rangeStr = Array.isArray(s.ranges) ? s.ranges.map((r) => Array.isArray(r) && r.length >= 2 ? `L${r[0]}-L${r[1]}` : "").filter(Boolean).join(",") : void 0;
-          items.push({ path: resolveMaybeRelative(s.path, cwd), detail: rangeStr });
+          items.push({ path: resolveMaybeRelative(s.path, cwd), readRange: rangeStr });
         }
       }
     }
@@ -852,7 +949,7 @@ function extractFileOps(input) {
             const [a, b] = seg.split("-");
             return b ? `L${a}-L${b}` : `L${a}`;
           }).join(",");
-          items.push({ path: resolveMaybeRelative(m[1], cwd), detail: rangeStr });
+          items.push({ path: resolveMaybeRelative(m[1], cwd), readRange: rangeStr });
         } else if (spec.trim()) {
           items.push({ path: resolveMaybeRelative(spec.trim(), cwd) });
         }
@@ -860,7 +957,7 @@ function extractFileOps(input) {
     }
     const perTok = items.length > 0 ? Math.round(tokens / items.length) : tokens;
     for (const it of items) {
-      pushOp(it.path, "read", { readRange: it.detail, tok: perTok });
+      pushOp(it.path, "read", { readRange: it.readRange, detail: it.detail, tok: perTok });
     }
     return out;
   }
@@ -902,6 +999,10 @@ function recordCompactionObservation(model, sampleKey, beforeTokens, contextWind
   if (!bucket) {
     bucket = /* @__PURE__ */ new Map();
     observedCompactionByModel.set(m, bucket);
+    if (observedCompactionByModel.size > 64) {
+      const oldestModel = observedCompactionByModel.keys().next().value;
+      if (oldestModel !== void 0) observedCompactionByModel.delete(oldestModel);
+    }
   }
   bucket.set(sampleKey, beforeTokens);
   if (bucket.size > 40) {
@@ -969,7 +1070,10 @@ function unquote(val) {
   return s;
 }
 function oneLine(s, maxLen = 110) {
-  const out = String(s || "").replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\s+/g, " ").trim();
+  const raw = String(s || "");
+  const cap = Math.max(maxLen * 8, 2048);
+  const head = raw.length > cap ? raw.slice(0, cap) : raw;
+  const out = head.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\s+/g, " ").trim();
   return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}\u2026` : out;
 }
 function estimateTextTokens(text) {
@@ -989,10 +1093,10 @@ function inferContextWindow(model) {
   if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
     return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
   }
-  if (m.includes("gpt-4") || m.includes("o1") || m.includes("o3") || m.includes("o4")) {
+  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
+  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
     return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
   }
-  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
   return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
 }
 function shortModelName(model) {
@@ -1096,7 +1200,7 @@ function extractUserPreview(content) {
 function parseTranscriptBuffer(buf) {
   const rawSteps = [];
   const offsets = [];
-  let pos = 0;
+  let pos = buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191 ? 3 : 0;
   let lineIndex = 0;
   while (pos < buf.length) {
     let nl = buf.indexOf(10, pos);
@@ -1110,7 +1214,7 @@ function parseTranscriptBuffer(buf) {
           const obj = JSON.parse(slice);
           if (obj && typeof obj === "object" && !Array.isArray(obj)) {
             const rec = obj;
-            const stepIndex = Number.isFinite(rec.step_index) ? Math.floor(Number(rec.step_index)) : lineIndex;
+            const stepIndex = typeof rec.step_index === "number" && Number.isFinite(rec.step_index) && rec.step_index >= 0 ? Math.floor(rec.step_index) : lineIndex;
             const offsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
             rawSteps.push({ obj: rec, offsetEntry });
             offsets.push(offsetEntry);
@@ -1134,6 +1238,39 @@ function truncateString(str, maxBytes) {
     truncated: true
   };
 }
+function truncateValue(val, maxBytes, state, unquoteStrings, depth = 0) {
+  if (typeof val === "string") {
+    const s = unquoteStrings ? unquote(val) : val;
+    const res = truncateString(s, maxBytes);
+    if (res.truncated) state.truncated = true;
+    return res.value;
+  }
+  if (Array.isArray(val)) {
+    if (depth >= 8) {
+      state.truncated = true;
+      return "[Truncated nested array]";
+    }
+    return val.map((item) => truncateValue(item, maxBytes, state, false, depth + 1));
+  }
+  if (val && typeof val === "object") {
+    if (depth >= 8) {
+      state.truncated = true;
+      return "[Truncated nested object]";
+    }
+    const out = /* @__PURE__ */ Object.create(null);
+    for (const [k, v] of Object.entries(val)) {
+      if (isUnsafeObjectKey(k)) continue;
+      out[k] = truncateValue(v, maxBytes, state, unquoteStrings && depth === 0, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+function truncateArgsForDisplay(args, maxBytes = MAX_DISPLAY_BYTES) {
+  const state = { truncated: false };
+  const truncatedArgs = truncateValue(args, maxBytes, state, false, 0);
+  return { args: truncatedArgs, truncated: state.truncated };
+}
 function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPLAY_BYTES) {
   if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
   let fd;
@@ -1143,12 +1280,12 @@ function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPL
     const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
     const slice = buf.subarray(0, bytesRead).toString("utf-8");
     const step = JSON.parse(slice);
-    let truncatedDisplay = false;
+    const truncState = { truncated: false };
     for (const field of ["content", "thinking", "error"]) {
       if (typeof step[field] === "string") {
         const res = truncateString(step[field], maxDisplayBytes);
         step[field] = res.value;
-        if (res.truncated) truncatedDisplay = true;
+        if (res.truncated) truncState.truncated = true;
       }
     }
     const rawToolCalls = typeof step.tool_calls === "string" ? parseToolCalls(step.tool_calls) : step.tool_calls;
@@ -1157,28 +1294,20 @@ function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPL
         if (!tc || typeof tc !== "object") return tc;
         const copy = { ...tc };
         if (copy.args && typeof copy.args === "object" && !Array.isArray(copy.args)) {
-          const nextArgs = /* @__PURE__ */ Object.create(null);
-          for (const [k, v] of Object.entries(copy.args)) {
-            if (isUnsafeObjectKey(k)) continue;
-            const unq = typeof v === "string" ? unquote(v) : v;
-            if (typeof unq === "string") {
-              const res = truncateString(unq, maxDisplayBytes);
-              nextArgs[k] = res.value;
-              if (res.truncated) truncatedDisplay = true;
-            } else {
-              nextArgs[k] = unq;
-            }
-          }
-          copy.args = nextArgs;
+          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, true, 0);
         } else if (typeof copy.args === "string") {
           const res = truncateString(copy.args, maxDisplayBytes);
           copy.args = res.value;
-          if (res.truncated) truncatedDisplay = true;
+          if (res.truncated) truncState.truncated = true;
         }
         return copy;
       });
     }
-    return { step, truncatedDisplay };
+    if (Array.isArray(step.media)) {
+      const mediaMax = Math.min(maxDisplayBytes, 4096);
+      step.media = truncateValue(step.media, mediaMax, truncState, false, 0);
+    }
+    return { step, truncatedDisplay: truncState.truncated };
   } catch {
     return null;
   } finally {
@@ -1200,12 +1329,21 @@ function peekConversationPromptSnippet(appData, convId) {
     if (maxBytes <= 0) return "";
     const buf = Buffer.allocUnsafe(maxBytes);
     const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-    const text = buf.subarray(0, bytesRead).toString("utf-8");
-    const firstNl = text.indexOf("\n");
-    const firstLine = firstNl >= 0 ? text.slice(0, firstNl) : text;
-    const obj = JSON.parse(firstLine);
-    if (obj?.type === "USER_INPUT") {
-      return extractUserPreview(obj.content);
+    const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
+    const lines = text.split("\n");
+    let scanned = 0;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      scanned++;
+      if (scanned > 32) break;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj?.type === "USER_INPUT") {
+          return extractUserPreview(obj.content);
+        }
+      } catch {
+      }
     }
     return "";
   } catch {
@@ -1228,7 +1366,7 @@ function listRecentConversations(appDataDirs, limit = 25) {
   const key = appDataDirs.join("|");
   const now = Date.now();
   if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
-    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries;
+    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries.slice();
   }
   const entries = [];
   const seen = /* @__PURE__ */ new Set();
@@ -1255,7 +1393,7 @@ function listRecentConversations(appDataDirs, limit = 25) {
   }
   entries.sort((a, b) => b.mtime - a.mtime);
   recentDirCache = { key, fetchedAt: now, entries };
-  return limit > 0 ? entries.slice(0, limit) : entries;
+  return limit > 0 ? entries.slice(0, limit) : entries.slice();
 }
 
 // src/server/workspaceConfig.ts
@@ -1296,16 +1434,27 @@ function getLocalSkillCatalog() {
     join4(home, ".gemini", "antigravity", "builtin", "skills")
   ];
   for (const base of dirs) {
+    const baseReal = resolveRealDir(base);
+    if (!baseReal) continue;
     let names = [];
     try {
-      names = readdirSync3(base);
+      names = readdirSync3(baseReal);
     } catch {
       continue;
     }
     for (const dir of names) {
       const p = join4(base, dir, "SKILL.md");
+      let fd;
       try {
-        const text = readFileSync(p, "utf-8").slice(0, 2048);
+        const real = realpathSync2(p);
+        if (!isPathWithinRoot(real, baseReal) || !real.toLowerCase().endsWith(".md")) continue;
+        const st = statSync3(real);
+        if (!st.isFile() || st.size <= 0) continue;
+        const readLen = Math.min(st.size, 4096);
+        fd = openSync2(real, "r");
+        const buf = Buffer.allocUnsafe(readLen);
+        const bytesRead = readSync2(fd, buf, 0, readLen, 0);
+        const text = buf.subarray(0, bytesRead).toString("utf-8").slice(0, 2048);
         const nameMatch = /^name:\s*(.+)$/m.exec(text);
         const descMatch = /^description:\s*(?:>-\s*\n\s*)?(.+)$/m.exec(text);
         const name = (nameMatch?.[1] || dir).trim().replace(/^['"]|['"]$/g, "");
@@ -1317,6 +1466,13 @@ function getLocalSkillCatalog() {
           catalog.set(dir, { name, description, path: p });
         }
       } catch {
+      } finally {
+        if (fd !== void 0) {
+          try {
+            closeSync2(fd);
+          } catch {
+          }
+        }
       }
     }
   }
@@ -1447,10 +1603,6 @@ function inferWorkspaceRoots(fileOps, commands) {
   return inferWorkspaceRootsFromPaths(candidates);
 }
 function peekWorkspaceRootFromResolved(convId, resolved, parsedRoot) {
-  const cached = convWorkspaceCache.get(convId);
-  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
-    return cached.root;
-  }
   if (parsedRoot) {
     convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root: parsedRoot });
     if (convWorkspaceCache.size > 300) {
@@ -1458,6 +1610,10 @@ function peekWorkspaceRootFromResolved(convId, resolved, parsedRoot) {
       if (first !== void 0) convWorkspaceCache.delete(first);
     }
     return parsedRoot;
+  }
+  const cached = convWorkspaceCache.get(convId);
+  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
+    return cached.root;
   }
   let fd;
   try {
@@ -1527,7 +1683,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
     if (!allowedRootReal) return null;
     try {
       const real = realpathSync2(p);
-      if (!isPathWithinRoot(real, allowedRootReal)) return null;
+      if (!isPathWithinRoot(real, allowedRootReal) || !real.toLowerCase().endsWith(".md")) return null;
       const st = statSync3(real);
       if (!st.isFile()) return null;
       if (seenRealPaths.has(real)) return null;
@@ -1632,6 +1788,7 @@ function loadRuleDetail(rulePath, workspaceRoots = []) {
   } catch {
     return null;
   }
+  if (!targetReal.toLowerCase().endsWith(".md")) return null;
   const ref = getLocalConfigRef(workspaceRoots);
   const matched = ref.rules.find((r) => {
     try {
@@ -1648,18 +1805,21 @@ function loadRuleDetail(rulePath, workspaceRoots = []) {
     if (geminiReal) allowedRoots.push(geminiReal);
   } else if (matched.scope === "plugin") {
     const globalPluginsDir = join4(home, ".gemini", "config", "plugins");
-    try {
-      for (const dir of readdirSync3(globalPluginsDir)) {
-        const pReal = resolveRealDir(join4(globalPluginsDir, dir));
-        if (!pReal) continue;
-        try {
-          const pj = JSON.parse(readFileSync(join4(pReal, "plugin.json"), "utf-8"));
-          if (pj?.disabled === true) continue;
-        } catch {
+    const ownerDirName = matched.label.split("/")[0];
+    if (ownerDirName && ownerDirName !== "." && ownerDirName !== ".." && !ownerDirName.includes("/")) {
+      const ownerPath = join4(globalPluginsDir, ownerDirName);
+      if (isUnderDir(matched.path, ownerPath)) {
+        const pReal = resolveRealDir(ownerPath);
+        if (pReal) {
+          let disabled = false;
+          try {
+            const pj = JSON.parse(readFileSync(join4(pReal, "plugin.json"), "utf-8"));
+            disabled = pj?.disabled === true;
+          } catch {
+          }
+          if (!disabled) allowedRoots.push(pReal);
         }
-        allowedRoots.push(pReal);
       }
-    } catch {
     }
   } else {
     for (const ws of workspaceRoots) {
@@ -1748,7 +1908,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     running = false,
     project,
     includeLocalConfig = true,
-    forceLocalConfig = false
+    forceLocalConfig = false,
+    matchedToolOut
   } = meta;
   const steps = [];
   let pendingCalls = [];
@@ -1758,8 +1919,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     const entry = rawStepsInput[i];
     const isWrapped = "obj" in entry && entry.obj && typeof entry.obj === "object" && "offsetEntry" in entry;
     const raw = isWrapped ? entry.obj : entry;
+    const validStepIdx = typeof raw.step_index === "number" && Number.isFinite(raw.step_index) && raw.step_index >= 0 ? Math.floor(raw.step_index) : null;
     const offsetEntry = isWrapped ? entry.offsetEntry : {
-      stepIndex: Number.isFinite(raw.step_index) ? Math.floor(Number(raw.step_index)) : i,
+      stepIndex: validStepIdx ?? i,
       lineIndex: i,
       start: 0,
       length: 0
@@ -1770,11 +1932,11 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     const createdAt = typeof raw.created_at === "string" ? raw.created_at : "";
     const parsedTime = createdAt ? Date.parse(createdAt) : 0;
     const time = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : 0;
-    const stepIndex = Number.isFinite(raw.step_index) ? Math.floor(Number(raw.step_index)) : offsetEntry.stepIndex;
+    const stepIndex = validStepIdx ?? offsetEntry.stepIndex;
     if (type === "USER_INPUT") {
       currentTurn++;
     }
-    const turn = Math.max(1, currentTurn || (type === "PLANNER_RESPONSE" ? 1 : 0));
+    const turn = Math.max(1, currentTurn);
     let calls = [];
     let matchedTool = null;
     let label = type;
@@ -1817,6 +1979,15 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     } else if (type === "GENERIC") {
       if (pendingIdx < pendingCalls.length) {
         matchedTool = pendingCalls[pendingIdx++];
+        if (matchedToolOut) {
+          const { args: dispArgs, truncated } = truncateArgsForDisplay(matchedTool.args);
+          matchedToolOut.set(stepIndex, {
+            name: matchedTool.name,
+            label: matchedTool.label,
+            args: dispArgs,
+            truncated
+          });
+        }
       }
       cat = "tool";
       const tName = matchedTool?.name || "";
@@ -1981,6 +2152,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     let beforeTokens = s.inputTokens + s.cacheReadTokens;
     if (beforeTokens === 0) {
       for (let j = cpIdx - 1; j >= 0; j--) {
+        if (steps[j].cat === "checkpoint") break;
         if (steps[j].type === "PLANNER_RESPONSE" && steps[j].promptTokens > 0) {
           beforeTokens = steps[j].promptTokens;
           break;
@@ -1989,6 +2161,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     let nextPlanner = null;
     for (let j = cpIdx + 1; j < steps.length; j++) {
+      if (steps[j].cat === "checkpoint") break;
       if (steps[j].type === "PLANNER_RESPONSE" && steps[j].promptTokens > 0) {
         nextPlanner = steps[j];
         break;
@@ -2079,6 +2252,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         for (let m = 0; m < intervalSteps.length; m++) {
           intervalSteps[m].tokens = alloc[m];
         }
+      } else if (intervalSteps.length > 0) {
+        for (const st of intervalSteps) st.tokens = st.estTokens;
       }
     }
     if (isActive) {
@@ -2166,6 +2341,32 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         activeCurrentBreakdown = bd;
       }
     }
+    if (isActive) {
+      if (ep.cpIdx >= 0) {
+        steps[ep.cpIdx].tokens = activeCurrentBreakdown.checkpoint;
+      }
+      for (const cat of ["user", "inject", "skill", "assistant", "tool"]) {
+        const target = activeCurrentBreakdown[cat];
+        const catSteps = [];
+        let curSum = 0;
+        for (let i = ep.startIdx; i < latestP.idx; i++) {
+          const st = steps[i];
+          if (st.cat === cat && !st.pendingInNextPrompt) {
+            catSteps.push(st);
+            curSum += st.tokens;
+          }
+        }
+        if (catSteps.length > 0 && curSum !== target) {
+          const scaled = distributeInteger(
+            target,
+            catSteps.map((st) => Math.max(1, st.tokens || st.estTokens))
+          );
+          for (let m = 0; m < catSteps.length; m++) {
+            catSteps[m].tokens = scaled[m];
+          }
+        }
+      }
+    }
   }
   const requests = [];
   const events = [];
@@ -2197,7 +2398,6 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let totalOverheadMs = 0;
   let totalIdleCarvedMs = 0;
   const stepToTurnStep = /* @__PURE__ */ new Map();
-  let lastActivityMs = steps.find((s) => s.time > 0)?.time || 0;
   let lastPlannerIdx = -1;
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
@@ -2242,7 +2442,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         createdAt: s.createdAt,
         turn: s.turn,
         step: turnStepCounters.get(s.turn) || 0,
-        kind: s.type === "ERROR_MESSAGE" ? "error" : "inject",
+        kind: s.type === "ERROR_MESSAGE" || s.form === "error" ? "error" : "inject",
         label: s.label,
         detail: s.preview,
         tokensDelta: s.tokens || s.estTokens,
@@ -2376,16 +2576,24 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     let stepStartMs = s.time;
     if (i > 0) {
-      for (let j = i - 1; j >= Math.max(0, lastPlannerIdx); j--) {
-        const prevT = steps[j].toolTiming?.endMs || steps[j].time;
-        if (prevT > 0) {
-          if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
-            totalIdleCarvedMs += s.time - prevT;
-            stepStartMs = s.time;
-          } else {
-            stepStartMs = prevT;
+      let latestPrevT = 0;
+      let earliestPrevT = 0;
+      for (let j = Math.max(0, lastPlannerIdx); j < i; j++) {
+        const prevT2 = steps[j].toolTiming?.endMs || steps[j].time;
+        if (prevT2 > 0) {
+          if (earliestPrevT === 0 || prevT2 < earliestPrevT) earliestPrevT = prevT2;
+          if ((s.time <= 0 || prevT2 <= s.time) && prevT2 > latestPrevT) {
+            latestPrevT = prevT2;
           }
-          break;
+        }
+      }
+      const prevT = latestPrevT || earliestPrevT;
+      if (prevT > 0) {
+        if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
+          totalIdleCarvedMs += s.time - prevT;
+          stepStartMs = s.time;
+        } else if (s.time <= 0 || prevT <= s.time) {
+          stepStartMs = prevT;
         }
       }
     }
@@ -2429,7 +2637,6 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     totalLlmMs += llmMs;
     totalToolBusyMs += toolBusyMs;
     totalOverheadMs += overheadMs;
-    if (activeEnd > lastActivityMs) lastActivityMs = activeEnd;
     if (llmMs > 0) {
       timingSpans.push({
         kind: "llm",
@@ -2583,7 +2790,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         name: s.skillName,
         count: 0,
         tokens: 0,
-        path: String(tc?.args?.Path || tc?.args?.AbsolutePath || ""),
+        path: String(tc?.args?.Path || tc?.args?.AbsolutePath || tc?.args?.TargetFile || tc?.args?.path || ""),
         lastTime: s.time
       };
       sg.count += 1;
@@ -2997,6 +3204,7 @@ function analyzeConversation(appData, convId, options = {}) {
   const { rawSteps, offsets } = parseTranscriptBuffer(buf);
   const etag = `${convId}|${sourceFile}|${stat.mtime}:${stat.size}:${stat.ino}`;
   const includeCfg = options.includeLocalConfig !== false;
+  const matchedToolByStep = /* @__PURE__ */ new Map();
   const snapshot = buildContextSnapshot(rawSteps, {
     conversationId: convId,
     sourceFile,
@@ -3005,30 +3213,11 @@ function analyzeConversation(appData, convId, options = {}) {
     running: options.running,
     project: options.project,
     includeLocalConfig: includeCfg,
-    forceLocalConfig: options.forceLocalConfig === true
+    forceLocalConfig: options.forceLocalConfig === true,
+    matchedToolOut: matchedToolByStep
   });
   const offsetMap = /* @__PURE__ */ new Map();
   for (const off of offsets) offsetMap.set(off.stepIndex, off);
-  const matchedToolByStep = /* @__PURE__ */ new Map();
-  let pending = [];
-  let pIdx = 0;
-  for (let i = 0; i < rawSteps.length; i++) {
-    const obj = rawSteps[i].obj;
-    const stIdx = offsets[i].stepIndex;
-    if (obj.type === "USER_INPUT" || obj.type === "CHECKPOINT" && obj.status !== "ERROR" && !obj.error) {
-      pending = [];
-      pIdx = 0;
-    } else if (obj.type === "PLANNER_RESPONSE") {
-      pending = parseToolCalls(obj.tool_calls).map((tc) => ({
-        name: String(tc?.name || ""),
-        args: normalizeArgs(tc?.args),
-        label: describeToolCall(tc)
-      }));
-      pIdx = 0;
-    } else if (obj.type === "GENERIC" && pIdx < pending.length) {
-      matchedToolByStep.set(stIdx, pending[pIdx++]);
-    }
-  }
   setParseCache(path, {
     key,
     path,
@@ -3052,14 +3241,15 @@ function loadStepDetail(appData, convId, stepIndex) {
   if (!offsetEntry) return null;
   const detail = readStepDetail(resolved.path, offsetEntry);
   if (!detail) return null;
+  const cachedTool = cached.matchedToolByStep.get(stepIndex);
   return {
     found: true,
     conversationId: convId,
     stepIndex,
     sourceFile: resolved.sourceFile,
     step: detail.step,
-    matchedTool: cached.matchedToolByStep.get(stepIndex) || null,
-    truncatedDisplay: detail.truncatedDisplay
+    matchedTool: cachedTool ? { name: cachedTool.name, label: cachedTool.label, args: cachedTool.args } : null,
+    truncatedDisplay: detail.truncatedDisplay || Boolean(cachedTool?.truncated)
   };
 }
 
@@ -3202,7 +3392,7 @@ function computeFleetFingerprint(appDataDirs, convId, agentIds, swarmDir) {
   } else {
     parts.push("sw:none");
   }
-  return parts.join("|");
+  return createHash("sha256").update(parts.join("|")).digest("hex").slice(0, 32);
 }
 async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   if (!convId || !ID_RE.test(convId)) {
@@ -3217,9 +3407,12 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       stats: { agents: 0, running: 0, tasks: 0, messages: 0 }
     };
   }
-  const swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
+  let swarm = findSwarmForConversation(appDataDirs, convId, opts.force === true);
   const cacheKey = `${appDataDirs.join("|")}#${convId}`;
   const existing = fleetSnapCache.get(cacheKey);
+  if (!swarm && existing?.snapshot.rootId && existing.snapshot.rootId !== convId) {
+    swarm = findSwarmForConversation(appDataDirs, existing.snapshot.rootId, opts.force === true);
+  }
   if (!opts.force && existing && existing.swarmDir === swarm?.swarmDir) {
     const ttl = existing.snapshot.stats.running > 0 ? FLEET_CACHE_RUNNING_TTL_MS : FLEET_CACHE_IDLE_TTL_MS;
     if (Date.now() - existing.builtAt < ttl) {
@@ -3234,7 +3427,11 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   if (!swarm && !selfMeta) {
     selfMeta = await ensureConversationMeta(convId, 800, opts.force === true);
   }
-  const rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
+  let rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
+  if (!swarm && rootId !== convId) {
+    swarm = findSwarmForConversation(appDataDirs, rootId, opts.force === true);
+    if (swarm?.coordinatorId) rootId = swarm.coordinatorId;
+  }
   const agentIds = /* @__PURE__ */ new Set([rootId, convId]);
   const parentMap = /* @__PURE__ */ new Map([[rootId, null]]);
   const roleMap = /* @__PURE__ */ new Map();
@@ -3559,7 +3756,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
 // src/server/insights.ts
 import { existsSync as existsSync4, mkdirSync, readFileSync as readFileSync4 } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir as homedir4 } from "node:os";
 import { dirname as dirname3, join as join6 } from "node:path";
 
 // src/shared/format.ts
@@ -3620,7 +3817,14 @@ function emptyDayData() {
     toolBusyMs: 0,
     overheadMs: 0,
     idleCarvedMs: 0,
+    wallMs: 0,
     billedSlices: emptyBilledSlices(),
+    skills: /* @__PURE__ */ Object.create(null),
+    skillTokens: /* @__PURE__ */ Object.create(null),
+    tools: /* @__PURE__ */ Object.create(null),
+    toolTokens: /* @__PURE__ */ Object.create(null),
+    cmds: /* @__PURE__ */ Object.create(null),
+    cmdDurationMs: /* @__PURE__ */ Object.create(null),
     models: /* @__PURE__ */ Object.create(null)
   };
 }
@@ -3629,13 +3833,13 @@ function ownNum(rec, key) {
   const v = Number(rec[key]);
   return Number.isFinite(v) ? v : 0;
 }
-function sanitizeNumMap(raw) {
+function sanitizeNumMapStrict(raw) {
+  if (!isPlainObj(raw)) return null;
   const out = /* @__PURE__ */ Object.create(null);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
   for (const [k, v] of Object.entries(raw)) {
     if (isUnsafeObjectKey(k)) continue;
-    const n = Number(v);
-    if (Number.isFinite(n)) out[k] = n;
+    if (!isFiniteNum(v)) return null;
+    out[k] = v;
   }
   return out;
 }
@@ -3706,22 +3910,31 @@ function sanitizeLoadedSession(expectedId, raw) {
   const breakdown = sanitizeBreakdown(raw.breakdown);
   const billedSlices = sanitizeBilledSlices(raw.billedSlices);
   if (!breakdown || !billedSlices) return null;
-  if (!isPlainObj(raw.daily) || !isPlainObj(raw.skills) || !isPlainObj(raw.tools) || !isPlainObj(raw.cmds)) {
+  const skills = sanitizeNumMapStrict(raw.skills);
+  const skillTokens = sanitizeNumMapStrict(raw.skillTokens);
+  const tools = sanitizeNumMapStrict(raw.tools);
+  const toolTokens = sanitizeNumMapStrict(raw.toolTokens);
+  const cmds = sanitizeNumMapStrict(raw.cmds);
+  const cmdDurationMs = sanitizeNumMapStrict(raw.cmdDurationMs);
+  if (!isPlainObj(raw.daily) || !skills || !skillTokens || !tools || !toolTokens || !cmds || !cmdDurationMs) {
     return null;
   }
   const daily = /* @__PURE__ */ Object.create(null);
   for (const [day, d] of Object.entries(raw.daily)) {
-    if (!DATE_KEY_RE.test(day) || !isPlainObj(d)) return null;
-    if (!isFiniteNum(d.billedTokens) || !isFiniteNum(d.inputTokens) || !isFiniteNum(d.cacheReadTokens) || !isFiniteNum(d.outputTokens) || !isFiniteNum(d.turns) || !isFiniteNum(d.userTurns) || !isFiniteNum(d.toolCalls) || !isFiniteNum(d.llmCalls) || !isFiniteNum(d.compactions) || !isFiniteNum(d.activeMs) || !isFiniteNum(d.llmMs) || !isFiniteNum(d.toolBusyMs) || !isFiniteNum(d.overheadMs) || !isFiniteNum(d.idleCarvedMs)) {
+    if (!isValidDateKey(day) || !isPlainObj(d)) return null;
+    if (!isFiniteNum(d.billedTokens) || !isFiniteNum(d.inputTokens) || !isFiniteNum(d.cacheReadTokens) || !isFiniteNum(d.outputTokens) || !isFiniteNum(d.turns) || !isFiniteNum(d.userTurns) || !isFiniteNum(d.toolCalls) || !isFiniteNum(d.llmCalls) || !isFiniteNum(d.compactions) || !isFiniteNum(d.activeMs) || !isFiniteNum(d.llmMs) || !isFiniteNum(d.toolBusyMs) || !isFiniteNum(d.overheadMs) || !isFiniteNum(d.idleCarvedMs) || !isFiniteNum(d.wallMs)) {
       return null;
     }
     const daySlices = sanitizeBilledSlices(d.billedSlices);
-    if (!daySlices) return null;
-    let dayModels;
-    if (d.models !== void 0) {
-      const m = sanitizeModelsMap(d.models);
-      if (!m) return null;
-      dayModels = m;
+    const daySkills = sanitizeNumMapStrict(d.skills);
+    const daySkillTokens = sanitizeNumMapStrict(d.skillTokens);
+    const dayTools = sanitizeNumMapStrict(d.tools);
+    const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
+    const dayCmds = sanitizeNumMapStrict(d.cmds);
+    const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
+    const dayModels = sanitizeModelsMap(d.models);
+    if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels) {
+      return null;
     }
     daily[day] = {
       billedTokens: d.billedTokens,
@@ -3738,26 +3951,26 @@ function sanitizeLoadedSession(expectedId, raw) {
       toolBusyMs: d.toolBusyMs,
       overheadMs: d.overheadMs,
       idleCarvedMs: d.idleCarvedMs,
+      wallMs: d.wallMs,
       billedSlices: daySlices,
-      ...dayModels ? { models: dayModels } : {}
+      skills: daySkills,
+      skillTokens: daySkillTokens,
+      tools: dayTools,
+      toolTokens: dayToolTokens,
+      cmds: dayCmds,
+      cmdDurationMs: dayCmdDurationMs,
+      models: dayModels
     };
   }
-  let hourly;
-  if (raw.hourly !== void 0) {
-    if (!isPlainObj(raw.hourly)) return null;
-    hourly = /* @__PURE__ */ Object.create(null);
-    for (const [hr, h] of Object.entries(raw.hourly)) {
-      if (isUnsafeObjectKey(hr) || !isPlainObj(h)) return null;
-      if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
-      hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
-    }
+  if (!isPlainObj(raw.hourly)) return null;
+  const hourly = /* @__PURE__ */ Object.create(null);
+  for (const [hr, h] of Object.entries(raw.hourly)) {
+    if (isUnsafeObjectKey(hr) || !isPlainObj(h)) return null;
+    if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
+    hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
-  let models;
-  if (raw.models !== void 0) {
-    const m = sanitizeModelsMap(raw.models);
-    if (!m) return null;
-    models = m;
-  }
+  const models = sanitizeModelsMap(raw.models);
+  if (!models) return null;
   return {
     id: raw.id,
     mtime: raw.mtime,
@@ -3790,19 +4003,19 @@ function sanitizeLoadedSession(expectedId, raw) {
     firstSnippet: raw.firstSnippet,
     workspaceRoot: raw.workspaceRoot,
     daily,
-    ...hourly ? { hourly } : {},
-    skills: sanitizeNumMap(raw.skills),
-    skillTokens: sanitizeNumMap(raw.skillTokens),
-    tools: sanitizeNumMap(raw.tools),
-    toolTokens: sanitizeNumMap(raw.toolTokens),
-    cmds: sanitizeNumMap(raw.cmds),
-    cmdDurationMs: sanitizeNumMap(raw.cmdDurationMs),
-    ...models ? { models } : {}
+    hourly,
+    skills,
+    skillTokens,
+    tools,
+    toolTokens,
+    cmds,
+    cmdDurationMs,
+    models
   };
 }
 function cacheFilePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(tmpdir(), "agy-context");
-  return join6(dir, "insights-cache.v4.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
+  return join6(dir, "insights-cache.v5.json");
 }
 function toLocalHourKey(ts) {
   const dateKey = toLocalDateKey(ts);
@@ -3825,7 +4038,7 @@ function loadDiskCacheOnce() {
   try {
     if (!existsSync4(p)) return;
     const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-    if (parsed?.version === 4 && isPlainObj(parsed.sessions)) {
+    if (parsed?.version === 5 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (isUnsafeObjectKey(id)) continue;
         const clean = sanitizeLoadedSession(id, entry);
@@ -3841,6 +4054,7 @@ var diskWriteInFlight = false;
 var diskWritePendingPath = null;
 var backfillTimer = null;
 var backfillGen = 0;
+var backfillPendingRecheck = null;
 function flushDiskCache(targetPath) {
   const p = targetPath || cacheFilePath();
   if (diskWriteInFlight) {
@@ -3851,14 +4065,14 @@ function flushDiskCache(targetPath) {
   diskWritePendingPath = null;
   const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
   try {
-    mkdirSync(dirname3(p), { recursive: true });
+    mkdirSync(dirname3(p), { recursive: true, mode: 448 });
     const sessions = /* @__PURE__ */ Object.create(null);
     const entries = [...indexMap.entries()].sort((a, b) => b[1].updatedAt - a[1].updatedAt).slice(0, MAX_CORPUS_SESSIONS);
     for (const [k, v] of entries) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 4, sessions });
-    void writeFile(tmp, payload, "utf-8").then(() => rename(tmp, p)).catch(() => {
+    const payload = JSON.stringify({ version: 5, sessions });
+    void writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => {
       void unlink(tmp).catch(() => {
       });
     }).finally(() => {
@@ -3922,10 +4136,21 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
   const liveAnsW = Math.max(0, snap.summary.liveAnswerTokens || 0);
   const liveCallW = Math.max(0, snap.summary.liveCallTokens || 0);
   const sessionSlices = emptyBilledSlices();
+  const daySpan = /* @__PURE__ */ new Map();
+  const trackDayTs = (day, ts) => {
+    if (!day || !Number.isFinite(ts) || ts <= 0) return;
+    const prev = daySpan.get(day);
+    if (!prev) daySpan.set(day, { min: ts, max: ts });
+    else {
+      if (ts < prev.min) prev.min = ts;
+      if (ts > prev.max) prev.max = ts;
+    }
+  };
   for (const r of snap.requests) {
     const ts = r.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
     if (!day) continue;
+    trackDayTs(day, ts);
     const cur = getDay(day);
     const reqBilled = r.total + r.outputTokens;
     cur.billedTokens += reqBilled;
@@ -3988,30 +4213,75 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
     const ts = n.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
     if (!day) continue;
+    trackDayTs(day, ts);
+    const d = getDay(day);
     if (n.type === "USER_INPUT") {
-      getDay(day).userTurns += 1;
+      d.userTurns += 1;
     } else if (n.type === "GENERIC") {
-      getDay(day).toolCalls += 1;
+      d.toolCalls += 1;
+      const tok = n.tokens || n.estTokens;
+      const tName = n.tool || "tool";
+      if (!isUnsafeObjectKey(tName)) {
+        d.tools[tName] = ownNum(d.tools, tName) + 1;
+        if (tok > 0) d.toolTokens[tName] = ownNum(d.toolTokens, tName) + tok;
+      }
+      if (n.skill && !isUnsafeObjectKey(n.skill)) {
+        d.skills[n.skill] = ownNum(d.skills, n.skill) + 1;
+        if (tok > 0) d.skillTokens[n.skill] = ownNum(d.skillTokens, n.skill) + tok;
+      }
       const hr = toLocalHourKey(ts);
       if (hr) getHour(hr).toolCalls += 1;
+    }
+  }
+  for (const c of snap.commands) {
+    const ts = c.time || mtime;
+    const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
+    if (!day || !c.program || isUnsafeObjectKey(c.program)) continue;
+    trackDayTs(day, ts);
+    const d = getDay(day);
+    d.cmds[c.program] = ownNum(d.cmds, c.program) + 1;
+    if (c.durationMs > 0) {
+      d.cmdDurationMs[c.program] = ownNum(d.cmdDurationMs, c.program) + c.durationMs;
     }
   }
   for (const cp of snap.checkpoints) {
     const ts = cp.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
-    if (day) getDay(day).compactions += 1;
+    if (day) {
+      trackDayTs(day, ts);
+      getDay(day).compactions += 1;
+    }
   }
-  const activeDayKeys = Object.keys(daily);
+  const activeDayKeys = Object.keys(daily).sort();
   if (activeDayKeys.length === 0) {
     const fallbackDay = toLocalDateKey(mtime);
-    if (fallbackDay) getDay(fallbackDay);
-  } else if (snap.timing.idleCarvedMs > 0) {
-    const idleAlloc = distributeInteger(
-      snap.timing.idleCarvedMs,
-      activeDayKeys.map((dk) => Math.max(1, daily[dk].llmCalls))
-    );
-    for (let i = 0; i < activeDayKeys.length; i++) {
-      daily[activeDayKeys[i]].idleCarvedMs += idleAlloc[i];
+    if (fallbackDay) {
+      const fd = getDay(fallbackDay);
+      fd.wallMs = snap.timing.wallMs;
+      fd.userTurns = snap.counts.turns;
+    }
+  } else {
+    if (snap.timing.idleCarvedMs > 0) {
+      const idleAlloc = distributeInteger(
+        snap.timing.idleCarvedMs,
+        activeDayKeys.map((dk) => Math.max(1, daily[dk].llmCalls))
+      );
+      for (let i = 0; i < activeDayKeys.length; i++) {
+        daily[activeDayKeys[i]].idleCarvedMs += idleAlloc[i];
+      }
+    }
+    if (activeDayKeys.length === 1) {
+      daily[activeDayKeys[0]].wallMs = snap.timing.wallMs;
+    } else {
+      for (const dk of activeDayKeys) {
+        const sp = daySpan.get(dk);
+        const spanWall = sp && sp.max >= sp.min ? sp.max - sp.min : 0;
+        daily[dk].wallMs = Math.max(daily[dk].activeMs, spanWall);
+      }
+    }
+    const totalDayUserTurns = activeDayKeys.reduce((acc, dk) => acc + daily[dk].userTurns, 0);
+    if (totalDayUserTurns === 0 && snap.counts.turns > 0) {
+      daily[activeDayKeys[0]].userTurns = snap.counts.turns;
     }
   }
   const skills = /* @__PURE__ */ Object.create(null);
@@ -4100,7 +4370,20 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
 }
 function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
   loadDiskCacheOnce();
-  if (backfillState.running) return;
+  if (backfillState.running) {
+    if (force) {
+      backfillGen++;
+      backfillPendingRecheck = null;
+      if (backfillTimer) {
+        clearTimeout(backfillTimer);
+        backfillTimer = null;
+      }
+      backfillState.running = false;
+    } else {
+      backfillPendingRecheck = { dirs: [...appDataDirs], force: false };
+      return;
+    }
+  }
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
   const stale = discovered.filter((d) => {
@@ -4144,6 +4427,11 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
       } else {
         backfillState.running = false;
         saveDiskCache();
+        const recheck = backfillPendingRecheck;
+        backfillPendingRecheck = null;
+        if (recheck) {
+          triggerInsightsBackfill(recheck.dirs, recheck.force);
+        }
       }
     } catch {
       if (myGen === backfillGen) backfillState.running = false;
@@ -4370,7 +4658,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const maxStartStr = toLocalDateKey(maxStartDate.getTime());
   let earliestActiveDay = "";
   for (const [day, b] of dayAgg.entries()) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day > todayStr) continue;
+    if (!isValidDateKey(day) || day > todayStr) continue;
     if (b.billedTokens <= 0 && b.sessions.size <= 0) continue;
     if (!earliestActiveDay || day < earliestActiveDay) earliestActiveDay = day;
   }
@@ -4458,6 +4746,9 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     else activeSessions++;
     let sessBilled = 0;
     const sessSlices = emptyBilledSlices();
+    const sessSkillNames = /* @__PURE__ */ new Set();
+    const sessToolNames = /* @__PURE__ */ new Set();
+    const sessCmdNames = /* @__PURE__ */ new Set();
     if (sliceByDay) {
       for (const [day, d] of Object.entries(s.daily)) {
         if (day < from || day > to) continue;
@@ -4473,6 +4764,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         llmMs += d.llmMs;
         overheadMs += d.overheadMs;
         idleCarvedMs += d.idleCarvedMs;
+        wallMs += d.wallMs;
         llmCalls += d.llmCalls;
         compactions += d.compactions;
         for (const key of RING_ORDER) {
@@ -4481,8 +4773,40 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
           sliceTotals[key] += sv;
         }
         mergeModels(d.models);
+        for (const [name, cnt] of Object.entries(d.skills)) {
+          if (isUnsafeObjectKey(name)) continue;
+          const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+          e.count += cnt;
+          if (!sessSkillNames.has(name)) {
+            sessSkillNames.add(name);
+            e.sessions += 1;
+          }
+          e.tokens += ownNum(d.skillTokens, name);
+          skillMap.set(name, e);
+        }
+        for (const [name, cnt] of Object.entries(d.tools)) {
+          if (isUnsafeObjectKey(name)) continue;
+          const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+          e.count += cnt;
+          if (!sessToolNames.has(name)) {
+            sessToolNames.add(name);
+            e.sessions += 1;
+          }
+          e.tokens += ownNum(d.toolTokens, name);
+          toolMap.set(name, e);
+        }
+        for (const [name, cnt] of Object.entries(d.cmds)) {
+          if (isUnsafeObjectKey(name)) continue;
+          const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
+          e.count += cnt;
+          if (!sessCmdNames.has(name)) {
+            sessCmdNames.add(name);
+            e.sessions += 1;
+          }
+          e.durationMs += ownNum(d.cmdDurationMs, name);
+          cmdMap.set(name, e);
+        }
       }
-      wallMs += s.wallMs;
     } else {
       sessBilled = s.billedTokens;
       billedTokens += s.billedTokens;
@@ -4505,6 +4829,33 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         sliceTotals[key] += sv;
       }
       mergeModels(s.models);
+      for (const [name, cnt] of Object.entries(s.skills)) {
+        if (isUnsafeObjectKey(name)) continue;
+        const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+        e.count += cnt;
+        e.sessions += 1;
+        e.tokens += ownNum(s.skillTokens, name);
+        skillMap.set(name, e);
+        sessSkillNames.add(name);
+      }
+      for (const [name, cnt] of Object.entries(s.tools)) {
+        if (isUnsafeObjectKey(name)) continue;
+        const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
+        e.count += cnt;
+        e.sessions += 1;
+        e.tokens += ownNum(s.toolTokens, name);
+        toolMap.set(name, e);
+        sessToolNames.add(name);
+      }
+      for (const [name, cnt] of Object.entries(s.cmds)) {
+        if (isUnsafeObjectKey(name)) continue;
+        const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
+        e.count += cnt;
+        e.sessions += 1;
+        e.durationMs += ownNum(s.cmdDurationMs, name);
+        cmdMap.set(name, e);
+        sessCmdNames.add(name);
+      }
     }
     for (const key of RING_ORDER) {
       const sliceVal = sessSlices[key] || 0;
@@ -4520,30 +4871,6 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     pEntry.tokens += sessBilled;
     if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
-    for (const [name, cnt] of Object.entries(s.skills)) {
-      if (isUnsafeObjectKey(name)) continue;
-      const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
-      e.count += cnt;
-      e.sessions += 1;
-      e.tokens += ownNum(s.skillTokens, name);
-      skillMap.set(name, e);
-    }
-    for (const [name, cnt] of Object.entries(s.tools)) {
-      if (isUnsafeObjectKey(name)) continue;
-      const e = toolMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
-      e.count += cnt;
-      e.sessions += 1;
-      e.tokens += ownNum(s.toolTokens, name);
-      toolMap.set(name, e);
-    }
-    for (const [name, cnt] of Object.entries(s.cmds)) {
-      if (isUnsafeObjectKey(name)) continue;
-      const e = cmdMap.get(name) || { name, count: 0, sessions: 0, durationMs: 0 };
-      e.count += cnt;
-      e.sessions += 1;
-      e.durationMs += ownNum(s.cmdDurationMs, name);
-      cmdMap.set(name, e);
-    }
     sessions.push({
       id: s.id,
       title,
@@ -4573,9 +4900,9 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
       days: Object.keys(s.daily),
-      skillNames: Object.keys(s.skills),
-      toolNames: Object.keys(s.tools),
-      cmdNames: Object.keys(s.cmds)
+      skillNames: [...sessSkillNames],
+      toolNames: [...sessToolNames],
+      cmdNames: [...sessCmdNames]
     });
   }
   sessions.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -4834,7 +5161,8 @@ app.api(
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ""}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
     const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(",")}` : "";
-    const etag = `${snap.etag}|${title}|${running ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const rawEtag = `${snap.etag}|${title}|${running ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const etag = createHash2("sha256").update(rawEtag).digest("hex").slice(0, 32);
     if (!forceRefresh && data.etag && data.etag === etag) {
       return {
         conversationId: conv,

@@ -99,8 +99,13 @@ export function OverviewResourcesCard(props: {
 
   const activeCommands = useMemo(() => {
     const list = snap.commands.filter((cmd) => cmd.inActiveWindow);
-    const failed = list.filter((cmd) => cmd.status === 'failed');
-    return { total: list.length, failedCount: failed.length, failed, recent: [...list].reverse().slice(0, 6) };
+    const recent = [...list].reverse();
+    const failed = recent.filter((cmd) => cmd.status === 'failed');
+    const visible =
+      failed.length > 0
+        ? [...failed.slice(0, 3), ...recent.filter((cmd) => cmd.status !== 'failed').slice(0, 2)].slice(0, 5)
+        : recent.slice(0, 5);
+    return { total: list.length, failedCount: failed.length, visible };
   }, [snap.commands]);
 
   return (
@@ -240,15 +245,17 @@ export function OverviewResourcesCard(props: {
             <details className="ci-sub-details">
               <summary>
                 <span>Subagents (全会话 · {snap.subagents.length})</span>
-                <span
+                <button
+                  type="button"
                   className="ci-link-btn"
                   onClick={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
                     onOpenFleet();
                   }}
                 >
                   多代理拓扑 →
-                </span>
+                </button>
               </summary>
               <div className="ci-res-list">
                 {snap.subagents.map((sub) => (
@@ -283,13 +290,12 @@ export function OverviewResourcesCard(props: {
                   命令执行 ({activeCommands.total}
                   {activeCommands.failedCount > 0 ? ` · ${activeCommands.failedCount} 失败` : ''})
                 </span>
-                <span className="ci-card-sub">状态 / 耗时 / 归因</span>
+                <span className="ci-card-sub">
+                  {activeCommands.failedCount > 0 ? '失败优先 · 状态 / 耗时' : '状态 / 耗时 / 归因'}
+                </span>
               </summary>
               <div className="ci-res-list">
-                {(activeCommands.failed.length > 0
-                  ? activeCommands.failed.slice(0, 3)
-                  : activeCommands.recent.slice(0, 5)
-                ).map((cmd, idx) => (
+                {activeCommands.visible.map((cmd, idx) => (
                   <button
                     key={`${cmd.seq}-${idx}`}
                     type="button"
