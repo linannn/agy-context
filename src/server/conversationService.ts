@@ -288,20 +288,24 @@ export function isKnownTopLevelConversation(id: string): boolean {
 
 const CHILD_LIST_TTL_MS = 4_000;
 const childListCache = new Map<string, { fetchedAt: number; items: ConvMeta[] }>();
-const inFlightChildList = new Map<string, Promise<ConvMeta[]>>();
+const inFlightChildList = new Map<string, Promise<{ items: ConvMeta[]; failed: boolean }>>();
 
-export function listChildConversations(parentId: string, force = false): Promise<ConvMeta[]> {
-  if (!parentId || !ID_RE.test(parentId)) return Promise.resolve([]);
+export function listChildConversationsDetailed(
+  parentId: string,
+  force = false,
+): Promise<{ items: ConvMeta[]; failed: boolean }> {
+  if (!parentId || !ID_RE.test(parentId)) return Promise.resolve({ items: [], failed: false });
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS) return Promise.resolve({ items: [], failed: false });
   const now = Date.now();
   const cached = childListCache.get(parentId);
   if (!force && cached && now - cached.fetchedAt < CHILD_LIST_TTL_MS) {
-    return Promise.resolve(cached.items);
+    return Promise.resolve({ items: cached.items, failed: false });
   }
   const pending = inFlightChildList.get(parentId);
   if (pending && !force) return pending;
 
-  let req!: Promise<ConvMeta[]>;
-  req = (async (): Promise<ConvMeta[]> => {
+  let req!: Promise<{ items: ConvMeta[]; failed: boolean }>;
+  req = (async (): Promise<{ items: ConvMeta[]; failed: boolean }> => {
     let pageToken = '';
     const seenTokens = new Set<string>();
     const out: ConvMeta[] = [];
@@ -341,7 +345,7 @@ export function listChildConversations(parentId: string, force = false): Promise
 
     if (failed) {
       // Do not poison cache with partial/empty list on transient RPC error/timeout
-      return cached?.items || out;
+      return { items: cached?.items || out, failed: true };
     }
     if (inFlightChildList.get(parentId) === req) {
       childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
@@ -350,12 +354,17 @@ export function listChildConversations(parentId: string, force = false): Promise
         if (first !== undefined) childListCache.delete(first);
       }
     }
-    return out;
+    return { items: out, failed: false };
   })().finally(() => {
     if (inFlightChildList.get(parentId) === req) inFlightChildList.delete(parentId);
   });
   inFlightChildList.set(parentId, req);
   return req;
+}
+
+export async function listChildConversations(parentId: string, force = false): Promise<ConvMeta[]> {
+  const res = await listChildConversationsDetailed(parentId, force);
+  return res.items;
 }
 
 export function getCachedConvMeta(convId: string, force = false): ConvMeta | null {

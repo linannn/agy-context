@@ -128,35 +128,40 @@ html, body, #root {
   min-width: 0;
   display: inline-flex;
   align-items: center;
+  background: var(--ci-field);
+  border: 1px solid var(--ci-border);
   border-radius: var(--r-md);
-  transition: background-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .ci-title-select-wrap:hover {
   background: var(--ci-hover);
+  border-color: color-mix(in srgb, var(--ci-fg) 22%, transparent);
+}
+.ci-title-select-wrap:focus-within {
+  border-color: color-mix(in srgb, var(--ci-primary) 65%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ci-primary) 18%, transparent);
 }
 .ci-title-select {
   appearance: none;
   -webkit-appearance: none;
   width: 100%;
   min-width: 0;
+  height: 28px;
   margin: 0;
-  padding: 2px 22px 2px 4px;
+  padding: 0 26px 0 8px;
   border: 0;
   border-radius: var(--r-md);
   background: transparent;
   color: var(--ci-fg);
   font-family: var(--ci-font);
-  font-size: var(--text-base);
+  font-size: var(--text-sm);
   font-weight: 600;
-  line-height: 22px;
+  line-height: 28px;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
   cursor: pointer;
   outline: none;
-}
-.ci-title-select:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ci-primary) 55%, transparent);
 }
 .ci-title-select option,
 .ci-title-select optgroup {
@@ -165,13 +170,17 @@ html, body, #root {
 }
 .ci-title-caret {
   position: absolute;
-  right: 5px;
+  right: 7px;
   pointer-events: none;
   fill: none;
   stroke: var(--ci-fg-muted);
-  stroke-width: 1.7;
+  stroke-width: 1.65;
   stroke-linecap: round;
   stroke-linejoin: round;
+  transition: stroke 0.14s ease;
+}
+.ci-title-select-wrap:hover .ci-title-caret {
+  stroke: var(--ci-fg);
 }
 
 .ci-icon-btn {
@@ -251,11 +260,16 @@ html, body, #root {
 }
 .ci-badge-quota {
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  min-width: 0;
   font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--ci-success) 12%, transparent);
   color: var(--ci-fg-2);
+}
+.ci-badge-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ci-badge-quota:hover {
   background: color-mix(in srgb, var(--ci-success) 18%, transparent);

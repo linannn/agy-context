@@ -24,6 +24,8 @@ export function InsightsView(props: {
   usage?: UsageSnapshot | null;
   usageLoading?: boolean;
   usageSyncing?: boolean;
+  selectedQuotaIds?: readonly string[];
+  onChangeSelectedQuotaIds?: (next: string[]) => void;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
   onRefresh: () => void;
@@ -31,7 +33,22 @@ export function InsightsView(props: {
   onInspectSession: (convId: string) => void;
   onToast: (msg: string) => void;
 }) {
-  const { data, loading, error, usage = null, usageLoading = false, usageSyncing = false, preset, onPresetChange, onRefresh, locale, onInspectSession, onToast } = props;
+  const {
+    data,
+    loading,
+    error,
+    usage = null,
+    usageLoading = false,
+    usageSyncing = false,
+    selectedQuotaIds = [],
+    onChangeSelectedQuotaIds = () => {},
+    preset,
+    onPresetChange,
+    onRefresh,
+    locale,
+    onInspectSession,
+    onToast,
+  } = props;
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [chartTab, setChartTab] = useState<'trend' | 'heatmap'>('trend');
@@ -217,7 +234,14 @@ export function InsightsView(props: {
       </div>
 
       {/* Optional Account Quota Card (renders silently only when agy usage CLI data is available) */}
-      <UsageQuotaCard usage={usage} loading={usageLoading} syncing={usageSyncing} locale={locale} />
+      <UsageQuotaCard
+        usage={usage}
+        loading={usageLoading}
+        syncing={usageSyncing}
+        selectedBucketIds={selectedQuotaIds}
+        onChangeSelectedBucketIds={onChangeSelectedQuotaIds}
+        locale={locale}
+      />
 
       {/* Band 1: Left-aligned 6 KPIs | Merged Dual-Axis Trend & 8-Week Heatmap Card */}
       <div className="lc-ov-first">

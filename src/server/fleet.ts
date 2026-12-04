@@ -14,7 +14,7 @@ import {
   getAllCachedConvMeta,
   getCachedConvMeta,
   ID_RE,
-  listChildConversations,
+  listChildConversationsDetailed,
   peekCachedConvMeta,
 } from './conversationService.ts';
 import {
@@ -67,8 +67,25 @@ interface DiscoveredSwarm extends SwarmDirRef {
   membersFile: SwarmMembersFile;
 }
 
-const swarmScanCache = new Map<string, { scannedAt: number; byConv: Map<string, SwarmDirRef> }>();
+const swarmScanCache = new Map<
+  string,
+  { scannedAt: number; brainMtimeSig: string; byConv: Map<string, SwarmDirRef> }
+>();
 const SWARM_SCAN_TTL_MS = 5000;
+const SESSION_SWARM_SCAN_TTL_MS = 45_000;
+
+function brainDirsMtimeSig(appDataDirs: readonly string[]): string {
+  const parts: string[] = [];
+  for (const appData of appDataDirs) {
+    try {
+      const st = statSync(join(appData, 'brain'));
+      parts.push(`${appData}:${st.mtimeMs}`);
+    } catch {
+      parts.push(`${appData}:0`);
+    }
+  }
+  return parts.join('|');
+}
 
 function readJsonSafe<T>(path: string): T | null {
   try {
@@ -83,6 +100,7 @@ function findSwarmForConversation(
   appDataDirs: readonly string[],
   convId: string,
   force = false,
+  scanTtlMs = SWARM_SCAN_TTL_MS,
 ): DiscoveredSwarm | null {
   if (!convId || !ID_RE.test(convId)) return null;
 
@@ -95,11 +113,12 @@ function findSwarmForConversation(
     }
   }
 
-  // Worker path: cache directory index per appDataDirs key, always re-read members.json fresh on hit
+  // Worker path: cache directory index per appDataDirs key; rescan only on TTL expiry or brain dir mtime change
   const dirKey = appDataDirs.join('|');
   const now = Date.now();
+  const mtimeSig = brainDirsMtimeSig(appDataDirs);
   let bucket = swarmScanCache.get(dirKey);
-  if (force || !bucket || now - bucket.scannedAt > SWARM_SCAN_TTL_MS) {
+  if (force || !bucket || bucket.brainMtimeSig !== mtimeSig || now - bucket.scannedAt > scanTtlMs) {
     const byConv = new Map<string, SwarmDirRef>();
     for (const appData of appDataDirs) {
       const brainDir = join(appData, 'brain');
@@ -125,7 +144,7 @@ function findSwarmForConversation(
         }
       }
     }
-    bucket = { scannedAt: now, byConv };
+    bucket = { scannedAt: now, brainMtimeSig: mtimeSig, byConv };
     swarmScanCache.set(dirKey, bucket);
     if (swarmScanCache.size > 16) {
       const oldest = swarmScanCache.keys().next().value;
@@ -138,6 +157,14 @@ function findSwarmForConversation(
   const freshMembers = readJsonSafe<SwarmMembersFile>(join(ref.swarmDir, 'members.json'));
   if (!freshMembers?.members) return null;
   return { ...ref, membersFile: freshMembers };
+}
+
+export function hasSwarmForConversation(
+  appDataDirs: readonly string[],
+  convId: string,
+  force = false,
+): boolean {
+  return Boolean(findSwarmForConversation(appDataDirs, convId, force, SESSION_SWARM_SCAN_TTL_MS));
 }
 
 function locateAppData(appDataDirs: readonly string[], convId: string): string | null {
@@ -311,10 +338,15 @@ export async function buildFleetSnapshot(
   }
 
   // Pull ConversationService children of rootId (and convId if different)
-  const [rootChildren, convChildren] = await Promise.all([
-    listChildConversations(rootId, opts.force === true),
-    convId !== rootId ? listChildConversations(convId, opts.force === true) : Promise.resolve([]),
+  const [rootChildrenRes, convChildrenRes] = await Promise.all([
+    listChildConversationsDetailed(rootId, opts.force === true),
+    convId !== rootId
+      ? listChildConversationsDetailed(convId, opts.force === true)
+      : Promise.resolve({ items: [], failed: false }),
   ]);
+  const childRpcFailed = rootChildrenRes.failed || convChildrenRes.failed;
+  const rootChildren = rootChildrenRes.items;
+  const convChildren = convChildrenRes.items;
   for (const child of rootChildren) {
     agentIds.add(child.id);
     if (!parentMap.has(child.id)) {
@@ -466,6 +498,11 @@ export async function buildFleetSnapshot(
       }
       const descText = fullPrompt || target?.duty || '';
 
+      const delegationStatus =
+        sub.status === 'ERROR' && target?.status !== 'running'
+          ? 'failed'
+          : target?.status || sub.status;
+
       events.push({
         id: `del-${agent.id}-${sub.stepIndex}`,
         seq: evtSeq++,
@@ -477,7 +514,7 @@ export async function buildFleetSnapshot(
         toName,
         preview: oneLine(descText || `委派任务给 ${sub.role}`, 180),
         text: descText || `委派 ${sub.role} (${sub.typeName || 'subagent'}, model: ${sub.model})`,
-        status: target?.status || sub.status,
+        status: delegationStatus,
         convId: agent.id,
         stepIndex: sub.stepIndex,
       });
@@ -485,7 +522,7 @@ export async function buildFleetSnapshot(
       const taskStatus: FleetTask['status'] =
         target?.status === 'running'
           ? 'in_progress'
-          : target?.status === 'failed' || target?.status === 'killed' || (!target && sub.status === 'ERROR')
+          : target?.status === 'failed' || target?.status === 'killed' || sub.status === 'ERROR'
             ? 'failed'
             : target?.hasTranscript
               ? 'done'
@@ -593,6 +630,7 @@ export async function buildFleetSnapshot(
             const firstTarget = mentionMatches
               .map((m) => agentByName.get(m.toLowerCase()))
               .find(Boolean);
+            const isAllMention = mentionMatches.some((m) => m.toLowerCase() === 'all');
             const tMs = row.time ? Date.parse(row.time) : 0;
             events.push({
               id: `board-${row.seq ?? evtSeq}`,
@@ -601,8 +639,8 @@ export async function buildFleetSnapshot(
               kind: 'board',
               fromId: fromAgent?.id || fromName,
               fromName: fromAgent?.name || fromName,
-              toId: firstTarget?.id || rootId,
-              toName: firstTarget?.name || (mentionMatches.includes('all') ? '@all' : 'Board'),
+              toId: firstTarget?.id || (isAllMention ? '__all__' : '__board__'),
+              toName: firstTarget?.name || (isAllMention ? '@all' : 'Board'),
               preview: oneLine(text, 160),
               text,
               mentions: mentionMatches,
@@ -673,16 +711,18 @@ export async function buildFleetSnapshot(
       messages: events.length,
     },
   };
-  fleetSnapCache.set(cacheKey, {
-    fingerprint,
-    builtAt: Date.now(),
-    agentIds: orderedIds,
-    swarmDir: swarm?.swarmDir,
-    snapshot,
-  });
-  if (fleetSnapCache.size > 24) {
-    const first = fleetSnapCache.keys().next().value;
-    if (first !== undefined) fleetSnapCache.delete(first);
+  if (!childRpcFailed) {
+    fleetSnapCache.set(cacheKey, {
+      fingerprint,
+      builtAt: Date.now(),
+      agentIds: orderedIds,
+      swarmDir: swarm?.swarmDir,
+      snapshot,
+    });
+    if (fleetSnapCache.size > 24) {
+      const first = fleetSnapCache.keys().next().value;
+      if (first !== undefined) fleetSnapCache.delete(first);
+    }
   }
   return snapshot;
 }

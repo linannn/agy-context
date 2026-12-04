@@ -239,9 +239,22 @@ const RAW_TEXT_ARG_KEYS = new Set([
 ]);
 
 export function normalizeArgs(rawArgs: unknown): Record<string, unknown> {
-  if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return Object.create(null) as Record<string, unknown>;
+  let obj: unknown = rawArgs;
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        obj = null;
+      }
+    } else {
+      obj = null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return Object.create(null) as Record<string, unknown>;
   const out = Object.create(null) as Record<string, unknown>;
-  for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
     if (isUnsafeObjectKey(k)) continue;
     if (typeof v === 'string') {
       if (!RAW_TEXT_ARG_KEYS.has(k)) {

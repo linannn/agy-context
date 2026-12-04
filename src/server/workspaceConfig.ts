@@ -381,7 +381,7 @@ export function getLocalConfigRef(workspaceRoots: readonly string[] = [], force 
   const globalRulesDir = join(home, '.gemini', 'config', 'rules');
   try {
     for (const name of readdirSync(globalRulesDir)) {
-      if (!name.endsWith('.md')) continue;
+      if (!name.toLowerCase().endsWith('.md')) continue;
       const info = readStatEst(join(globalRulesDir, name), 'global', geminiReal, name);
       if (info) ruleFiles.push(info);
     }
@@ -404,7 +404,7 @@ export function getLocalConfigRef(workspaceRoots: readonly string[] = [], force 
       const rDir = join(pDir, 'rules');
       try {
         for (const name of readdirSync(rDir)) {
-          if (!name.endsWith('.md')) continue;
+          if (!name.toLowerCase().endsWith('.md')) continue;
           const info = readStatEst(join(rDir, name), 'plugin', pDirReal, `${dir}/rules/${name}`);
           if (info) ruleFiles.push(info);
         }
@@ -427,7 +427,7 @@ export function getLocalConfigRef(workspaceRoots: readonly string[] = [], force 
     for (const sub of [join(ws, '.agent', 'rules'), join(ws, '.gemini', 'rules')]) {
       try {
         for (const name of readdirSync(sub)) {
-          if (!name.endsWith('.md')) continue;
+          if (!name.toLowerCase().endsWith('.md')) continue;
           const info = readStatEst(join(sub, name), 'workspace', wsReal, `${wsName}/${name}`);
           if (info) ruleFiles.push(info);
         }

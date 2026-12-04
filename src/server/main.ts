@@ -9,9 +9,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import type { InsightsPreset, RecentConversationItem } from '../shared/types.ts';
-import { computeStepDelta } from '../shared/assemble.ts';
 import {
   ensureConversationList,
+  ensureConversationMeta,
   findAppDataDirs,
   getCachedConvMeta,
   ID_RE,
@@ -21,7 +21,7 @@ import {
   peekCachedConvMeta,
   refreshConversationList,
 } from './conversationService.ts';
-import { buildFleetSnapshot } from './fleet.ts';
+import { buildFleetSnapshot, hasSwarmForConversation } from './fleet.ts';
 import { buildInsightsSnapshot, syncSessionIntoInsights, triggerInsightsBackfill } from './insights.ts';
 import { getUsageSnapshot, warmUsageCache } from './usage.ts';
 import {
@@ -185,7 +185,7 @@ app.api(
 
 app.api(
   '/api/session',
-  (data: Record<string, unknown>) => {
+  async (data: Record<string, unknown>) => {
     const conv = String(data.conversationId || app.config.conversationId || '').trim();
     const appDataDirs = findAppDataDirs();
 
@@ -207,7 +207,9 @@ app.api(
     }
 
     const forceRefresh = data.refresh === '1' || data.refresh === 'true';
-    const meta = getCachedConvMeta(conv);
+    const meta = forceRefresh
+      ? await ensureConversationMeta(conv, 800, true)
+      : getCachedConvMeta(conv, false);
     const snap = analyzeConversation(appData, conv, {
       running: meta?.runState === 'RUN_STATE_RUNNING',
       project: meta?.projectId || undefined,
@@ -248,6 +250,9 @@ app.api(
       title = subagentRole ? `子代理 · ${subagentRole}` : `子代理 · ${conv.slice(0, 8)}`;
     }
     const running = meta?.runState === 'RUN_STATE_RUNNING';
+    const hasFleet = Boolean(
+      snap.summary.hasFleet || parentConversationId || hasSwarmForConversation(appDataDirs, conv, false),
+    );
     const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
     const proj = resolveProjectDisplay(
       meta?.projectId || snap.summary.project,
@@ -260,7 +265,7 @@ app.api(
     const cfgTag = cfgRef
       ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(',')}`
       : '';
-    const rawEtag = `${snap.etag}|${title}|${running ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const rawEtag = `${snap.etag}|${title}|${running ? '1' : '0'}|${hasFleet ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
     const etag = createHash('sha256').update(rawEtag).digest('hex').slice(0, 32);
     if (!forceRefresh && data.etag && data.etag === etag) {
       return {
@@ -280,6 +285,7 @@ app.api(
       summary: {
         ...snap.summary,
         running,
+        hasFleet,
         project: proj.id !== '__unlinked__' ? proj.name : undefined,
         projectId,
         ...(parentConversationId ? { parentConversationId } : {}),
@@ -331,33 +337,6 @@ app.api(
     const detail = loadRuleDetail(rulePath, workspaceRoots);
     if (!detail) return jsonError(404, 'Rule file not found or not allowed');
     return detail;
-  },
-  'GET',
-);
-
-app.api(
-  '/api/session/delta',
-  (data: Record<string, unknown>) => {
-    const conv = String(data.conversationId || app.config.conversationId || '').trim();
-    if (!conv || !ID_RE.test(conv)) return jsonError(400, 'Invalid conversationId');
-    const appDataDirs = findAppDataDirs();
-    const appData = locateConversationAppData(appDataDirs, conv);
-    if (!appData) return jsonError(404, 'Conversation transcript not found');
-    const snap = analyzeConversation(appData, conv);
-    if (!snap) return jsonError(404, 'Snapshot unavailable');
-
-    const parseOptSeq = (raw: unknown): number | null | undefined => {
-      if (raw === undefined || raw === null || raw === '') return null;
-      if (typeof raw === 'number') return Number.isInteger(raw) && raw >= 0 ? raw : undefined;
-      if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) return Number(raw.trim());
-      return undefined;
-    };
-    const seq = parseOptSeq(data.seq);
-    const baseSeq = parseOptSeq(data.baseSeq);
-    if (seq === undefined || baseSeq === undefined) {
-      return jsonError(400, 'Invalid seq or baseSeq');
-    }
-    return computeStepDelta(snap.nodes, snap.requests, snap.current, seq, baseSeq);
   },
   'GET',
 );

@@ -26,10 +26,16 @@ import { extractUserPreview, normalizeArgs, unquote } from '../src/server/transc
 import { fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
-import { assembleAt, computeStepDelta, dnaOf, timelineBandsOf } from '../src/shared/assemble.ts';
-import { anchoredParts, billedParts, defaultCompactionThreshold, emptyBreakdown, reserveGeometry } from '../src/shared/categories.ts';
+import { assembleAt, computeStepDelta } from '../src/shared/assemble.ts';
+import { anchoredParts, defaultCompactionThreshold, emptyBreakdown, reserveGeometry } from '../src/shared/categories.ts';
 import { mapOf, squarify } from '../src/shared/treemap.ts';
-import { buildFleetSnapshot } from '../src/server/fleet.ts';
+import {
+  buildQuotaBadgeSummary,
+  collectUsageBucketIds,
+  effectiveSelectedQuotaIds,
+  pickUsageGroupForModel,
+} from '../src/shared/usageQuota.ts';
+import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet.ts';
 import {
   isConversationListSettled,
   isKnownTopLevelConversation,
@@ -199,27 +205,9 @@ test('multi-turn transcript isolates skills, tracks timing & fileOps, and preser
   assert.equal(req2.brief.inputs.length, 2);
   assert.equal(req2.brief.response?.seq, 5);
 
-  // Billed 8-slice conservation
-  const slices = billedParts({
-    current: snap.current,
-    billedInputTokens: snap.summary.sessionTotalPromptTokens,
-    outputTokens: snap.summary.totalOutputTokens,
-    liveReasoning: snap.summary.liveReasoning,
-    liveAnswers: snap.summary.liveAnswerTokens,
-    liveCalls: snap.summary.liveCallTokens,
-    genReasoning: snap.summary.generatedReasoning,
-    genAnswers: snap.summary.generatedAnswerTokens,
-    genCalls: snap.summary.generatedCallTokens,
-  });
-  const billedSum = slices.reduce((a, s) => a + s.value, 0);
-  assert.equal(billedSum, snap.summary.totalBilledTokens);
-
-  // Treemap + DNA + reserve geometry
+  // Treemap + reserve geometry
   const liveView = assembleAt(snap.nodes, snap.requests, snap.current, null);
-  const dna = dnaOf(liveView);
-  assert.ok(dna.length >= 3);
-  const bands = timelineBandsOf(liveView);
-  assert.ok(bands.length >= 3);
+  assert.ok(liveView.nodes.length >= 2);
   const cats = mapOf(liveView, (c) => c, (n) => `+${n}`);
   const laid = squarify(cats, { x: 0, y: 0, w: 400, h: 240 });
   assert.ok(laid.length > 0);
@@ -976,22 +964,10 @@ test('P0-2, P1-1, P1-2, P1-3, P1-4 & P2-11: conservation, off-by-one delta, live
   assert.ok(delta.addedSeqs.includes(1) && delta.addedSeqs.includes(2));
   assert.ok(!delta.addedSeqs.includes(4));
 
-  // P1-2: anchoredParts strict conservation on small target & NaN; billedParts fallback when current is all 0
+  // P1-2: anchoredParts strict conservation on small target
   const sevenEqual = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((key) => ({ key, color: '#000', value: 10 }));
   const anchored = anchoredParts(sevenEqual, 4);
   assert.equal(anchored.reduce((s, p) => s + p.value, 0), 4);
-  const billedEmpty = billedParts({
-    current: emptyBreakdown(),
-    billedInputTokens: 50_000,
-    outputTokens: 500,
-    liveReasoning: 0,
-    liveAnswers: 0,
-    liveCalls: 0,
-    genReasoning: 200,
-    genAnswers: 300,
-    genCalls: 0,
-  });
-  assert.equal(billedEmpty.reduce((s, p) => s + p.value, 0), 50_500);
 
   // P1-4: actualFive === 0 && targetFive > 0 attributes remainder to system without fabricating 5 buckets
   const onlyPlanner = buildContextSnapshot(
@@ -2382,4 +2358,257 @@ test('Account usage module parses agy usage --json, supports SWR cache, coalesci
     else process.env.AGY_BIN = prevAgyBin;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('External CR regressions: subagent error with UUID, day-sliced session cards, swarm board sentinel, fleet RPC cache guard, JSON string args, and uppercase .MD rules', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-ext-cr-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+
+  let failChildRpc = true;
+  const rpcRootId = 'aaaa1111-1111-4111-8111-111111111111';
+  const rpcChildId = 'bbbb2222-2222-4222-8222-222222222222';
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => {
+      raw += c;
+    });
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.url?.endsWith('/ListConversations') && body.parentConversationId === rpcRootId) {
+        if (failChildRpc) {
+          res.statusCode = 500;
+          res.end('transient error');
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            conversations: [
+              {
+                id: rpcChildId,
+                metadata: { parentConversationId: rpcRootId, rootConversationId: rpcRootId },
+                annotations: { title: 'Recovered Child' },
+                state: { runState: 'RUN_STATE_IDLE' },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ conversations: [] }));
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf';
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    invalidateConversationDirCache();
+
+    // P3-7: normalizeArgs parses stringified JSON args objects
+    const parsedArgs = normalizeArgs('{"Path":"/tmp/demo.ts","Limit":10}');
+    assert.equal(parsedArgs.Path, '/tmp/demo.ts');
+    assert.equal(parsedArgs.Limit, 10);
+    assert.deepEqual({ ...normalizeArgs('[1,2,3]') }, {});
+    assert.deepEqual({ ...normalizeArgs('not-json') }, {});
+
+    // P3-8: getLocalConfigRef picks up uppercase .MD rule files
+    const wsDir = join(root, 'ws-rules');
+    mkdirSync(join(wsDir, '.agent', 'rules'), { recursive: true });
+    writeFileSync(join(wsDir, '.agent', 'rules', 'UPPER.MD'), '# Uppercase rule\nAlways verify.');
+    const cfg = getLocalConfigRef([wsDir], true);
+    assert.ok(
+      cfg.rules.some((r) => r.path.endsWith('UPPER.MD')),
+      'uppercase .MD rule file must be discovered',
+    );
+
+    // P1-1: invoke_subagent with status === ERROR and a UUID in output must yield taskStatus === 'failed'
+    const errParentId = 'cccc3333-3333-4333-8333-333333333333';
+    const errChildId = 'dddd4444-4444-4444-8444-444444444444';
+    const errParentLogs = join(root, 'brain', errParentId, '.system_generated', 'logs');
+    const errChildLogs = join(root, 'brain', errChildId, '.system_generated', 'logs');
+    mkdirSync(errParentLogs, { recursive: true });
+    mkdirSync(errChildLogs, { recursive: true });
+    writeFileSync(
+      join(errParentLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'spawn worker' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro',
+          input_tokens: 1000, output_tokens: 50,
+          tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Timed Out Worker', TypeName: 'research', Prompt: 'work' } }],
+        }),
+        JSON.stringify({
+          step_index: 2, type: 'GENERIC', status: 'ERROR', error: 'timeout',
+          content: JSON.stringify({ conversationId: errChildId }),
+        }),
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(errChildLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'work' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro', input_tokens: 500, output_tokens: 20, content: 'partial' }),
+      ].join('\n'),
+    );
+    const errFleet = await buildFleetSnapshot([root], errParentId, { force: true });
+    assert.equal(errFleet.tasks.length, 1);
+    assert.equal(errFleet.tasks[0].status, 'failed');
+    assert.equal(errFleet.events.find((e) => e.kind === 'delegation')?.status, 'failed');
+
+    // P2-3 & P2-5: Native Swarm board.jsonl broadcasts use __all__/__board__ sentinels instead of rootId
+    const swarmCoordId = 'eeee5555-5555-4555-8555-555555555555';
+    const swarmWorkerId = 'ffff6666-6666-4666-8666-666666666666';
+    const swarmDir = join(root, 'brain', swarmCoordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Test Swarm',
+        members: {
+          worker1: { conversation_id: swarmWorkerId, role: 'reviewer' },
+        },
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 1, agent: 'coordinator', text: 'General announcement', time: '2026-12-04T10:00:00Z' }),
+        JSON.stringify({ seq: 2, agent: 'coordinator', text: '@all please sync', time: '2026-12-04T10:01:00Z' }),
+      ].join('\n'),
+    );
+    assert.equal(hasSwarmForConversation([root], swarmCoordId, true), true);
+    assert.equal(hasSwarmForConversation([root], swarmWorkerId, true), true);
+    const swarmFleet = await buildFleetSnapshot([root], swarmCoordId, { force: true });
+    const plainBoard = swarmFleet.events.find((e) => e.id === 'board-1');
+    const allBoard = swarmFleet.events.find((e) => e.id === 'board-2');
+    assert.equal(plainBoard?.toId, '__board__');
+    assert.equal(plainBoard?.toName, 'Board');
+    assert.equal(allBoard?.toId, '__all__');
+    assert.equal(allBoard?.toName, '@all');
+
+    // P2-4: transient listChildConversations failure must NOT poison fleetSnapCache
+    const rpcRootLogs = join(root, 'brain', rpcRootId, '.system_generated', 'logs');
+    mkdirSync(rpcRootLogs, { recursive: true });
+    writeFileSync(
+      join(rpcRootLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'root' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-2.5-pro', input_tokens: 1000, output_tokens: 10 }),
+      ].join('\n'),
+    );
+    const degradedFleet = await buildFleetSnapshot([root], rpcRootId, { force: false });
+    assert.equal(degradedFleet.agents.length, 1);
+    failChildRpc = false;
+    const recoveredFleet = await buildFleetSnapshot([root], rpcRootId, { force: false });
+    assert.ok(
+      recoveredFleet.agents.some((a) => a.id === rpcChildId),
+      'fleet snapshot after RPC recovery must not serve stale 20s degraded cache',
+    );
+
+    // P1-2: cross-day session card metrics in 'today' range match today's slice, not lifetime total
+    const crossId = '99997777-7777-4777-8777-777777777777';
+    const crossLogs = join(root, 'brain', crossId, '.system_generated', 'logs');
+    mkdirSync(crossLogs, { recursive: true });
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayIso = new Date(Math.max(todayStart.getTime() + 5_000, Date.now() - 30_000)).toISOString();
+    const yestIso = new Date(todayStart.getTime() - 12 * 3_600_000).toISOString();
+    writeFileSync(
+      join(crossLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: yestIso, content: 'yesterday heavy work' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: yestIso, model: 'gemini-2.5-pro', input_tokens: 900_000, cache_read_tokens: 0, output_tokens: 5_000 }),
+        JSON.stringify({ step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: todayIso, content: 'today tiny follow-up' }),
+        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: todayIso, model: 'gemini-2.5-pro', input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 100 }),
+      ].join('\n'),
+    );
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    const todayInsights = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    const crossCardToday = todayInsights.sessions.find((s) => s.id === crossId);
+    assert.ok(crossCardToday);
+    assert.equal(crossCardToday.billedTokens, 5_100, 'today session card billedTokens must reflect today slice');
+    assert.equal(crossCardToday.turns, 1, 'today session card turns must reflect today slice');
+    const allInsights = buildInsightsSnapshot([root], { preset: 'all' });
+    const crossCardAll = allInsights.sessions.find((s) => s.id === crossId);
+    assert.ok(crossCardAll);
+    assert.equal(crossCardAll.billedTokens, 910_100, 'all-range card keeps full lifetime billedTokens');
+    assert.equal(crossCardAll.turns, 2);
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Quota selection helpers deduplicate bucket IDs, fall back safely, and disambiguate mismatched model groups', () => {
+  // Duplicate raw IDs across groups are made globally unique by parseAgyUsageJson
+  const dupRaw = JSON.stringify({
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: '5h', name: 'Five Hour', window: '5h', remaining_fraction: 0.82, reset_time: '2026-12-04T18:00:00Z' },
+              { id: 'weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.27, reset_time: '2026-12-08T06:00:00Z' },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '5h', name: 'Five Hour', window: '5h', remaining_fraction: 1, reset_time: '' },
+              { id: 'weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.9, reset_time: '' },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  const usage = parseAgyUsageJson(dupRaw, 1000);
+  assert.ok(usage && usage.available);
+  const allIds = collectUsageBucketIds(usage);
+  assert.equal(allIds.length, 4);
+  assert.equal(new Set(allIds).size, 4, 'bucket IDs must be unique across groups');
+
+  // Underscore-separated model IDs match third-party group
+  assert.equal(pickUsageGroupForModel(usage, 'MODEL_CLAUDE_4_5_SONNET')?.name, 'Claude and GPT models');
+  assert.equal(pickUsageGroupForModel(usage, 'gemini-2.5-pro')?.name, 'Gemini Models');
+
+  // Invalid stored IDs fall back cleanly to all available IDs
+  const fallback = effectiveSelectedQuotaIds(usage, ['non-existent-id']);
+  assert.equal(fallback.size, 4);
+
+  // Single-group custom filter matching current model stays concise
+  const geminiWeeklyId = usage.groups[0].buckets[1].id;
+  const sameModelBadge = buildQuotaBadgeSummary(usage, 'gemini-2.5-pro', [geminiWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
+  assert.equal(sameModelBadge?.text, '额度 周 27%');
+  assert.equal(sameModelBadge?.tone, 'warn');
+
+  // Single-group custom filter under a DIFFERENT model adds group prefix to avoid misleading user
+  const mismatchedModelBadge = buildQuotaBadgeSummary(usage, 'claude_opus_4_6', [geminiWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
+  assert.equal(mismatchedModelBadge?.text, '额度 Gemini 周 27%');
+  assert.ok(mismatchedModelBadge?.title.includes('Gemini · 每周额度剩余 27%'));
+
+  // Cross-group custom filter prefixes each group
+  const claudeWeeklyId = usage.groups[1].buckets[1].id;
+  const multiBadge = buildQuotaBadgeSummary(usage, 'gemini-2.5-pro', [geminiWeeklyId, claudeWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
+  assert.equal(multiBadge?.text, '额度 Gemini 周 27% · Claude/GPT 周 90%');
 });

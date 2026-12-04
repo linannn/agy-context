@@ -178,6 +178,18 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
   const description = typeof data?.description === 'string' ? data.description.trim() : undefined;
 
   const groups: UsageGroup[] = [];
+  const seenBucketIds = new Set<string>();
+  const allocUniqueBucketId = (groupName: string, rawId: string, fallbackName: string): string => {
+    const base = rawId || `${groupName}:${fallbackName}`;
+    let candidate = seenBucketIds.has(base) ? `${groupName}:${base}` : base;
+    let suffix = 2;
+    while (seenBucketIds.has(candidate)) {
+      candidate = `${groupName}:${base}#${suffix++}`;
+    }
+    seenBucketIds.add(candidate);
+    return candidate;
+  };
+
   for (const rg of rawGroups) {
     if (!rg || typeof rg !== 'object') continue;
     const gObj = rg as Record<string, unknown>;
@@ -195,7 +207,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
       const name = typeof bObj.name === 'string' ? bObj.name.trim() : id;
       if (!name) continue;
       buckets.push({
-        id: id || `${gName}:${name}`,
+        id: allocUniqueBucketId(gName, id, name),
         name,
         window: normalizeWindow(bObj.window, id, name),
         remainingFraction: frac,
@@ -228,7 +240,7 @@ export function parseAgyUsageJson(stdout: string, fetchedAt = Date.now()): Usage
       if (frac === null) continue;
       const list = byGroup.get(gName) || [];
       list.push({
-        id: `${gName}:${bName}`,
+        id: allocUniqueBucketId(gName, '', bName),
         name: bName,
         window: normalizeWindow(undefined, '', bName),
         remainingFraction: frac,
@@ -258,6 +270,7 @@ function sanitizeCachedUsage(raw: unknown): UsageSnapshot | null {
   }
   if (!Array.isArray(obj.groups) || obj.groups.length === 0) return null;
   const groups: UsageGroup[] = [];
+  const seenIds = new Set<string>();
   for (const rg of obj.groups) {
     if (!rg || typeof rg !== 'object') return null;
     const g = rg as Record<string, unknown>;
@@ -267,10 +280,15 @@ function sanitizeCachedUsage(raw: unknown): UsageSnapshot | null {
       if (!rb || typeof rb !== 'object') return null;
       const b = rb as Record<string, unknown>;
       const frac = clampFraction(b.remainingFraction);
-      if (typeof b.id !== 'string' || typeof b.name !== 'string' || frac === null) return null;
+      if (typeof b.id !== 'string' || !b.id.trim() || typeof b.name !== 'string' || frac === null) return null;
       const win: UsageWindowKind = b.window === '5h' || b.window === 'weekly' || b.window === 'other' ? b.window : 'other';
+      let id = b.id.trim();
+      if (seenIds.has(id)) id = `${g.name.trim()}:${id}`;
+      let suffix = 2;
+      while (seenIds.has(id)) id = `${g.name.trim()}:${b.id.trim()}#${suffix++}`;
+      seenIds.add(id);
       buckets.push({
-        id: b.id,
+        id,
         name: b.name,
         window: win,
         remainingFraction: frac,

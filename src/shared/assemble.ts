@@ -1,5 +1,5 @@
 import type { CategoryBreakdownMap, ContextCategory, RequestRecord, StepDeltaCategory, StepDeltaResponse, SurfaceNode } from './types.ts';
-import { CAT_COLOR, emptyBreakdown } from './categories.ts';
+import { emptyBreakdown } from './categories.ts';
 
 export interface AssembledView {
   live: boolean;
@@ -161,67 +161,4 @@ export function computeStepDelta(
     removedSeqs,
     netTokens: after.total - (before ? before.total : 0),
   };
-}
-
-export interface DnaItem {
-  key: string;
-  cat: ContextCategory;
-  tokens: number;
-  time?: number;
-  label: string;
-  node?: SurfaceNode;
-}
-
-export interface TimelineBand {
-  key: string;
-  cat: ContextCategory;
-  tokens: number;
-  off: number;
-  color: string;
-  label: string;
-  node?: SurfaceNode;
-}
-
-export function dnaOf(view: AssembledView): DnaItem[] {
-  const items: DnaItem[] = [];
-  if (view.systemTokens > 0) {
-    items.push({
-      key: 'sys',
-      cat: 'system',
-      tokens: view.systemTokens,
-      label: 'System & Tools Baseline',
-    });
-  }
-  for (const n of view.nodes) {
-    const tok = n.pending ? n.estTokens : n.tokens;
-    if (tok <= 0 && n.type !== 'CHECKPOINT') continue;
-    items.push({
-      key: `n${n.seq}`,
-      cat: n.cat,
-      tokens: Math.max(0, tok),
-      time: n.time,
-      label: n.skill ? `skill:${n.skill}` : n.tool || n.label,
-      node: n,
-    });
-  }
-  return items;
-}
-
-export function timelineBandsOf(view: AssembledView): TimelineBand[] {
-  const bands: TimelineBand[] = [];
-  let off = 0;
-  for (const it of dnaOf(view)) {
-    if (it.tokens <= 0) continue;
-    bands.push({
-      key: it.key,
-      cat: it.cat,
-      tokens: it.tokens,
-      off,
-      color: CAT_COLOR[it.cat],
-      label: it.label,
-      node: it.node,
-    });
-    off += it.tokens;
-  }
-  return bands;
 }

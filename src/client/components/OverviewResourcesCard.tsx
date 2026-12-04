@@ -98,12 +98,13 @@ export function OverviewResourcesCard(props: {
   }, [snap.nodes]);
 
   const activeCommands = useMemo(() => {
+    const isCmdError = (st: string) => st === 'failed' || st === 'killed';
     const list = snap.commands.filter((cmd) => cmd.inActiveWindow);
     const recent = [...list].reverse();
-    const failed = recent.filter((cmd) => cmd.status === 'failed');
+    const failed = recent.filter((cmd) => isCmdError(cmd.status));
     const visible =
       failed.length > 0
-        ? [...failed.slice(0, 3), ...recent.filter((cmd) => cmd.status !== 'failed').slice(0, 2)].slice(0, 5)
+        ? [...failed.slice(0, 3), ...recent.filter((cmd) => !isCmdError(cmd.status)).slice(0, 2)].slice(0, 5)
         : recent.slice(0, 5);
     return { total: list.length, failedCount: failed.length, visible };
   }, [snap.commands]);
@@ -295,31 +296,36 @@ export function OverviewResourcesCard(props: {
                 </span>
               </summary>
               <div className="ci-res-list">
-                {activeCommands.visible.map((cmd, idx) => (
-                  <button
-                    key={`${cmd.seq}-${idx}`}
-                    type="button"
-                    className={`ci-res-item clickable ${cmd.status === 'failed' ? 'err' : ''}`}
-                    onClick={() => onJumpStep(cmd.seq)}
-                  >
-                    <div className="ci-res-main">
-                      <span className="ci-res-title mono">{cmd.firstLine}</span>
-                      <span className="ci-res-path">
-                        Step #{cmd.seq} · {cmd.program}
-                        {cmd.summary ? ` · ${cmd.summary}` : ''}
-                      </span>
-                    </div>
-                    <div className="ci-res-meta">
-                      {cmd.status === 'failed' ? (
-                        <span className="ci-diff-del">exit {cmd.exitCode ?? '?'}</span>
-                      ) : null}
-                      <span>
-                        {cmd.durationMs > 0 ? `${fmtDuration(cmd.durationMs)} · ` : ''}
-                        {fmtCompact(cmd.tokens)}
-                      </span>
-                    </div>
-                  </button>
-                ))}
+                {activeCommands.visible.map((cmd, idx) => {
+                  const isErr = cmd.status === 'failed' || cmd.status === 'killed';
+                  return (
+                    <button
+                      key={`${cmd.seq}-${idx}`}
+                      type="button"
+                      className={`ci-res-item clickable ${isErr ? 'err' : ''}`}
+                      onClick={() => onJumpStep(cmd.seq)}
+                    >
+                      <div className="ci-res-main">
+                        <span className="ci-res-title mono">{cmd.firstLine}</span>
+                        <span className="ci-res-path">
+                          Step #{cmd.seq} · {cmd.program}
+                          {cmd.summary ? ` · ${cmd.summary}` : ''}
+                        </span>
+                      </div>
+                      <div className="ci-res-meta">
+                        {isErr ? (
+                          <span className="ci-diff-del">
+                            {cmd.status === 'killed' ? '已终止' : `exit ${cmd.exitCode ?? '?'}`}
+                          </span>
+                        ) : null}
+                        <span>
+                          {cmd.durationMs > 0 ? `${fmtDuration(cmd.durationMs)} · ` : ''}
+                          {fmtCompact(cmd.tokens)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             </details>
           ) : null}

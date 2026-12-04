@@ -23,7 +23,11 @@ import { HotspotsTab } from './components/HotspotsTab.tsx';
 import { InspectorTab, type InspectorJump } from './components/InspectorTab.tsx';
 import { FleetView } from './components/FleetView.tsx';
 import { InsightsView } from './components/InsightsView.tsx';
-import { buildQuotaBadgeSummary } from './components/UsageQuotaCard.tsx';
+import {
+  buildQuotaBadgeSummary,
+  loadSelectedQuotaIds,
+  saveSelectedQuotaIds,
+} from './components/UsageQuotaCard.tsx';
 
 type ActiveTab = 'overview' | 'timeline' | 'hotspots' | 'inspector' | 'fleet' | 'insights';
 
@@ -73,6 +77,12 @@ export function App() {
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageSyncing, setUsageSyncing] = useState(false);
+  const [selectedQuotaIds, setSelectedQuotaIds] = useState<string[]>(() => loadSelectedQuotaIds());
+
+  const handleChangeSelectedQuotaIds = useCallback((next: string[]) => {
+    setSelectedQuotaIds(next);
+    saveSelectedQuotaIds(next);
+  }, []);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
@@ -85,6 +95,7 @@ export function App() {
   const tabRef = useRef<ActiveTab>(tab);
   tabRef.current = tab;
   const pollSeqRef = useRef(0);
+  const recentSeqRef = useRef(0);
   const runningRef = useRef(false);
   const sessionFailCountRef = useRef(0);
   const fleetRef = useRef<FleetSnapshot | null>(null);
@@ -129,8 +140,10 @@ export function App() {
   const targetConv = useCallback(() => manualConv || currentHostConversationId(), [manualConv]);
 
   const loadRecent = useCallback(async (force = false) => {
+    const seq = ++recentSeqRef.current;
     try {
       const res = await fetchRecent(force);
+      if (seq !== recentSeqRef.current) return;
       if (Array.isArray(res.recentConversations)) setRecent(res.recentConversations);
     } catch {
       // ignore background recent list errors
@@ -589,8 +602,8 @@ export function App() {
       : '自动跟随当前会话';
 
   const quotaBadge = useMemo(
-    () => buildQuotaBadgeSummary(usage, s?.model || s?.shortModel),
-    [usage, s?.model, s?.shortModel],
+    () => buildQuotaBadgeSummary(usage, s?.model || s?.shortModel, selectedQuotaIds),
+    [usage, s?.model, s?.shortModel, selectedQuotaIds],
   );
   const showMetaBar =
     tab !== 'insights' &&
@@ -647,7 +660,12 @@ export function App() {
     fleetLoading ||
     (Boolean(activeTargetConv) && fleetResolvedConv !== activeTargetConv && !visibleFleet && !visibleFleetError);
 
-  const fleetCount = s?.subagentCount ? s.subagentCount + 1 : 0;
+  const fleetCount =
+    visibleFleet && visibleFleet.stats.agents > 1
+      ? visibleFleet.stats.agents
+      : s?.subagentCount
+        ? s.subagentCount + 1
+        : 0;
 
   if (initialLoading) {
     return (
@@ -732,8 +750,8 @@ export function App() {
                 )
               ) : null}
             </select>
-            <svg className="ci-title-caret" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M4.2 6.2 8 10l3.8-3.8" />
+            <svg className="ci-title-caret" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M5 6.2 8 3.2 11 6.2M5 9.8 8 12.8 11 9.8" />
             </svg>
           </div>
 
@@ -797,7 +815,7 @@ export function App() {
                 title={quotaBadge.title}
                 onClick={() => switchTab('insights')}
               >
-                {quotaBadge.text}
+                <span className="ci-badge-text">{quotaBadge.text}</span>
               </button>
             ) : null}
           </div>
@@ -988,6 +1006,8 @@ export function App() {
             usage={usage}
             usageLoading={usageLoading}
             usageSyncing={usageSyncing}
+            selectedQuotaIds={selectedQuotaIds}
+            onChangeSelectedQuotaIds={handleChangeSelectedQuotaIds}
             preset={insightsPreset}
             onPresetChange={setInsightsPreset}
             onRefresh={() => {

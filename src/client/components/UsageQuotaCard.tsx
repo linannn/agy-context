@@ -1,102 +1,85 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { UsageBucket, UsageGroup, UsageSnapshot } from '../../shared/types.ts';
+import type { UsageSnapshot } from '../../shared/types.ts';
 import { fmtRelativeTime } from '../../shared/format.ts';
+import {
+  bucketFullLabel,
+  bucketShortLabel,
+  buildQuotaBadgeSummary,
+  collectUsageBucketIds,
+  effectiveSelectedQuotaIds,
+  fmtResetCountdown,
+  pickUsageGroupForModel,
+  quotaToneOf,
+  shortGroupLabel,
+  sortBuckets,
+  type QuotaBadgeSummary,
+  type QuotaTone,
+} from '../../shared/usageQuota.ts';
 import type { Locale } from '../i18n.ts';
 import { Card } from './Primitives.tsx';
 
-export type QuotaTone = 'ok' | 'warn' | 'danger';
+export {
+  bucketFullLabel,
+  bucketShortLabel,
+  buildQuotaBadgeSummary,
+  collectUsageBucketIds,
+  effectiveSelectedQuotaIds,
+  fmtResetCountdown,
+  pickUsageGroupForModel,
+  quotaToneOf,
+  shortGroupLabel,
+  sortBuckets,
+  type QuotaBadgeSummary,
+  type QuotaTone,
+};
 
-export function quotaToneOf(remainingFraction: number): QuotaTone {
-  if (remainingFraction <= 0.15) return 'danger';
-  if (remainingFraction <= 0.35) return 'warn';
-  return 'ok';
-}
+const QUOTA_PREF_KEY = 'agy-context:quota-buckets:v1';
 
-export function bucketShortLabel(b: UsageBucket): string {
-  if (b.window === '5h') return '5h';
-  if (b.window === 'weekly') return '周';
-  return b.name;
-}
-
-export function bucketFullLabel(b: UsageBucket): string {
-  if (b.window === '5h') return '5 小时额度';
-  if (b.window === 'weekly') return '每周额度';
-  return b.name;
-}
-
-export function sortBuckets(buckets: readonly UsageBucket[]): UsageBucket[] {
-  const rank = (b: UsageBucket): number => (b.window === '5h' ? 0 : b.window === 'weekly' ? 1 : 2);
-  return [...buckets].sort((a, b) => rank(a) - rank(b));
-}
-
-export function fmtResetCountdown(resetTime: string, nowMs: number): string {
-  if (!resetTime) return '';
-  const target = Date.parse(resetTime);
-  if (!Number.isFinite(target) || target <= 0) return '';
-  const diffMs = target - nowMs;
-  if (diffMs <= 0) return '即将重置';
-  const totalMins = Math.ceil(diffMs / 60_000);
-  if (totalMins < 60) return `${totalMins} 分钟后重置`;
-  const totalHours = Math.floor(totalMins / 60);
-  const mins = totalMins % 60;
-  if (totalHours < 24) {
-    return mins > 0 ? `${totalHours} 小时 ${mins} 分后重置` : `${totalHours} 小时后重置`;
+export function loadSelectedQuotaIds(): string[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(QUOTA_PREF_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim() && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return out;
+  } catch {
+    return [];
   }
-  const days = Math.floor(totalHours / 24);
-  const hours = totalHours % 24;
-  return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
 }
 
-export function pickUsageGroupForModel(usage: UsageSnapshot | null, modelName?: string): UsageGroup | null {
-  if (!usage || !usage.available || usage.groups.length === 0) return null;
-  const hay = (modelName || '').toLowerCase();
-  const isThirdParty = /(?:^|[^a-z0-9])(claude|gpt|opus|sonnet|haiku|o1|o3|o4|codex)(?:$|[^a-z0-9])/.test(hay);
-  if (isThirdParty) {
-    const match = usage.groups.find((g) => /claude|gpt|3p/i.test(g.name));
-    if (match) return match;
-  } else {
-    const match = usage.groups.find((g) => /gemini/i.test(g.name));
-    if (match) return match;
+export function saveSelectedQuotaIds(ids: readonly string[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (ids.length === 0) {
+      localStorage.removeItem(QUOTA_PREF_KEY);
+    } else {
+      localStorage.setItem(QUOTA_PREF_KEY, JSON.stringify([...ids]));
+    }
+  } catch {
+    // ignore storage quota / privacy mode errors
   }
-  return usage.groups[0];
-}
-
-export interface QuotaBadgeSummary {
-  text: string;
-  title: string;
-  tone: QuotaTone;
-}
-
-export function buildQuotaBadgeSummary(
-  usage: UsageSnapshot | null,
-  modelName?: string,
-  nowMs = Date.now(),
-): QuotaBadgeSummary | null {
-  const group = pickUsageGroupForModel(usage, modelName);
-  if (!group || group.buckets.length === 0) return null;
-  const ordered = sortBuckets(group.buckets);
-  const parts = ordered.map((b) => `${bucketShortLabel(b)} ${Math.round(b.remainingFraction * 100)}%`);
-  const minFrac = Math.min(...ordered.map((b) => b.remainingFraction));
-  const detailLines = ordered.map((b) => {
-    const pct = `${Math.round(b.remainingFraction * 100)}%`;
-    const cd = fmtResetCountdown(b.resetTime, nowMs);
-    return `${bucketFullLabel(b)}剩余 ${pct}${cd ? `（${cd}）` : ''}`;
-  });
-  return {
-    text: `额度 ${parts.join(' · ')}`,
-    title: `${group.name}\n${detailLines.join('\n')}\n点击前往「洞察」查看全部账号额度`,
-    tone: quotaToneOf(minFrac),
-  };
 }
 
 export function UsageQuotaCard(props: {
   usage: UsageSnapshot | null;
   loading?: boolean;
   syncing?: boolean;
+  selectedBucketIds: readonly string[];
+  onChangeSelectedBucketIds: (next: string[]) => void;
   locale: Locale;
 }) {
-  const { usage, loading, syncing = false, locale } = props;
+  const { usage, loading, syncing = false, selectedBucketIds, onChangeSelectedBucketIds, locale } = props;
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   useEffect(() => {
     setNowMs(Date.now());
@@ -108,7 +91,7 @@ export function UsageQuotaCard(props: {
     return () => window.clearInterval(timer);
   }, [usage?.available]);
 
-  const groups = useMemo(
+  const allGroups = useMemo(
     () =>
       usage?.available
         ? usage.groups.map((g) => ({
@@ -119,7 +102,38 @@ export function UsageQuotaCard(props: {
     [usage],
   );
 
-  if (!usage?.available || groups.length === 0) return null;
+  const allBucketIds = useMemo(() => collectUsageBucketIds(usage), [usage]);
+  const activeSet = useMemo(
+    () => effectiveSelectedQuotaIds(usage, selectedBucketIds),
+    [usage, selectedBucketIds],
+  );
+  const isFiltered = allBucketIds.length > 0 && activeSet.size < allBucketIds.length;
+  const canFilter = allBucketIds.length > 1;
+
+  const visibleGroups = useMemo(
+    () =>
+      allGroups
+        .map((g) => ({
+          ...g,
+          buckets: g.buckets.filter((b) => activeSet.has(b.id)),
+        }))
+        .filter((g) => g.buckets.length > 0),
+    [allGroups, activeSet],
+  );
+
+  if (!usage?.available || allGroups.length === 0) return null;
+
+  const toggleBucket = (bucketId: string) => {
+    const next = new Set(activeSet);
+    if (next.has(bucketId)) {
+      if (next.size <= 1) return; // Keep at least 1 bucket visible
+      next.delete(bucketId);
+    } else {
+      next.add(bucketId);
+    }
+    const ordered = allBucketIds.filter((id) => next.has(id));
+    onChangeSelectedBucketIds(ordered.length >= allBucketIds.length ? [] : ordered);
+  };
 
   const hasIssue = Boolean(usage.error || usage.reason);
   const statusText = loading
@@ -135,10 +149,62 @@ export function UsageQuotaCard(props: {
   return (
     <Card
       title="账号剩余额度"
-      right={statusText ? <span className="lc-card-sub">{statusText}</span> : undefined}
+      right={
+        <div className="lc-quota-head-right">
+          {statusText ? <span className="lc-card-sub">{statusText}</span> : null}
+          {canFilter ? (
+            <button
+              type="button"
+              className={`lc-quota-filter-btn ${pickerOpen || isFiltered ? 'on' : ''}`}
+              aria-expanded={pickerOpen}
+              onClick={() => setPickerOpen((v) => !v)}
+              title="勾选需要显示的额度项（同步影响顶栏额度胶囊）"
+            >
+              {isFiltered ? `显示 ${activeSet.size}/${allBucketIds.length}` : '显示项'}
+            </button>
+          ) : null}
+        </div>
+      }
     >
-      <div className="lc-quota-groups">
-        {groups.map((group) => (
+      {pickerOpen && canFilter ? (
+        <div className="lc-quota-picker" role="group" aria-label="选择要显示的额度项">
+          {allGroups.flatMap((g) =>
+            g.buckets.map((b) => {
+              const checked = activeSet.has(b.id);
+              const isLastChecked = checked && activeSet.size <= 1;
+              const label = `${shortGroupLabel(g.name)} · ${bucketShortLabel(b)}`;
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  aria-pressed={checked}
+                  aria-disabled={isLastChecked || undefined}
+                  className={`lc-quota-opt ${checked ? 'on' : ''} ${isLastChecked ? 'locked' : ''}`}
+                  onClick={() => toggleBucket(b.id)}
+                  title={isLastChecked ? '至少保留 1 项显示' : `${g.name} - ${bucketFullLabel(b)}`}
+                >
+                  <span className="lc-quota-check" aria-hidden="true">
+                    {checked ? '✓' : ''}
+                  </span>
+                  <span>{label}</span>
+                </button>
+              );
+            }),
+          )}
+          {isFiltered ? (
+            <button
+              type="button"
+              className="lc-quota-reset-btn"
+              onClick={() => onChangeSelectedBucketIds([])}
+            >
+              全部显示
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className={`lc-quota-groups ${visibleGroups.length === 1 ? 'single' : ''}`}>
+        {visibleGroups.map((group) => (
           <div key={group.name} className="lc-quota-group">
             <div className="lc-quota-group-head" title={group.description || group.name}>
               <span className="lc-quota-group-name">{group.name}</span>

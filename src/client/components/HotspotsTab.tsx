@@ -100,10 +100,11 @@ export function HotspotsTab(props: {
   }, [viewMode, snap.nodes, snap.requests, snap.current]);
 
   const activeCommands = useMemo(() => {
+    const isCmdError = (st: string) => st === 'failed' || st === 'killed';
     const list = snap.commands.filter((c) => c.inActiveWindow);
-    const failedCount = list.filter((c) => c.status === 'failed').length;
+    const failedCount = list.filter((c) => isCmdError(c.status)).length;
     const items = [...list]
-      .sort((a, b) => (b.status === 'failed' ? 1 : 0) - (a.status === 'failed' ? 1 : 0) || b.tokens - a.tokens)
+      .sort((a, b) => (isCmdError(b.status) ? 1 : 0) - (isCmdError(a.status) ? 1 : 0) || b.tokens - a.tokens)
       .slice(0, 12);
     return { items, totalCount: list.length, failedCount };
   }, [snap.commands]);
@@ -418,30 +419,37 @@ export function HotspotsTab(props: {
           </button>
           {cmdsOpen ? (
             <div className="ci-hs-top">
-              {activeCommands.items.map((cmd, idx) => (
-                <button
-                  key={`${cmd.seq}-${idx}`}
-                  type="button"
-                  className={`ci-hs-top-row ${cmd.status === 'failed' ? 'err' : ''}`}
-                  onClick={() => onJumpStep(cmd.seq)}
-                >
-                  <span className="ci-hs-rank mono">{cmd.program.slice(0, 6)}</span>
-                  <div className="ci-hs-info">
-                    <span className="ci-hs-title mono">{cmd.firstLine}</span>
-                    <span className="ci-hs-prev">
-                      Step #{cmd.seq}
-                      {cmd.status === 'failed' ? ` · 退出码 ${cmd.exitCode ?? '?'}` : ''}
-                      {cmd.durationMs > 0 ? ` · ${fmtDuration(cmd.durationMs)}` : ''}
-                    </span>
-                  </div>
-                  <div className="ci-hs-nums" title={`${fmtNum(cmd.tokens)} tokens`}>
-                    <div>
-                      <strong>{fmtCompact(cmd.tokens)}</strong>
+              {activeCommands.items.map((cmd, idx) => {
+                const isErr = cmd.status === 'failed' || cmd.status === 'killed';
+                return (
+                  <button
+                    key={`${cmd.seq}-${idx}`}
+                    type="button"
+                    className={`ci-hs-top-row ${isErr ? 'err' : ''}`}
+                    onClick={() => onJumpStep(cmd.seq)}
+                  >
+                    <span className="ci-hs-rank mono">{cmd.program.slice(0, 6)}</span>
+                    <div className="ci-hs-info">
+                      <span className="ci-hs-title mono">{cmd.firstLine}</span>
+                      <span className="ci-hs-prev">
+                        Step #{cmd.seq}
+                        {cmd.status === 'killed'
+                          ? ' · 已终止'
+                          : cmd.status === 'failed'
+                            ? ` · 退出码 ${cmd.exitCode ?? '?'}`
+                            : ''}
+                        {cmd.durationMs > 0 ? ` · ${fmtDuration(cmd.durationMs)}` : ''}
+                      </span>
                     </div>
-                    <div className="ci-card-sub">{cmd.lineCount} 行</div>
-                  </div>
-                </button>
-              ))}
+                    <div className="ci-hs-nums" title={`${fmtNum(cmd.tokens)} tokens`}>
+                      <div>
+                        <strong>{fmtCompact(cmd.tokens)}</strong>
+                      </div>
+                      <div className="ci-card-sub">{cmd.lineCount} 行</div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           ) : null}
         </section>

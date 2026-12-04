@@ -89,6 +89,7 @@ export function TimelineTab(props: {
   const [newestFirst, setNewestFirst] = useState(true);
   const [activeOnly, setActiveOnly] = useState(false);
   const [pinnedSeq, setPinnedSeq] = useState<number | null>(null);
+  const [pinNonce, setPinNonce] = useState(0);
   const [eventsOpen, setEventsOpen] = useState(true);
   const [eventsScope, setEventsScope] = useState<'notable' | 'all'>('notable');
   const [eventsShowAll, setEventsShowAll] = useState(false);
@@ -147,6 +148,7 @@ export function TimelineTab(props: {
       setModelFilter('all');
     }
     setPinnedSeq(seq);
+    setPinNonce((n) => n + 1);
     chartCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
@@ -323,6 +325,7 @@ export function TimelineTab(props: {
             metric={metric}
             colorMode={colorMode}
             pinnedSeq={pinnedSeq}
+            pinNonce={pinNonce}
             rangePreset={rangePreset}
             rangeNonce={rangeNonce}
             onRangeChange={setRangePreset}
@@ -669,11 +672,15 @@ export function TimelineTab(props: {
                       role="button"
                       tabIndex={0}
                       className={`ci-tl-item ${pinnedSeq === r.seq ? 'highlight' : ''}`}
-                      onClick={() => setPinnedSeq(r.seq)}
+                      onClick={() => {
+                        setPinnedSeq(r.seq);
+                        setPinNonce((n) => n + 1);
+                      }}
                       onKeyDown={(e) => {
                         if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                           e.preventDefault();
                           setPinnedSeq(r.seq);
+                          setPinNonce((n) => n + 1);
                         }
                       }}
                     >

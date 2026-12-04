@@ -115,6 +115,7 @@ export function TimelineChart(props: {
   metric: ChartMetric;
   colorMode: ChartColorMode;
   pinnedSeq: number | null;
+  pinNonce?: number;
   rangePreset: ChartRangePreset;
   rangeNonce: number;
   onRangeChange?: (preset: ChartRangePreset) => void;
@@ -128,6 +129,7 @@ export function TimelineChart(props: {
     metric,
     colorMode,
     pinnedSeq,
+    pinNonce = 0,
     rangePreset,
     rangeNonce,
     onRangeChange,
@@ -141,7 +143,7 @@ export function TimelineChart(props: {
     end: 100,
     key: '',
   });
-  const lastPannedSeqRef = useRef<number | null>(null);
+  const lastPannedKeyRef = useRef<string | null>(null);
   const lastAppliedNonceRef = useRef<number>(rangeNonce);
   const suppressClickUntilRef = useRef<number>(0);
   const programmaticZoomRef = useRef<boolean>(false);
@@ -451,17 +453,18 @@ export function TimelineChart(props: {
       const initPreset = defaultChartRangePreset(requests, checkpoints);
       const initRange = computeChartRange(initPreset, requests, checkpoints);
       zoomStateRef.current = { start: initRange.start, end: initRange.end, key: conversationId };
-      lastPannedSeqRef.current = null;
+      lastPannedKeyRef.current = null;
       onRangeChangeRef.current?.(initPreset);
     }
 
-    // Pan zoom window to reveal newly pinned step when it lies outside the current viewport
-    if (pinnedSeq === null) {
-      lastPannedSeqRef.current = null;
-    } else if (lastPannedSeqRef.current !== pinnedSeq) {
+    // Pan zoom window to reveal newly pinned (or re-focused) step when it lies outside the current viewport
+    const pinKey = pinnedSeq === null ? null : `${pinnedSeq}:${pinNonce}`;
+    if (pinKey === null) {
+      lastPannedKeyRef.current = null;
+    } else if (lastPannedKeyRef.current !== pinKey) {
       const pinIdx = requests.findIndex((r) => r.seq === pinnedSeq);
       if (pinIdx >= 0) {
-        lastPannedSeqRef.current = pinnedSeq;
+        lastPannedKeyRef.current = pinKey;
         const pinPct = n > 1 ? (pinIdx / (n - 1)) * 100 : 50;
         const { start, end } = zoomStateRef.current;
         if (pinPct < start || pinPct > end) {
@@ -705,7 +708,7 @@ export function TimelineChart(props: {
 
     chart.setOption(option, { notMerge: true });
     syncCpLinesRef.current();
-  }, [conversationId, requests, prevTotalBySeq, checkpoints, metric, colorMode, pinnedSeq, colors]);
+  }, [conversationId, requests, prevTotalBySeq, checkpoints, metric, colorMode, pinnedSeq, pinNonce, colors]);
 
   // Apply explicit range preset only when user actively triggers a new rangeNonce
   useEffect(() => {

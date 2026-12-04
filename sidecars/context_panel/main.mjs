@@ -5,216 +5,6 @@ import { dirname as dirname5, join as join8 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
-// src/shared/categories.ts
-var CONTEXT_SPIKE_THRESHOLD = 25e3;
-var RING_ORDER = [
-  "system",
-  "checkpoint",
-  "user",
-  "inject",
-  "skill",
-  "toolCalls",
-  "thinking",
-  "answers"
-];
-var COMPACT_THRESHOLD_RATIO = 0.8;
-var COMPACT_HEADROOM_TOKENS = 65536;
-function emptyBreakdown() {
-  return {
-    system: 0,
-    checkpoint: 0,
-    user: 0,
-    inject: 0,
-    skill: 0,
-    assistant: 0,
-    tool: 0
-  };
-}
-function reserveGeometry(window, maxOutputTokens) {
-  if (window === void 0 || !Number.isFinite(window) || window <= 0) return void 0;
-  const output = Math.min(
-    maxOutputTokens !== void 0 && Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : 0,
-    window
-  );
-  const headroom = Math.min(COMPACT_HEADROOM_TOKENS, Math.floor(window * 0.12));
-  const pressureBudget = window - output - headroom;
-  if (pressureBudget <= 0) return void 0;
-  const threshold = Math.min(Math.floor(window * COMPACT_THRESHOLD_RATIO), pressureBudget);
-  return { threshold, headroom, output };
-}
-function defaultCompactionThreshold(window, maxOutputTokens) {
-  if (window === void 0 || !Number.isFinite(window) || window <= 0) return 5e5;
-  if (window >= 8e5) return 5e5;
-  return reserveGeometry(window, maxOutputTokens)?.threshold ?? Math.floor(window * COMPACT_THRESHOLD_RATIO);
-}
-function distributeInteger(total, weights) {
-  const n = weights.length;
-  const intTotal = Number.isFinite(total) && total > 0 ? Math.round(total) : 0;
-  if (n === 0 || intTotal <= 0) return new Array(n).fill(0);
-  const safeWeights = weights.map((w) => Number.isFinite(w) && w > 0 ? w : 0);
-  let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
-  let effective;
-  if (!Number.isFinite(sumW)) {
-    const maxW = safeWeights.reduce((m, w) => w > m ? w : m, 0);
-    effective = maxW > 0 ? safeWeights.map((w) => w / maxW) : new Array(n).fill(1);
-    sumW = effective.reduce((acc, w) => acc + w, 0);
-  } else if (sumW > 0) {
-    effective = safeWeights;
-  } else {
-    effective = new Array(n).fill(1);
-    sumW = n;
-  }
-  const floors = new Array(n);
-  const remainders = new Array(n);
-  let floorSum = 0;
-  for (let i = 0; i < n; i++) {
-    const exact = intTotal * (effective[i] / sumW);
-    const fl = Math.floor(exact);
-    floors[i] = fl;
-    floorSum += fl;
-    remainders[i] = { idx: i, frac: exact - fl };
-  }
-  const rem = intTotal - floorSum;
-  remainders.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
-  for (let k = 0; k < rem && k < n; k++) {
-    floors[remainders[k].idx] += 1;
-  }
-  return floors;
-}
-function memberHueOf(index, isRoot) {
-  if (isRoot) return "var(--lc-brand)";
-  const deg = Math.round(index * 137.508 % 360);
-  return `hsl(${deg} 58% 52%)`;
-}
-
-// src/shared/assemble.ts
-function assembleAt(nodes, requests, current, seq) {
-  if (seq === null) {
-    const activeNodes = nodes.filter((n) => n.inActiveWindow && !n.pending);
-    const total2 = Object.values(current).reduce((acc, v) => acc + v, 0);
-    return {
-      live: true,
-      seq: null,
-      systemTokens: current.system,
-      nodes: activeNodes,
-      breakdown: { ...current },
-      total: total2
-    };
-  }
-  const req = requests.find((r) => r.seq === seq) || null;
-  const visible = nodes.filter((n) => {
-    if (req ? n.seq >= seq : n.seq > seq) return false;
-    if (!req && n.pending) return false;
-    if (n.gone !== void 0 && n.gone <= seq) return false;
-    return true;
-  });
-  if (req) {
-    const breakdown2 = {
-      system: req.system,
-      checkpoint: req.checkpoint,
-      user: req.user,
-      inject: req.inject,
-      skill: req.skill,
-      assistant: req.assistant,
-      tool: req.tool
-    };
-    return {
-      live: false,
-      seq,
-      systemTokens: req.system,
-      nodes: visible,
-      breakdown: breakdown2,
-      total: req.total
-    };
-  }
-  const breakdown = emptyBreakdown();
-  let prevCpSeq = -1;
-  let nextCpSeq = Infinity;
-  for (const n of nodes) {
-    if (n.cat !== "checkpoint") continue;
-    if (n.seq <= seq && n.seq > prevCpSeq) prevCpSeq = n.seq;
-    if (n.seq > seq && n.seq < nextCpSeq) nextCpSeq = n.seq;
-  }
-  if (nextCpSeq === Infinity) {
-    breakdown.system = current.system;
-  } else {
-    let epochReq = null;
-    for (const r of requests) {
-      if (r.seq > prevCpSeq && r.seq < nextCpSeq) {
-        if (r.seq <= seq) epochReq = r;
-        else if (!epochReq) epochReq = r;
-      }
-    }
-    breakdown.system = epochReq ? epochReq.system : 0;
-  }
-  for (const n of visible) {
-    if (!n.pending) breakdown[n.cat] += n.tokens;
-  }
-  const total = Object.values(breakdown).reduce((acc, v) => acc + v, 0);
-  return {
-    live: false,
-    seq,
-    systemTokens: breakdown.system,
-    nodes: visible,
-    breakdown,
-    total
-  };
-}
-function computeStepDelta(nodes, requests, current, seq, baseSeq) {
-  const after = assembleAt(nodes, requests, current, seq);
-  const before = baseSeq === null ? null : assembleAt(nodes, requests, current, baseSeq);
-  const byCat = {};
-  const cats = ["system", "checkpoint", "user", "inject", "skill", "assistant", "tool"];
-  for (const c of cats) {
-    byCat[c] = { addedCount: 0, removedCount: 0, addedTokens: 0, removedTokens: 0, netTokens: 0 };
-  }
-  const beforeMap = /* @__PURE__ */ new Map();
-  if (before) {
-    for (const n of before.nodes) beforeMap.set(n.seq, n);
-  }
-  const afterMap = /* @__PURE__ */ new Map();
-  for (const n of after.nodes) afterMap.set(n.seq, n);
-  const addedSeqs = [];
-  const removedSeqs = [];
-  for (const n of after.nodes) {
-    const prev = beforeMap.get(n.seq);
-    if (!prev) {
-      addedSeqs.push(n.seq);
-      const tok = n.pending ? n.estTokens : n.tokens;
-      byCat[n.cat].addedCount += 1;
-      byCat[n.cat].addedTokens += tok;
-    }
-  }
-  if (before) {
-    for (const n of before.nodes) {
-      if (!afterMap.has(n.seq)) {
-        removedSeqs.push(n.seq);
-        const tok = n.pending ? n.estTokens : n.tokens;
-        byCat[n.cat].removedCount += 1;
-        byCat[n.cat].removedTokens += tok;
-      }
-    }
-  }
-  const sysDiff = after.breakdown.system - (before ? before.breakdown.system : 0);
-  if (sysDiff > 0) {
-    byCat.system.addedTokens = sysDiff;
-    if (!before && after.breakdown.system > 0) byCat.system.addedCount = 1;
-  } else if (sysDiff < 0) {
-    byCat.system.removedTokens = -sysDiff;
-  }
-  for (const c of cats) {
-    byCat[c].netTokens = after.breakdown[c] - (before ? before.breakdown[c] : 0);
-  }
-  return {
-    seq: seq ?? (requests.length ? requests[requests.length - 1].seq : -1),
-    baseSeq,
-    byCat,
-    addedSeqs,
-    removedSeqs,
-    netTokens: after.total - (before ? before.total : 0)
-  };
-}
-
 // src/server/conversationService.ts
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -461,12 +251,13 @@ function isKnownTopLevelConversation(id) {
 var CHILD_LIST_TTL_MS = 4e3;
 var childListCache = /* @__PURE__ */ new Map();
 var inFlightChildList = /* @__PURE__ */ new Map();
-function listChildConversations(parentId, force = false) {
-  if (!parentId || !ID_RE.test(parentId)) return Promise.resolve([]);
+function listChildConversationsDetailed(parentId, force = false) {
+  if (!parentId || !ID_RE.test(parentId)) return Promise.resolve({ items: [], failed: false });
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS) return Promise.resolve({ items: [], failed: false });
   const now = Date.now();
   const cached = childListCache.get(parentId);
   if (!force && cached && now - cached.fetchedAt < CHILD_LIST_TTL_MS) {
-    return Promise.resolve(cached.items);
+    return Promise.resolve({ items: cached.items, failed: false });
   }
   const pending = inFlightChildList.get(parentId);
   if (pending && !force) return pending;
@@ -508,7 +299,7 @@ function listChildConversations(parentId, force = false) {
       pageToken = nextTok;
     }
     if (failed) {
-      return cached?.items || out;
+      return { items: cached?.items || out, failed: true };
     }
     if (inFlightChildList.get(parentId) === req) {
       childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
@@ -517,7 +308,7 @@ function listChildConversations(parentId, force = false) {
         if (first !== void 0) childListCache.delete(first);
       }
     }
-    return out;
+    return { items: out, failed: false };
   })().finally(() => {
     if (inFlightChildList.get(parentId) === req) inFlightChildList.delete(parentId);
   });
@@ -541,6 +332,88 @@ function getAllCachedConvMeta() {
 import { createHash } from "node:crypto";
 import { existsSync as existsSync3, readdirSync as readdirSync4, readFileSync as readFileSync3, statSync as statSync4 } from "node:fs";
 import { join as join5 } from "node:path";
+
+// src/shared/categories.ts
+var CONTEXT_SPIKE_THRESHOLD = 25e3;
+var RING_ORDER = [
+  "system",
+  "checkpoint",
+  "user",
+  "inject",
+  "skill",
+  "toolCalls",
+  "thinking",
+  "answers"
+];
+var COMPACT_THRESHOLD_RATIO = 0.8;
+var COMPACT_HEADROOM_TOKENS = 65536;
+function emptyBreakdown() {
+  return {
+    system: 0,
+    checkpoint: 0,
+    user: 0,
+    inject: 0,
+    skill: 0,
+    assistant: 0,
+    tool: 0
+  };
+}
+function reserveGeometry(window, maxOutputTokens) {
+  if (window === void 0 || !Number.isFinite(window) || window <= 0) return void 0;
+  const output = Math.min(
+    maxOutputTokens !== void 0 && Number.isFinite(maxOutputTokens) && maxOutputTokens > 0 ? maxOutputTokens : 0,
+    window
+  );
+  const headroom = Math.min(COMPACT_HEADROOM_TOKENS, Math.floor(window * 0.12));
+  const pressureBudget = window - output - headroom;
+  if (pressureBudget <= 0) return void 0;
+  const threshold = Math.min(Math.floor(window * COMPACT_THRESHOLD_RATIO), pressureBudget);
+  return { threshold, headroom, output };
+}
+function defaultCompactionThreshold(window, maxOutputTokens) {
+  if (window === void 0 || !Number.isFinite(window) || window <= 0) return 5e5;
+  if (window >= 8e5) return 5e5;
+  return reserveGeometry(window, maxOutputTokens)?.threshold ?? Math.floor(window * COMPACT_THRESHOLD_RATIO);
+}
+function distributeInteger(total, weights) {
+  const n = weights.length;
+  const intTotal = Number.isFinite(total) && total > 0 ? Math.round(total) : 0;
+  if (n === 0 || intTotal <= 0) return new Array(n).fill(0);
+  const safeWeights = weights.map((w) => Number.isFinite(w) && w > 0 ? w : 0);
+  let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
+  let effective;
+  if (!Number.isFinite(sumW)) {
+    const maxW = safeWeights.reduce((m, w) => w > m ? w : m, 0);
+    effective = maxW > 0 ? safeWeights.map((w) => w / maxW) : new Array(n).fill(1);
+    sumW = effective.reduce((acc, w) => acc + w, 0);
+  } else if (sumW > 0) {
+    effective = safeWeights;
+  } else {
+    effective = new Array(n).fill(1);
+    sumW = n;
+  }
+  const floors = new Array(n);
+  const remainders = new Array(n);
+  let floorSum = 0;
+  for (let i = 0; i < n; i++) {
+    const exact = intTotal * (effective[i] / sumW);
+    const fl = Math.floor(exact);
+    floors[i] = fl;
+    floorSum += fl;
+    remainders[i] = { idx: i, frac: exact - fl };
+  }
+  const rem = intTotal - floorSum;
+  remainders.sort((a, b) => b.frac - a.frac || a.idx - b.idx);
+  for (let k = 0; k < rem && k < n; k++) {
+    floors[remainders[k].idx] += 1;
+  }
+  return floors;
+}
+function memberHueOf(index, isRoot) {
+  if (isRoot) return "var(--lc-brand)";
+  const deg = Math.round(index * 137.508 % 360);
+  return `hsl(${deg} 58% 52%)`;
+}
 
 // src/server/transcript.ts
 import { readFileSync as readFileSync2 } from "node:fs";
@@ -1232,9 +1105,22 @@ var RAW_TEXT_ARG_KEYS = /* @__PURE__ */ new Set([
   "SystemPrompt"
 ]);
 function normalizeArgs(rawArgs) {
-  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return /* @__PURE__ */ Object.create(null);
+  let obj = rawArgs;
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        obj = null;
+      }
+    } else {
+      obj = null;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return /* @__PURE__ */ Object.create(null);
   const out = /* @__PURE__ */ Object.create(null);
-  for (const [k, v] of Object.entries(rawArgs)) {
+  for (const [k, v] of Object.entries(obj)) {
     if (isUnsafeObjectKey(k)) continue;
     if (typeof v === "string") {
       if (!RAW_TEXT_ARG_KEYS.has(k)) {
@@ -1835,7 +1721,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
   const globalRulesDir = join4(home, ".gemini", "config", "rules");
   try {
     for (const name of readdirSync3(globalRulesDir)) {
-      if (!name.endsWith(".md")) continue;
+      if (!name.toLowerCase().endsWith(".md")) continue;
       const info = readStatEst(join4(globalRulesDir, name), "global", geminiReal, name);
       if (info) ruleFiles.push(info);
     }
@@ -1855,7 +1741,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
       const rDir = join4(pDir, "rules");
       try {
         for (const name of readdirSync3(rDir)) {
-          if (!name.endsWith(".md")) continue;
+          if (!name.toLowerCase().endsWith(".md")) continue;
           const info = readStatEst(join4(rDir, name), "plugin", pDirReal, `${dir}/rules/${name}`);
           if (info) ruleFiles.push(info);
         }
@@ -1875,7 +1761,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
     for (const sub of [join4(ws, ".agent", "rules"), join4(ws, ".gemini", "rules")]) {
       try {
         for (const name of readdirSync3(sub)) {
-          if (!name.endsWith(".md")) continue;
+          if (!name.toLowerCase().endsWith(".md")) continue;
           const info = readStatEst(join4(sub, name), "workspace", wsReal, `${wsName}/${name}`);
           if (info) ruleFiles.push(info);
         }
@@ -3425,6 +3311,19 @@ function loadStepDetail(appData, convId, stepIndex) {
 // src/server/fleet.ts
 var swarmScanCache = /* @__PURE__ */ new Map();
 var SWARM_SCAN_TTL_MS = 5e3;
+var SESSION_SWARM_SCAN_TTL_MS = 45e3;
+function brainDirsMtimeSig(appDataDirs) {
+  const parts = [];
+  for (const appData of appDataDirs) {
+    try {
+      const st = statSync4(join5(appData, "brain"));
+      parts.push(`${appData}:${st.mtimeMs}`);
+    } catch {
+      parts.push(`${appData}:0`);
+    }
+  }
+  return parts.join("|");
+}
 function readJsonSafe(path) {
   try {
     if (!existsSync3(path)) return null;
@@ -3433,7 +3332,7 @@ function readJsonSafe(path) {
     return null;
   }
 }
-function findSwarmForConversation(appDataDirs, convId, force = false) {
+function findSwarmForConversation(appDataDirs, convId, force = false, scanTtlMs = SWARM_SCAN_TTL_MS) {
   if (!convId || !ID_RE.test(convId)) return null;
   for (const appData of appDataDirs) {
     const swarmDir = join5(appData, "brain", convId, ".system_generated", "swarm");
@@ -3444,8 +3343,9 @@ function findSwarmForConversation(appDataDirs, convId, force = false) {
   }
   const dirKey = appDataDirs.join("|");
   const now = Date.now();
+  const mtimeSig = brainDirsMtimeSig(appDataDirs);
   let bucket = swarmScanCache.get(dirKey);
-  if (force || !bucket || now - bucket.scannedAt > SWARM_SCAN_TTL_MS) {
+  if (force || !bucket || bucket.brainMtimeSig !== mtimeSig || now - bucket.scannedAt > scanTtlMs) {
     const byConv = /* @__PURE__ */ new Map();
     for (const appData of appDataDirs) {
       const brainDir = join5(appData, "brain");
@@ -3471,7 +3371,7 @@ function findSwarmForConversation(appDataDirs, convId, force = false) {
         }
       }
     }
-    bucket = { scannedAt: now, byConv };
+    bucket = { scannedAt: now, brainMtimeSig: mtimeSig, byConv };
     swarmScanCache.set(dirKey, bucket);
     if (swarmScanCache.size > 16) {
       const oldest = swarmScanCache.keys().next().value;
@@ -3483,6 +3383,9 @@ function findSwarmForConversation(appDataDirs, convId, force = false) {
   const freshMembers = readJsonSafe(join5(ref.swarmDir, "members.json"));
   if (!freshMembers?.members) return null;
   return { ...ref, membersFile: freshMembers };
+}
+function hasSwarmForConversation(appDataDirs, convId, force = false) {
+  return Boolean(findSwarmForConversation(appDataDirs, convId, force, SESSION_SWARM_SCAN_TTL_MS));
 }
 function locateAppData(appDataDirs, convId) {
   for (const d of appDataDirs) {
@@ -3622,10 +3525,13 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       if (info.killed) killedSet.add(mid);
     }
   }
-  const [rootChildren, convChildren] = await Promise.all([
-    listChildConversations(rootId, opts.force === true),
-    convId !== rootId ? listChildConversations(convId, opts.force === true) : Promise.resolve([])
+  const [rootChildrenRes, convChildrenRes] = await Promise.all([
+    listChildConversationsDetailed(rootId, opts.force === true),
+    convId !== rootId ? listChildConversationsDetailed(convId, opts.force === true) : Promise.resolve({ items: [], failed: false })
   ]);
+  const childRpcFailed = rootChildrenRes.failed || convChildrenRes.failed;
+  const rootChildren = rootChildrenRes.items;
+  const convChildren = convChildrenRes.items;
   for (const child of rootChildren) {
     agentIds.add(child.id);
     if (!parentMap.has(child.id)) {
@@ -3756,6 +3662,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         if (argPrompt) fullPrompt = clipText(argPrompt, 4e3);
       }
       const descText = fullPrompt || target?.duty || "";
+      const delegationStatus = sub.status === "ERROR" && target?.status !== "running" ? "failed" : target?.status || sub.status;
       events.push({
         id: `del-${agent.id}-${sub.stepIndex}`,
         seq: evtSeq++,
@@ -3767,11 +3674,11 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         toName,
         preview: oneLine(descText || `\u59D4\u6D3E\u4EFB\u52A1\u7ED9 ${sub.role}`, 180),
         text: descText || `\u59D4\u6D3E ${sub.role} (${sub.typeName || "subagent"}, model: ${sub.model})`,
-        status: target?.status || sub.status,
+        status: delegationStatus,
         convId: agent.id,
         stepIndex: sub.stepIndex
       });
-      const taskStatus = target?.status === "running" ? "in_progress" : target?.status === "failed" || target?.status === "killed" || !target && sub.status === "ERROR" ? "failed" : target?.hasTranscript ? "done" : "pending";
+      const taskStatus = target?.status === "running" ? "in_progress" : target?.status === "failed" || target?.status === "killed" || sub.status === "ERROR" ? "failed" : target?.hasTranscript ? "done" : "pending";
       tasks.push({
         id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
         subject: sub.role,
@@ -3859,6 +3766,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
             const text = String(row.text || "");
             const mentionMatches = [...text.matchAll(/@([a-z0-9_-]+)/gi)].map((m) => m[1]);
             const firstTarget = mentionMatches.map((m) => agentByName.get(m.toLowerCase())).find(Boolean);
+            const isAllMention = mentionMatches.some((m) => m.toLowerCase() === "all");
             const tMs = row.time ? Date.parse(row.time) : 0;
             events.push({
               id: `board-${row.seq ?? evtSeq}`,
@@ -3867,8 +3775,8 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
               kind: "board",
               fromId: fromAgent?.id || fromName,
               fromName: fromAgent?.name || fromName,
-              toId: firstTarget?.id || rootId,
-              toName: firstTarget?.name || (mentionMatches.includes("all") ? "@all" : "Board"),
+              toId: firstTarget?.id || (isAllMention ? "__all__" : "__board__"),
+              toName: firstTarget?.name || (isAllMention ? "@all" : "Board"),
               preview: oneLine(text, 160),
               text,
               mentions: mentionMatches
@@ -3919,16 +3827,18 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       messages: events.length
     }
   };
-  fleetSnapCache.set(cacheKey, {
-    fingerprint,
-    builtAt: Date.now(),
-    agentIds: orderedIds,
-    swarmDir: swarm?.swarmDir,
-    snapshot
-  });
-  if (fleetSnapCache.size > 24) {
-    const first = fleetSnapCache.keys().next().value;
-    if (first !== void 0) fleetSnapCache.delete(first);
+  if (!childRpcFailed) {
+    fleetSnapCache.set(cacheKey, {
+      fingerprint,
+      builtAt: Date.now(),
+      agentIds: orderedIds,
+      swarmDir: swarm?.swarmDir,
+      snapshot
+    });
+    if (fleetSnapCache.size > 24) {
+      const first = fleetSnapCache.keys().next().value;
+      if (first !== void 0) fleetSnapCache.delete(first);
+    }
   }
   return snapshot;
 }
@@ -5105,6 +5015,14 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     else if (archived) archivedSessions++;
     else activeSessions++;
     let sessBilled = 0;
+    let sessInput = 0;
+    let sessCacheRead = 0;
+    let sessOutput = 0;
+    let sessTurns = 0;
+    let sessLlmCalls = 0;
+    let sessToolCalls = 0;
+    let sessCompactions = 0;
+    let sessActiveMs = 0;
     const sessSlices = emptyBilledSlices();
     const sessSkillNames = /* @__PURE__ */ new Set();
     const sessToolNames = /* @__PURE__ */ new Set();
@@ -5113,6 +5031,14 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       for (const [day, d] of Object.entries(s.daily)) {
         if (day < from || day > to) continue;
         sessBilled += d.billedTokens;
+        sessInput += d.inputTokens;
+        sessCacheRead += d.cacheReadTokens;
+        sessOutput += d.outputTokens;
+        sessTurns += d.userTurns;
+        sessLlmCalls += d.llmCalls;
+        sessToolCalls += d.toolCalls;
+        sessCompactions += d.compactions;
+        sessActiveMs += d.activeMs;
         billedTokens += d.billedTokens;
         totalTurns += d.userTurns;
         totalInput += d.inputTokens;
@@ -5169,6 +5095,14 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       }
     } else {
       sessBilled = s.billedTokens;
+      sessInput = s.inputTokens;
+      sessCacheRead = s.cacheReadTokens;
+      sessOutput = s.outputTokens;
+      sessTurns = s.turns;
+      sessLlmCalls = s.llmCalls;
+      sessToolCalls = s.toolCalls;
+      sessCompactions = s.compactions;
+      sessActiveMs = s.activeMs;
       billedTokens += s.billedTokens;
       totalTurns += s.turns;
       totalInput += s.inputTokens;
@@ -5232,6 +5166,9 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         catSessionsMap.set(key, list);
       }
     }
+    const sessPromptTotal = sessInput + sessCacheRead;
+    const sessCacheHitRate = sliceByDay ? sessPromptTotal > 0 ? sessCacheRead / sessPromptTotal : 0 : s.cacheHitRate;
+    const sessSteps = sliceByDay ? Math.min(s.steps, sessTurns + sessLlmCalls + sessToolCalls + sessCompactions) : s.steps;
     sessions.push({
       id: s.id,
       title,
@@ -5245,19 +5182,19 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       isCurrent: s.id === opts.currentConvId,
       model: s.model,
       shortModel: s.shortModel,
-      turns: s.turns,
-      steps: s.steps,
-      billedTokens: s.billedTokens,
-      inputTokens: s.inputTokens,
-      cacheReadTokens: s.cacheReadTokens,
-      outputTokens: s.outputTokens,
+      turns: sessTurns,
+      steps: sessSteps,
+      billedTokens: sessBilled,
+      inputTokens: sessInput,
+      cacheReadTokens: sessCacheRead,
+      outputTokens: sessOutput,
       currentPromptTokens: s.currentPromptTokens,
       contextWindow: s.contextWindow,
       occupancyPct: s.contextWindow > 0 ? Math.min(100, s.currentPromptTokens / s.contextWindow * 100) : 0,
-      cacheHitRate: s.cacheHitRate,
-      compactions: s.compactions,
-      activeMs: s.activeMs,
-      toolCalls: s.toolCalls,
+      cacheHitRate: sessCacheHitRate,
+      compactions: sessCompactions,
+      activeMs: sessActiveMs,
+      toolCalls: sessToolCalls,
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
       days: Object.keys(s.daily),
@@ -5507,6 +5444,17 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
   const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
   const description = typeof data?.description === "string" ? data.description.trim() : void 0;
   const groups = [];
+  const seenBucketIds = /* @__PURE__ */ new Set();
+  const allocUniqueBucketId = (groupName, rawId, fallbackName) => {
+    const base = rawId || `${groupName}:${fallbackName}`;
+    let candidate = seenBucketIds.has(base) ? `${groupName}:${base}` : base;
+    let suffix = 2;
+    while (seenBucketIds.has(candidate)) {
+      candidate = `${groupName}:${base}#${suffix++}`;
+    }
+    seenBucketIds.add(candidate);
+    return candidate;
+  };
   for (const rg of rawGroups) {
     if (!rg || typeof rg !== "object") continue;
     const gObj = rg;
@@ -5524,7 +5472,7 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
       const name = typeof bObj.name === "string" ? bObj.name.trim() : id;
       if (!name) continue;
       buckets.push({
-        id: id || `${gName}:${name}`,
+        id: allocUniqueBucketId(gName, id, name),
         name,
         window: normalizeWindow(bObj.window, id, name),
         remainingFraction: frac,
@@ -5553,7 +5501,7 @@ function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
       if (frac === null) continue;
       const list = byGroup.get(gName) || [];
       list.push({
-        id: `${gName}:${bName}`,
+        id: allocUniqueBucketId(gName, "", bName),
         name: bName,
         window: normalizeWindow(void 0, "", bName),
         remainingFraction: frac,
@@ -5581,6 +5529,7 @@ function sanitizeCachedUsage(raw) {
   }
   if (!Array.isArray(obj.groups) || obj.groups.length === 0) return null;
   const groups = [];
+  const seenIds = /* @__PURE__ */ new Set();
   for (const rg of obj.groups) {
     if (!rg || typeof rg !== "object") return null;
     const g = rg;
@@ -5590,10 +5539,15 @@ function sanitizeCachedUsage(raw) {
       if (!rb || typeof rb !== "object") return null;
       const b = rb;
       const frac = clampFraction(b.remainingFraction);
-      if (typeof b.id !== "string" || typeof b.name !== "string" || frac === null) return null;
+      if (typeof b.id !== "string" || !b.id.trim() || typeof b.name !== "string" || frac === null) return null;
       const win = b.window === "5h" || b.window === "weekly" || b.window === "other" ? b.window : "other";
+      let id = b.id.trim();
+      if (seenIds.has(id)) id = `${g.name.trim()}:${id}`;
+      let suffix = 2;
+      while (seenIds.has(id)) id = `${g.name.trim()}:${b.id.trim()}#${suffix++}`;
+      seenIds.add(id);
       buckets.push({
-        id: b.id,
+        id,
         name: b.name,
         window: win,
         remainingFraction: frac,
@@ -5868,7 +5822,7 @@ app.api(
 );
 app.api(
   "/api/session",
-  (data) => {
+  async (data) => {
     const conv = String(data.conversationId || app.config.conversationId || "").trim();
     const appDataDirs = findAppDataDirs();
     if (!conv || !ID_RE.test(conv)) {
@@ -5887,7 +5841,7 @@ app.api(
       };
     }
     const forceRefresh = data.refresh === "1" || data.refresh === "true";
-    const meta = getCachedConvMeta(conv);
+    const meta = forceRefresh ? await ensureConversationMeta(conv, 800, true) : getCachedConvMeta(conv, false);
     const snap = analyzeConversation(appData, conv, {
       running: meta?.runState === "RUN_STATE_RUNNING",
       project: meta?.projectId || void 0,
@@ -5924,6 +5878,9 @@ app.api(
       title = subagentRole ? `\u5B50\u4EE3\u7406 \xB7 ${subagentRole}` : `\u5B50\u4EE3\u7406 \xB7 ${conv.slice(0, 8)}`;
     }
     const running = meta?.runState === "RUN_STATE_RUNNING";
+    const hasFleet = Boolean(
+      snap.summary.hasFleet || parentConversationId || hasSwarmForConversation(appDataDirs, conv, false)
+    );
     const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
     const proj = resolveProjectDisplay(
       meta?.projectId || snap.summary.project,
@@ -5934,7 +5891,7 @@ app.api(
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ""}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
     const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(",")}` : "";
-    const rawEtag = `${snap.etag}|${title}|${running ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const rawEtag = `${snap.etag}|${title}|${running ? "1" : "0"}|${hasFleet ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
     const etag = createHash2("sha256").update(rawEtag).digest("hex").slice(0, 32);
     if (!forceRefresh && data.etag && data.etag === etag) {
       return {
@@ -5953,6 +5910,7 @@ app.api(
       summary: {
         ...snap.summary,
         running,
+        hasFleet,
         project: proj.id !== "__unlinked__" ? proj.name : void 0,
         projectId,
         ...parentConversationId ? { parentConversationId } : {},
@@ -5999,31 +5957,6 @@ app.api(
     const detail = loadRuleDetail(rulePath, workspaceRoots);
     if (!detail) return jsonError(404, "Rule file not found or not allowed");
     return detail;
-  },
-  "GET"
-);
-app.api(
-  "/api/session/delta",
-  (data) => {
-    const conv = String(data.conversationId || app.config.conversationId || "").trim();
-    if (!conv || !ID_RE.test(conv)) return jsonError(400, "Invalid conversationId");
-    const appDataDirs = findAppDataDirs();
-    const appData = locateConversationAppData(appDataDirs, conv);
-    if (!appData) return jsonError(404, "Conversation transcript not found");
-    const snap = analyzeConversation(appData, conv);
-    if (!snap) return jsonError(404, "Snapshot unavailable");
-    const parseOptSeq = (raw) => {
-      if (raw === void 0 || raw === null || raw === "") return null;
-      if (typeof raw === "number") return Number.isInteger(raw) && raw >= 0 ? raw : void 0;
-      if (typeof raw === "string" && /^\d+$/.test(raw.trim())) return Number(raw.trim());
-      return void 0;
-    };
-    const seq = parseOptSeq(data.seq);
-    const baseSeq = parseOptSeq(data.baseSeq);
-    if (seq === void 0 || baseSeq === void 0) {
-      return jsonError(400, "Invalid seq or baseSeq");
-    }
-    return computeStepDelta(snap.nodes, snap.requests, snap.current, seq, baseSeq);
   },
   "GET"
 );

@@ -1516,6 +1516,14 @@ export function buildInsightsSnapshot(
     else activeSessions++;
 
     let sessBilled = 0;
+    let sessInput = 0;
+    let sessCacheRead = 0;
+    let sessOutput = 0;
+    let sessTurns = 0;
+    let sessLlmCalls = 0;
+    let sessToolCalls = 0;
+    let sessCompactions = 0;
+    let sessActiveMs = 0;
     const sessSlices = emptyBilledSlices();
     const sessSkillNames = new Set<string>();
     const sessToolNames = new Set<string>();
@@ -1524,6 +1532,14 @@ export function buildInsightsSnapshot(
       for (const [day, d] of Object.entries(s.daily)) {
         if (day < from || day > to) continue;
         sessBilled += d.billedTokens;
+        sessInput += d.inputTokens;
+        sessCacheRead += d.cacheReadTokens;
+        sessOutput += d.outputTokens;
+        sessTurns += d.userTurns;
+        sessLlmCalls += d.llmCalls;
+        sessToolCalls += d.toolCalls;
+        sessCompactions += d.compactions;
+        sessActiveMs += d.activeMs;
         billedTokens += d.billedTokens;
         totalTurns += d.userTurns;
         totalInput += d.inputTokens;
@@ -1580,6 +1596,14 @@ export function buildInsightsSnapshot(
       }
     } else {
       sessBilled = s.billedTokens;
+      sessInput = s.inputTokens;
+      sessCacheRead = s.cacheReadTokens;
+      sessOutput = s.outputTokens;
+      sessTurns = s.turns;
+      sessLlmCalls = s.llmCalls;
+      sessToolCalls = s.toolCalls;
+      sessCompactions = s.compactions;
+      sessActiveMs = s.activeMs;
       billedTokens += s.billedTokens;
       totalTurns += s.turns;
       totalInput += s.inputTokens;
@@ -1647,6 +1671,16 @@ export function buildInsightsSnapshot(
       }
     }
 
+    const sessPromptTotal = sessInput + sessCacheRead;
+    const sessCacheHitRate = sliceByDay
+      ? sessPromptTotal > 0
+        ? sessCacheRead / sessPromptTotal
+        : 0
+      : s.cacheHitRate;
+    const sessSteps = sliceByDay
+      ? Math.min(s.steps, sessTurns + sessLlmCalls + sessToolCalls + sessCompactions)
+      : s.steps;
+
     sessions.push({
       id: s.id,
       title,
@@ -1660,19 +1694,19 @@ export function buildInsightsSnapshot(
       isCurrent: s.id === opts.currentConvId,
       model: s.model,
       shortModel: s.shortModel,
-      turns: s.turns,
-      steps: s.steps,
-      billedTokens: s.billedTokens,
-      inputTokens: s.inputTokens,
-      cacheReadTokens: s.cacheReadTokens,
-      outputTokens: s.outputTokens,
+      turns: sessTurns,
+      steps: sessSteps,
+      billedTokens: sessBilled,
+      inputTokens: sessInput,
+      cacheReadTokens: sessCacheRead,
+      outputTokens: sessOutput,
       currentPromptTokens: s.currentPromptTokens,
       contextWindow: s.contextWindow,
       occupancyPct: s.contextWindow > 0 ? Math.min(100, (s.currentPromptTokens / s.contextWindow) * 100) : 0,
-      cacheHitRate: s.cacheHitRate,
-      compactions: s.compactions,
-      activeMs: s.activeMs,
-      toolCalls: s.toolCalls,
+      cacheHitRate: sessCacheHitRate,
+      compactions: sessCompactions,
+      activeMs: sessActiveMs,
+      toolCalls: sessToolCalls,
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
       days: Object.keys(s.daily),
