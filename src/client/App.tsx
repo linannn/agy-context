@@ -14,7 +14,9 @@ import {
   fetchInsights,
   fetchRecent,
   fetchSession,
+  fetchUiPrefs,
   fetchUsage,
+  saveUiPrefs,
 } from './api.ts';
 import { initHostThemeSync } from './settings.ts';
 import { OverviewTab, type OverviewBucketKey } from './components/OverviewTab.tsx';
@@ -80,11 +82,62 @@ export function App() {
   const [usageSyncing, setUsageSyncing] = useState(false);
   const [quotaNow, setQuotaNow] = useState(() => Date.now());
   const [selectedQuotaIds, setSelectedQuotaIds] = useState<string[]>(() => loadSelectedQuotaIds());
+  const quotaPrefDirtyRef = useRef(false);
+  const quotaPrefPendingRef = useRef<string[] | null>(null);
+  const quotaPrefSavingRef = useRef(false);
 
-  const handleChangeSelectedQuotaIds = useCallback((next: string[]) => {
-    setSelectedQuotaIds(next);
-    saveSelectedQuotaIds(next);
+  const flushQuotaPrefSave = useCallback(() => {
+    if (quotaPrefSavingRef.current) return;
+    const next = quotaPrefPendingRef.current;
+    if (!next) return;
+    quotaPrefPendingRef.current = null;
+    quotaPrefSavingRef.current = true;
+    void saveUiPrefs({ selectedQuotaBucketIds: next })
+      .catch(() => {
+        // keep optimistic local state if sidecar prefs write transiently fails
+      })
+      .finally(() => {
+        quotaPrefSavingRef.current = false;
+        if (quotaPrefPendingRef.current) {
+          flushQuotaPrefSave();
+        }
+      });
   }, []);
+
+  const handleChangeSelectedQuotaIds = useCallback(
+    (next: string[]) => {
+      quotaPrefDirtyRef.current = true;
+      setSelectedQuotaIds(next);
+      saveSelectedQuotaIds(next);
+      quotaPrefPendingRef.current = next;
+      flushQuotaPrefSave();
+    },
+    [flushQuotaPrefSave],
+  );
+
+  useEffect(() => {
+    let alive = true;
+    void fetchUiPrefs()
+      .then((prefs) => {
+        if (!alive || quotaPrefDirtyRef.current) return;
+        if (prefs.persisted) {
+          setSelectedQuotaIds(prefs.selectedQuotaBucketIds);
+          saveSelectedQuotaIds(prefs.selectedQuotaBucketIds);
+        } else {
+          const localIds = loadSelectedQuotaIds();
+          if (localIds.length > 0) {
+            quotaPrefPendingRef.current = localIds;
+            flushQuotaPrefSave();
+          }
+        }
+      })
+      .catch(() => {
+        // ignore prefs hydration errors
+      });
+    return () => {
+      alive = false;
+    };
+  }, [flushQuotaPrefSave]);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
@@ -791,14 +844,23 @@ export function App() {
             ) : null}
 
             {displaySnap?.found && displaySnap.counts.compactions > 0 ? (
-              <button
-                type="button"
-                className="ci-badge ci-badge-violet ci-badge-btn"
-                title="点击跳转到时间线「会话关键事件」查看压缩记录"
-                onClick={handleJumpCompactions}
-              >
-                {displaySnap.counts.compactions} 次压缩
-              </button>
+              tab === 'insights' ? (
+                <span
+                  className="ci-badge ci-badge-violet"
+                  title={`当前会话共发生 ${displaySnap.counts.compactions} 次压缩`}
+                >
+                  {displaySnap.counts.compactions} 次压缩
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="ci-badge ci-badge-violet ci-badge-btn"
+                  title="点击跳转到时间线「会话关键事件」查看压缩记录"
+                  onClick={handleJumpCompactions}
+                >
+                  {displaySnap.counts.compactions} 次压缩
+                </button>
+              )
             ) : null}
 
             {quotaBadge ? (

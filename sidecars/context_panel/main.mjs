@@ -1,7 +1,7 @@
 // src/server/main.ts
 import { createHash as createHash2 } from "node:crypto";
-import { readFileSync as readFileSync6 } from "node:fs";
-import { dirname as dirname5, join as join8 } from "node:path";
+import { readFileSync as readFileSync7 } from "node:fs";
+import { dirname as dirname6, join as join9 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
@@ -5570,24 +5570,139 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   };
 }
 
-// src/server/usage.ts
-import { execFile } from "node:child_process";
-import { accessSync as accessSync2, constants as constants2, existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5, statSync as statSync6 } from "node:fs";
+// src/server/prefs.ts
+import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5 } from "node:fs";
 import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
 import { dirname as dirname4, join as join7 } from "node:path";
+var MAX_QUOTA_IDS = 64;
+var MAX_QUOTA_ID_LEN = 200;
+var cachedPrefs = null;
+var loadedDisk = false;
+var diskWriteSeq2 = 0;
+var diskWriteInFlight2 = false;
+var diskWritePending = null;
+var diskWritePromise2 = null;
+function prefsFilePath() {
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join7(homedir5(), ".cache", "agy-context");
+  return join7(dir, "ui-prefs.v1.json");
+}
+function sanitizeQuotaBucketIds(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > MAX_QUOTA_ID_LEN || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_QUOTA_IDS) break;
+  }
+  return out;
+}
+function loadPrefsOnce() {
+  if (loadedDisk && cachedPrefs) return cachedPrefs;
+  loadedDisk = true;
+  const p = prefsFilePath();
+  if (existsSync5(p)) {
+    try {
+      const parsed = JSON.parse(readFileSync5(p, "utf-8"));
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.selectedQuotaBucketIds)) {
+        cachedPrefs = {
+          selectedQuotaBucketIds: sanitizeQuotaBucketIds(parsed.selectedQuotaBucketIds),
+          persisted: true
+        };
+        return cachedPrefs;
+      }
+    } catch {
+    }
+  }
+  cachedPrefs = {
+    selectedQuotaBucketIds: [],
+    persisted: false
+  };
+  return cachedPrefs;
+}
+async function writeDiskPrefsAtomically(path, payload) {
+  mkdirSync2(dirname4(path), { recursive: true });
+  const tmp = `${path}.tmp.${process.pid}.${++diskWriteSeq2}`;
+  try {
+    await writeFile2(tmp, JSON.stringify(payload), "utf-8");
+    await rename2(tmp, path);
+  } catch (err) {
+    try {
+      await unlink2(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+function scheduleDiskWrite(payload) {
+  diskWritePending = { path: prefsFilePath(), payload };
+  if (diskWriteInFlight2 && diskWritePromise2) return diskWritePromise2;
+  diskWriteInFlight2 = true;
+  let run;
+  run = (async () => {
+    try {
+      while (diskWritePending) {
+        const next = diskWritePending;
+        diskWritePending = null;
+        try {
+          await writeDiskPrefsAtomically(next.path, next.payload);
+        } catch {
+        }
+      }
+    } finally {
+      diskWriteInFlight2 = false;
+      if (diskWritePromise2 === run) diskWritePromise2 = null;
+    }
+  })();
+  diskWritePromise2 = run;
+  return run;
+}
+function getUiPrefs() {
+  const cur = loadPrefsOnce();
+  return {
+    selectedQuotaBucketIds: [...cur.selectedQuotaBucketIds],
+    persisted: cur.persisted
+  };
+}
+async function updateUiPrefs(patch) {
+  const cur = loadPrefsOnce();
+  const nextIds = patch.selectedQuotaBucketIds !== void 0 ? sanitizeQuotaBucketIds(patch.selectedQuotaBucketIds) : cur.selectedQuotaBucketIds;
+  cachedPrefs = {
+    selectedQuotaBucketIds: nextIds,
+    persisted: true
+  };
+  await scheduleDiskWrite({
+    version: 1,
+    selectedQuotaBucketIds: nextIds
+  });
+  return {
+    selectedQuotaBucketIds: [...nextIds],
+    persisted: true
+  };
+}
+
+// src/server/usage.ts
+import { execFile } from "node:child_process";
+import { accessSync as accessSync2, constants as constants2, existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
+import { rename as rename3, unlink as unlink3, writeFile as writeFile3 } from "node:fs/promises";
+import { homedir as homedir6 } from "node:os";
+import { dirname as dirname5, join as join8 } from "node:path";
 var USAGE_TTL_MS = 5 * 6e4;
 var USAGE_FAIL_BACKOFF_MS = 6e4;
 var USAGE_CLI_MISS_BACKOFF_MS = 5 * 6e4;
 var USAGE_EXEC_TIMEOUT_MS = 15e3;
 var cachedUsage = null;
-var loadedDisk = false;
+var loadedDisk2 = false;
 var lastFailure = null;
 var inFlight = null;
-var diskWriteSeq2 = 0;
-var diskWriteInFlight2 = false;
-var diskWritePending = null;
-var diskWritePromise2 = null;
+var diskWriteSeq3 = 0;
+var diskWriteInFlight3 = false;
+var diskWritePending2 = null;
+var diskWritePromise3 = null;
 function defaultExec(bin, args, timeoutMs) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -5614,8 +5729,8 @@ function defaultExec(bin, args, timeoutMs) {
 }
 var execFn = defaultExec;
 function usageCachePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join7(homedir5(), ".cache", "agy-context");
-  return join7(dir, "usage-cache.v1.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join8(homedir6(), ".cache", "agy-context");
+  return join8(dir, "usage-cache.v1.json");
 }
 function isExecutableFile(p) {
   try {
@@ -5631,9 +5746,9 @@ function resolveAgyBinary() {
   if (envBin) {
     return isExecutableFile(envBin) ? envBin : null;
   }
-  const home = homedir5();
+  const home = homedir6();
   const candidates = [
-    join7(home, ".local", "bin", "agy"),
+    join8(home, ".local", "bin", "agy"),
     "/opt/homebrew/bin/agy",
     "/usr/local/bin/agy",
     "/usr/bin/agy"
@@ -5645,7 +5760,7 @@ function resolveAgyBinary() {
   for (const dir of pathEnv.split(":")) {
     const trimmed = dir.trim();
     if (!trimmed) continue;
-    const full = join7(trimmed, "agy");
+    const full = join8(trimmed, "agy");
     if (isExecutableFile(full)) return full;
   }
   return null;
@@ -5877,12 +5992,12 @@ function sanitizeCachedUsage(raw) {
   };
 }
 function loadUsageCacheOnce() {
-  if (loadedDisk) return;
-  loadedDisk = true;
+  if (loadedDisk2) return;
+  loadedDisk2 = true;
   const p = usageCachePath();
   try {
-    if (!existsSync5(p)) return;
-    const parsed = JSON.parse(readFileSync5(p, "utf-8"));
+    if (!existsSync6(p)) return;
+    const parsed = JSON.parse(readFileSync6(p, "utf-8"));
     if (parsed?.version === 1) {
       const clean = sanitizeCachedUsage(parsed.snapshot);
       if (clean) cachedUsage = clean;
@@ -5891,27 +6006,27 @@ function loadUsageCacheOnce() {
   }
 }
 function flushUsageCache(p, snap) {
-  if (diskWriteInFlight2) {
-    diskWritePending = { path: p, snapshot: snap };
+  if (diskWriteInFlight3) {
+    diskWritePending2 = { path: p, snapshot: snap };
     return;
   }
-  diskWriteInFlight2 = true;
-  diskWritePending = null;
-  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq2}.tmp`;
+  diskWriteInFlight3 = true;
+  diskWritePending2 = null;
+  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq3}.tmp`;
   try {
-    mkdirSync2(dirname4(p), { recursive: true, mode: 448 });
+    mkdirSync3(dirname5(p), { recursive: true, mode: 448 });
     const payload = JSON.stringify({ version: 1, snapshot: snap });
-    const run = writeFile2(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename2(tmp, p)).catch(() => unlink2(tmp).catch(() => {
+    const run = writeFile3(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename3(tmp, p)).catch(() => unlink3(tmp).catch(() => {
     })).finally(() => {
-      diskWriteInFlight2 = false;
-      if (diskWritePromise2 === run) diskWritePromise2 = null;
-      const next = diskWritePending;
-      diskWritePending = null;
+      diskWriteInFlight3 = false;
+      if (diskWritePromise3 === run) diskWritePromise3 = null;
+      const next = diskWritePending2;
+      diskWritePending2 = null;
       if (next) flushUsageCache(next.path, next.snapshot);
     });
-    diskWritePromise2 = run;
+    diskWritePromise3 = run;
   } catch {
-    diskWriteInFlight2 = false;
+    diskWriteInFlight3 = false;
   }
 }
 function saveUsageCache(snap) {
@@ -6019,7 +6134,7 @@ function warmUsageCache() {
 }
 
 // src/server/main.ts
-var __dirname = dirname5(fileURLToPath(import.meta.url));
+var __dirname = dirname6(fileURLToPath(import.meta.url));
 var STATIC_ROUTES = {
   "/styles.css": ["styles.css", "text/css"],
   "/app.js": ["app.js", "application/javascript"]
@@ -6028,7 +6143,7 @@ var staticAssetCache = /* @__PURE__ */ new Map();
 function readStaticAsset(file) {
   const hit = staticAssetCache.get(file);
   if (hit !== void 0) return hit;
-  const content = readFileSync6(join8(__dirname, file), "utf-8");
+  const content = readFileSync7(join9(__dirname, file), "utf-8");
   staticAssetCache.set(file, content);
   return content;
 }
@@ -6320,6 +6435,23 @@ app.api(
     return getUsageSnapshot(force);
   },
   "GET"
+);
+app.api(
+  "/api/prefs",
+  () => getUiPrefs(),
+  "GET"
+);
+app.api(
+  "/api/prefs/save",
+  async (data) => {
+    if (data.selectedQuotaBucketIds !== void 0 && !Array.isArray(data.selectedQuotaBucketIds)) {
+      return jsonError(400, "selectedQuotaBucketIds must be an array");
+    }
+    return updateUiPrefs({
+      selectedQuotaBucketIds: Array.isArray(data.selectedQuotaBucketIds) ? data.selectedQuotaBucketIds : []
+    });
+  },
+  "POST"
 );
 var bootDirs = findAppDataDirs();
 console.log(`[context_panel] starting; appDataDirs=${bootDirs.join(", ") || "(none)"}`);

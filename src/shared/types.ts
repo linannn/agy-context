@@ -695,6 +695,11 @@ export interface UsageGroup {
   buckets: UsageBucket[];
 }
 
+export interface UiPrefs {
+  selectedQuotaBucketIds: string[];
+  persisted: boolean;
+}
+
 export interface UsageSnapshot {
   available: boolean;
   reason?: 'cli_not_found' | 'exec_error' | 'parse_error';

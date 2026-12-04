@@ -59,6 +59,13 @@ import {
   resetUsageStateForTests,
   setUsageExecForTests,
 } from '../src/server/usage.ts';
+import {
+  flushUiPrefsForTests,
+  getUiPrefs,
+  resetUiPrefsForTests,
+  sanitizeQuotaBucketIds,
+  updateUiPrefs,
+} from '../src/server/prefs.ts';
 
 test('estimateTextTokens and distributeInteger invariants', () => {
   assert.equal(estimateTextTokens(''), 0);
@@ -2617,21 +2624,42 @@ test('Quota selection helpers deduplicate bucket IDs, fall back safely, and disa
   const fallback = effectiveSelectedQuotaIds(usage, ['non-existent-id']);
   assert.equal(fallback.size, 4);
 
-  // Single-group custom filter matching current model stays concise
+  // WYSIWYG badge: all 4 selected shows all 4 compactly grouped; unchecking 1 shows the remaining 3
+  const gemini5hId = usage.groups[0].buckets[0].id;
   const geminiWeeklyId = usage.groups[0].buckets[1].id;
+  const claude5hId = usage.groups[1].buckets[0].id;
+  const claudeWeeklyId = usage.groups[1].buckets[1].id;
+
+  const allFourBadge = buildQuotaBadgeSummary(usage, 'gemini-2.5-pro', [], Date.parse('2026-12-04T12:00:00Z'));
+  assert.equal(allFourBadge?.text, '额度 Gemini 5h 82%/周 27% · Claude/GPT 5h 100%/周 90%');
+  assert.equal(allFourBadge?.tone, 'warn');
+
+  const threeSelectedBadge = buildQuotaBadgeSummary(
+    usage,
+    'gemini-2.5-pro',
+    [gemini5hId, claude5hId, claudeWeeklyId],
+    Date.parse('2026-12-04T12:00:00Z'),
+  );
+  assert.equal(threeSelectedBadge?.text, '额度 Gemini 5h 82% · Claude/GPT 5h 100%/周 90%');
+  assert.equal(threeSelectedBadge?.tone, 'ok');
+
+  // Single-group selection in multi-group account always keeps group prefix so switching model never misleads
   const sameModelBadge = buildQuotaBadgeSummary(usage, 'gemini-2.5-pro', [geminiWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
-  assert.equal(sameModelBadge?.text, '额度 周 27%');
+  assert.equal(sameModelBadge?.text, '额度 Gemini 周 27%');
   assert.equal(sameModelBadge?.tone, 'warn');
 
-  // Single-group custom filter under a DIFFERENT model adds group prefix to avoid misleading user
   const mismatchedModelBadge = buildQuotaBadgeSummary(usage, 'claude_opus_4_6', [geminiWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
   assert.equal(mismatchedModelBadge?.text, '额度 Gemini 周 27%');
   assert.ok(mismatchedModelBadge?.title.includes('Gemini · 每周额度剩余 27%'));
 
-  // Cross-group custom filter prefixes each group
-  const claudeWeeklyId = usage.groups[1].buckets[1].id;
+  // Cross-group selection prefixes each group
   const multiBadge = buildQuotaBadgeSummary(usage, 'gemini-2.5-pro', [geminiWeeklyId, claudeWeeklyId], Date.parse('2026-12-04T12:00:00Z'));
   assert.equal(multiBadge?.text, '额度 Gemini 周 27% · Claude/GPT 周 90%');
+
+  // Single-group account omits redundant group prefix
+  const singleGroupUsage = { ...usage, groups: [usage.groups[0]] };
+  const singleGroupBadge = buildQuotaBadgeSummary(singleGroupUsage, 'gemini-2.5-pro', [], Date.parse('2026-12-04T12:00:00Z'));
+  assert.equal(singleGroupBadge?.text, '额度 5h 82% · 周 27%');
 
   // CR-5a: conflicting raw IDs must produce identical order-independent IDs regardless of group order
   const reversedRaw = JSON.stringify({
@@ -3264,6 +3292,55 @@ test('CR round 3: send_message completion, RUN_STATE_IDLE taskStatus, Swarm migr
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
     if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
     else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('UI prefs persist selectedQuotaBucketIds across sidecar restarts and sanitize invalid input', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-ui-prefs-'));
+  const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = root;
+  resetUiPrefsForTests();
+  try {
+    // Initially not persisted
+    const initial = getUiPrefs();
+    assert.deepEqual(initial, { selectedQuotaBucketIds: [], persisted: false });
+
+    // Save custom selection with duplicates & invalid values
+    const saved = await updateUiPrefs({
+      selectedQuotaBucketIds: ['Gemini Models:5h', '  ', 123, 'Gemini Models:5h', 'Claude and GPT models:weekly'],
+    });
+    assert.deepEqual(saved, {
+      selectedQuotaBucketIds: ['Gemini Models:5h', 'Claude and GPT models:weekly'],
+      persisted: true,
+    });
+    await flushUiPrefsForTests();
+
+    // Simulate plugin close & reopen (fresh in-memory state)
+    resetUiPrefsForTests();
+    const reloaded = getUiPrefs();
+    assert.deepEqual(reloaded, {
+      selectedQuotaBucketIds: ['Gemini Models:5h', 'Claude and GPT models:weekly'],
+      persisted: true,
+    });
+
+    // Resetting back to all-selected ([]) persists as persisted: true so stale localStorage won't resurrect old filter
+    await updateUiPrefs({ selectedQuotaBucketIds: [] });
+    await flushUiPrefsForTests();
+    resetUiPrefsForTests();
+    assert.deepEqual(getUiPrefs(), { selectedQuotaBucketIds: [], persisted: true });
+
+    // Corrupted prefs file falls back cleanly without throwing
+    writeFileSync(join(root, 'ui-prefs.v1.json'), '{bad json');
+    resetUiPrefsForTests();
+    assert.deepEqual(getUiPrefs(), { selectedQuotaBucketIds: [], persisted: false });
+
+    assert.deepEqual(sanitizeQuotaBucketIds(['a', 'b', 'a', 'x'.repeat(205)]), ['a', 'b']);
+  } finally {
+    await flushUiPrefsForTests();
+    resetUiPrefsForTests();
+    if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
     rmSync(root, { recursive: true, force: true });
   }
 });

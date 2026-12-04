@@ -98,51 +98,42 @@ export interface QuotaBadgeSummary {
 
 export function buildQuotaBadgeSummary(
   usage: UsageSnapshot | null,
-  modelName?: string,
+  _modelName?: string,
   selectedBucketIds: readonly string[] = [],
   nowMs = Date.now(),
 ): QuotaBadgeSummary | null {
   if (!usage || !usage.available || usage.groups.length === 0) return null;
 
-  const allIds = collectUsageBucketIds(usage);
   const activeSet = effectiveSelectedQuotaIds(usage, selectedBucketIds);
-  const isCustomFilter = activeSet.size > 0 && activeSet.size < allIds.length;
-  const modelGroup = pickUsageGroupForModel(usage, modelName);
+  const selectedGroups = usage.groups
+    .map((group) => ({
+      group,
+      buckets: sortBuckets(group.buckets).filter((b) => activeSet.has(b.id)),
+    }))
+    .filter((entry) => entry.buckets.length > 0);
 
-  let chosenPairs: Array<{ group: UsageGroup; bucket: UsageBucket }> = [];
-  if (isCustomFilter) {
-    for (const g of usage.groups) {
-      for (const b of sortBuckets(g.buckets)) {
-        if (activeSet.has(b.id)) chosenPairs.push({ group: g, bucket: b });
-      }
-    }
-  } else {
-    if (!modelGroup || modelGroup.buckets.length === 0) return null;
-    chosenPairs = sortBuckets(modelGroup.buckets).map((bucket) => ({ group: modelGroup, bucket }));
-  }
+  if (selectedGroups.length === 0) return null;
 
-  if (chosenPairs.length === 0) return null;
+  const showGroupPrefix = usage.groups.length > 1;
+  const multiGroup = selectedGroups.length > 1;
 
-  const distinctGroups = new Set(chosenPairs.map((p) => p.group.name));
-  const multiGroup = distinctGroups.size > 1;
-  const mismatchesModel =
-    isCustomFilter && Boolean(modelGroup && chosenPairs[0].group.name !== modelGroup.name);
-  const showGroupPrefix = multiGroup || mismatchesModel;
-
-  const parts = chosenPairs.map(({ group, bucket }) => {
-    const prefix = showGroupPrefix ? `${shortGroupLabel(group.name)} ` : '';
-    return `${prefix}${bucketShortLabel(bucket)} ${Math.round(bucket.remainingFraction * 100)}%`;
+  const groupParts = selectedGroups.map(({ group, buckets }) => {
+    const items = buckets.map((b) => `${bucketShortLabel(b)} ${Math.round(b.remainingFraction * 100)}%`);
+    if (!showGroupPrefix) return items.join(' · ');
+    return `${shortGroupLabel(group.name)} ${items.join('/')}`;
   });
-  const minFrac = Math.min(...chosenPairs.map((p) => p.bucket.remainingFraction));
-  const detailLines = chosenPairs.map(({ group, bucket }) => {
+
+  const allChosen = selectedGroups.flatMap(({ group, buckets }) => buckets.map((bucket) => ({ group, bucket })));
+  const minFrac = Math.min(...allChosen.map((p) => p.bucket.remainingFraction));
+  const detailLines = allChosen.map(({ group, bucket }) => {
     const pct = `${Math.round(bucket.remainingFraction * 100)}%`;
     const cd = fmtResetCountdown(bucket.resetTime, nowMs);
     const gPrefix = showGroupPrefix ? `${shortGroupLabel(group.name)} · ` : '';
     return `${gPrefix}${bucketFullLabel(bucket)}剩余 ${pct}${cd ? `（${cd}）` : ''}`;
   });
-  const headerLine = multiGroup ? '已选账号额度' : chosenPairs[0].group.name;
+  const headerLine = multiGroup ? '已选账号额度' : selectedGroups[0].group.name;
   return {
-    text: `额度 ${parts.join(' · ')}`,
+    text: `额度 ${groupParts.join(' · ')}`,
     title: `${headerLine}\n${detailLines.join('\n')}\n点击前往「洞察」查看或自定义显示项`,
     tone: quotaToneOf(minFrac),
   };

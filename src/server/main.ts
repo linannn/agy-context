@@ -23,6 +23,7 @@ import {
 } from './conversationService.ts';
 import { buildFleetSnapshot, hasSwarmForConversation, warmSwarmIndex } from './fleet.ts';
 import { buildInsightsSnapshot, syncSessionIntoInsights, triggerInsightsBackfill } from './insights.ts';
+import { getUiPrefs, updateUiPrefs } from './prefs.ts';
 import { getUsageSnapshot, warmUsageCache } from './usage.ts';
 import {
   analyzeConversation,
@@ -399,6 +400,27 @@ app.api(
     return getUsageSnapshot(force);
   },
   'GET',
+);
+
+app.api(
+  '/api/prefs',
+  () => getUiPrefs(),
+  'GET',
+);
+
+app.api(
+  '/api/prefs/save',
+  async (data: Record<string, unknown>) => {
+    if (data.selectedQuotaBucketIds !== undefined && !Array.isArray(data.selectedQuotaBucketIds)) {
+      return jsonError(400, 'selectedQuotaBucketIds must be an array');
+    }
+    return updateUiPrefs({
+      selectedQuotaBucketIds: Array.isArray(data.selectedQuotaBucketIds)
+        ? data.selectedQuotaBucketIds
+        : [],
+    });
+  },
+  'POST',
 );
 
 const bootDirs = findAppDataDirs();

@@ -6,6 +6,7 @@ import type {
   RuleDetailResponse,
   SessionSnapshot,
   StepDetailResponse,
+  UiPrefs,
   UsageSnapshot,
 } from '../shared/types.ts';
 
@@ -59,6 +60,24 @@ async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
     res = await window.sidecar.fetch(path, { method: 'GET' });
   } else {
     res = await fetch(path, signal ? { method: 'GET', signal } : { method: 'GET' });
+  }
+  if (!res.ok) {
+    throw new ApiError(path, res.status);
+  }
+  return (await res.json()) as T;
+}
+
+async function apiPost<T>(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+  const init: RequestInit = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+  let res: Response;
+  if (window.sidecar?.fetch) {
+    res = await window.sidecar.fetch(path, init);
+  } else {
+    res = await fetch(path, signal ? { ...init, signal } : init);
   }
   if (!res.ok) {
     throw new ApiError(path, res.status);
@@ -141,4 +160,12 @@ export function fetchInsights(
 
 export function fetchUsage(refresh = false, signal?: AbortSignal): Promise<UsageSnapshot> {
   return apiGet<UsageSnapshot>(refresh ? '/api/usage?refresh=1' : '/api/usage', signal);
+}
+
+export function fetchUiPrefs(signal?: AbortSignal): Promise<UiPrefs> {
+  return apiGet<UiPrefs>('/api/prefs', signal);
+}
+
+export function saveUiPrefs(patch: { selectedQuotaBucketIds: readonly string[] }, signal?: AbortSignal): Promise<UiPrefs> {
+  return apiPost<UiPrefs>('/api/prefs/save', { selectedQuotaBucketIds: [...patch.selectedQuotaBucketIds] }, signal);
 }
