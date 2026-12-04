@@ -462,9 +462,26 @@ let diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingSavePath: string | null = null;
 let diskWriteInFlight = false;
 let diskWritePendingPath: string | null = null;
+let diskWriteSeq = 0;
+let diskWritePromise: Promise<void> | null = null;
 let backfillTimer: ReturnType<typeof setTimeout> | null = null;
 let backfillGen = 0;
 let backfillPendingRecheck: { dirs: string[]; force: boolean } | null = null;
+const failedIndexMap = new Map<string, { mtime: number; size: number }>();
+
+function recordFailedIndex(id: string, mtime: number, size: number): void {
+  failedIndexMap.delete(id);
+  failedIndexMap.set(id, { mtime, size });
+  if (failedIndexMap.size > MAX_CORPUS_SESSIONS) {
+    const oldest = failedIndexMap.keys().next().value;
+    if (oldest !== undefined) failedIndexMap.delete(oldest);
+  }
+}
+
+function isKnownFailedIndex(id: string, mtime: number, size: number): boolean {
+  const prev = failedIndexMap.get(id);
+  return Boolean(prev && prev.mtime === mtime && prev.size === size);
+}
 
 function flushDiskCache(targetPath?: string): void {
   const p = targetPath || cacheFilePath();
@@ -474,7 +491,7 @@ function flushDiskCache(targetPath?: string): void {
   }
   diskWriteInFlight = true;
   diskWritePendingPath = null;
-  const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq}.tmp`;
   try {
     mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
     const sessions = Object.create(null) as Record<string, IndexedSessionSummary>;
@@ -485,19 +502,32 @@ function flushDiskCache(targetPath?: string): void {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
     const payload = JSON.stringify({ version: 5, sessions });
-    void writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
+    const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
-      .catch(() => {
-        void unlink(tmp).catch(() => {});
-      })
+      .catch(() => unlink(tmp).catch(() => {}))
       .finally(() => {
         diskWriteInFlight = false;
+        if (diskWritePromise === run) diskWritePromise = null;
         const nextPath = diskWritePendingPath;
         diskWritePendingPath = null;
         if (nextPath) flushDiskCache(nextPath);
       });
+    diskWritePromise = run;
   } catch {
     diskWriteInFlight = false;
+  }
+}
+
+export async function flushInsightsDiskCacheForTests(): Promise<void> {
+  if (diskSaveTimer) {
+    const p = pendingSavePath || cacheFilePath();
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+    pendingSavePath = null;
+    flushDiskCache(p);
+  }
+  while (diskWritePromise) {
+    await diskWritePromise;
   }
 }
 
@@ -528,6 +558,7 @@ export function resetInsightsStateForTests(): void {
   pendingSavePath = null;
   diskWritePendingPath = null;
   indexMap.clear();
+  failedIndexMap.clear();
   backfillState.total = 0;
   backfillState.indexed = 0;
   backfillState.running = false;
@@ -676,7 +707,7 @@ function indexSingleSession(
       d.userTurns += 1;
     } else if (n.type === 'GENERIC') {
       d.toolCalls += 1;
-      const tok = n.tokens || n.estTokens;
+      const tok = n.pending ? n.estTokens : n.tokens;
       const tName = n.tool || 'tool';
       if (!isUnsafeObjectKey(tName)) {
         d.tools[tName] = ownNum(d.tools, tName) + 1;
@@ -833,6 +864,7 @@ function indexSingleSession(
     cmdDurationMs,
     models,
   };
+  failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   return summary;
 }
@@ -843,6 +875,15 @@ export function triggerInsightsBackfill(
   skipIds?: ReadonlySet<string>,
 ): void {
   loadDiskCacheOnce();
+  if (force) {
+    if (!skipIds?.size) {
+      failedIndexMap.clear();
+    } else {
+      for (const id of [...failedIndexMap.keys()]) {
+        if (!skipIds.has(id)) failedIndexMap.delete(id);
+      }
+    }
+  }
   if (backfillState.running) {
     if (force) {
       // Cancel superseded background pass so manual forceRefresh re-indexes all stale sessions
@@ -864,6 +905,7 @@ export function triggerInsightsBackfill(
   const stale = discovered.filter((d) => {
     if (skipIds?.has(d.id)) return false;
     if (force) return true;
+    if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
     const hit = indexMap.get(d.id);
     return !hit || hit.mtime !== d.mtime || hit.size !== d.size;
   });
@@ -891,9 +933,11 @@ export function triggerInsightsBackfill(
         if (myGen !== backfillGen) return;
         const item = stale[i];
         try {
-          indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          if (!indexed) recordFailedIndex(item.id, item.mtime, item.size);
         } catch {
           // skip corrupt session instead of wedging backfill
+          recordFailedIndex(item.id, item.mtime, item.size);
         }
       }
       if (myGen !== backfillGen) return;
@@ -922,8 +966,8 @@ export function triggerInsightsBackfill(
   backfillTimer.unref?.();
 }
 
-function dateDaysAgo(daysAgo: number): string {
-  const d = new Date();
+function dateDaysAgo(daysAgo: number, now = new Date()): string {
+  const d = new Date(now.getTime());
   d.setHours(0, 0, 0, 0);
   d.setDate(d.getDate() - daysAgo);
   return toLocalDateKey(d.getTime());
@@ -939,11 +983,12 @@ function resolveRange(
   preset: InsightsPreset,
   customFrom?: string,
   customTo?: string,
+  now = new Date(),
 ): { from: string; to: string; sliceByDay: boolean; isCustomValid: boolean } {
-  const today = dateDaysAgo(0);
+  const today = dateDaysAgo(0, now);
   if (preset === 'today') return { from: today, to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === '7d') return { from: dateDaysAgo(6), to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === '30d') return { from: dateDaysAgo(29), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === '7d') return { from: dateDaysAgo(6, now), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === '30d') return { from: dateDaysAgo(29, now), to: today, sliceByDay: true, isCustomValid: false };
   if (preset === 'custom' && isValidDateKey(customFrom) && isValidDateKey(customTo)) {
     const [from, to] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
     return { from, to, sliceByDay: true, isCustomValid: true };
@@ -961,31 +1006,43 @@ export function buildInsightsSnapshot(
     forceRefresh?: boolean;
   } = {},
 ): InsightsSnapshot {
+  const now = new Date();
   loadDiskCacheOnce();
   const force = opts.forceRefresh === true;
-  if (force) invalidateConversationDirCache();
+  if (force) {
+    invalidateConversationDirCache();
+    failedIndexMap.clear();
+  }
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
 
   // Synchronously index only up to 4 newest stale sessions so first render stays snappy;
   // background backfill fills the remaining sessions in 30ms slices.
   let quickIndexed = 0;
+  let quickSucceeded = 0;
   const freshlyIndexed = new Set<string>();
   for (const item of discovered) {
+    if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
     const hit = indexMap.get(item.id);
     if (force || !hit || hit.mtime !== item.mtime || hit.size !== item.size) {
       if (quickIndexed < 4) {
-        indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+        try {
+          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          if (indexed) quickSucceeded++;
+          else recordFailedIndex(item.id, item.mtime, item.size);
+        } catch {
+          recordFailedIndex(item.id, item.mtime, item.size);
+        }
         freshlyIndexed.add(item.id);
         quickIndexed++;
       }
     }
   }
-  if (quickIndexed > 0) saveDiskCache();
+  if (quickSucceeded > 0) saveDiskCache();
   triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
 
   const preset: InsightsPreset = opts.preset || '7d';
-  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to);
+  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to, now);
   const convMetaMap = getAllCachedConvMeta();
   const skillCatalog = getLocalSkillCatalog();
 
@@ -1045,7 +1102,7 @@ export function buildInsightsSnapshot(
 
   const daily7: InsightsDailyPoint[] = [];
   for (let i = 6; i >= 0; i--) {
-    const day = dateDaysAgo(i);
+    const day = dateDaysAgo(i, now);
     const b = dayAgg.get(day);
     daily7.push({
       day,
@@ -1061,7 +1118,7 @@ export function buildInsightsSnapshot(
   let trend: InsightsDailyPoint[] = [];
   if (preset === 'today') {
     trendUnit = 'hour';
-    const today = dateDaysAgo(0);
+    const today = dateDaysAgo(0, now);
     for (let h = 0; h < 24; h++) {
       const hh = String(h).padStart(2, '0');
       const key = `${today} ${hh}`;
@@ -1081,7 +1138,7 @@ export function buildInsightsSnapshot(
   } else if (preset === '30d') {
     trendUnit = 'day';
     for (let i = 29; i >= 0; i--) {
-      const day = dateDaysAgo(i);
+      const day = dateDaysAgo(i, now);
       const b = dayAgg.get(day);
       trend.push({
         day,
@@ -1095,7 +1152,7 @@ export function buildInsightsSnapshot(
   } else {
     // 'all' or 'custom': use daily if <= 31 days span, otherwise aggregate by week
     const activeDays = [...dayAgg.keys()].filter((d) => d >= from && d <= to).sort();
-    const earliest = isCustomValid ? from : activeDays[0] || dateDaysAgo(6);
+    const earliest = isCustomValid ? from : activeDays[0] || dateDaysAgo(6, now);
     const latest = isCustomValid ? to : activeDays[activeDays.length - 1] || to;
     const spanDays = Math.max(
       1,
@@ -1154,7 +1211,7 @@ export function buildInsightsSnapshot(
 
   const heatmap56: InsightsDailyPoint[] = [];
   for (let i = 55; i >= 0; i--) {
-    const day = dateDaysAgo(i);
+    const day = dateDaysAgo(i, now);
     const b = dayAgg.get(day);
     heatmap56.push({
       day,
@@ -1166,7 +1223,7 @@ export function buildInsightsSnapshot(
   }
 
   // Dynamic Monday-aligned calendar heatmap: earliest active week to today, clamped to [26, 52] weeks
-  const todayStr = dateDaysAgo(0);
+  const todayStr = dateDaysAgo(0, now);
   const todayMondayStr = weekStartOf(todayStr);
   const minStartDate = new Date(`${todayMondayStr}T00:00:00`);
   minStartDate.setDate(minStartDate.getDate() - 25 * 7);

@@ -17,7 +17,7 @@ function linesOf(text: unknown): number {
   return text.endsWith('\n') ? n : n + 1;
 }
 
-export function canonicalExistingFileUri(target: string, uriCache?: Map<string, string | null>): string | null {
+function canonicalExistingFileUri(target: string, uriCache?: Map<string, string | null>): string | null {
   if (!target || typeof target !== 'string' || target.length > 4096 || !isAbsolute(target)) return null;
   if (/[\0\\]/.test(target)) return null;
   if (target.split('/').some((seg) => seg === '.' || seg === '..')) return null;
@@ -164,7 +164,7 @@ export function extractFileOps(input: {
     }>;
     const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
     for (const e of edits) {
-      if (!e?.path) continue;
+      if (typeof e?.path !== 'string' || !e.path.trim()) continue;
       const fullPath = resolveMaybeRelative(e.path, cwd);
       let added = 0;
       let removed = 0;
@@ -239,8 +239,8 @@ export function extractFileOps(input: {
     const queries = args.queries as Array<{ type?: string; pattern?: string; path?: string }>;
     const perTok = queries.length > 0 ? Math.round(tokens / queries.length) : tokens;
     for (const q of queries) {
-      if (!q?.pattern || q.type === 'git') continue;
-      const target = q.path ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
+      if (typeof q?.pattern !== 'string' || !q.pattern.trim() || q.type === 'git') continue;
+      const target = typeof q.path === 'string' && q.path.trim() ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
       pushOp(target, 'search', { detail: `${q.type || 'search'}: ${q.pattern}`, tok: perTok });
     }
     return out;

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   InsightsPreset,
   InsightsSnapshot,
@@ -40,6 +40,15 @@ export function InsightsView(props: {
   const [coverage, setCoverage] = useState<'all' | 'active' | 'archived'>('all');
   const [sort, setSort] = useState<'recent' | 'tokens' | 'context'>('recent');
   const [page, setPage] = useState(1);
+
+  const rangeKey = data ? `${data.range.preset}:${data.range.from}:${data.range.to}` : '';
+  useEffect(() => {
+    if (!rangeKey) return;
+    setSelectedDay(null);
+    setSelectedProject(null);
+    setSelectedPick(null);
+    setPage(1);
+  }, [rangeKey]);
 
   const filteredSessions = useMemo(() => {
     if (!data) return [];
@@ -369,7 +378,10 @@ export function InsightsView(props: {
                   key={kSort}
                   type="button"
                   className={`lc-gran-btn ${sort === kSort ? 'lc-gran-on' : ''}`}
-                  onClick={() => setSort(kSort)}
+                  onClick={() => {
+                    setSort(kSort);
+                    setPage(1);
+                  }}
                 >
                   {lbl}
                 </button>
@@ -415,37 +427,45 @@ export function InsightsView(props: {
                 <button
                   type="button"
                   className="lc-ov-day-chip"
+                  title={`日期 ${selectedDay}`}
                   onClick={() => {
                     setSelectedDay(null);
                     setPage(1);
                   }}
                 >
-                  日期 {selectedDay} ×
+                  <span className="lc-chip-text">日期 {selectedDay}</span>
+                  <span className="lc-chip-tail" aria-hidden="true">×</span>
                 </button>
               ) : null}
               {projectHiddenFromPills ? (
                 <button
                   type="button"
                   className="lc-ov-day-chip"
+                  title={`项目 ${selectedProject}`}
                   onClick={() => {
                     setSelectedProject(null);
                     setPage(1);
                   }}
                 >
-                  项目 {selectedProject} ×
+                  <span className="lc-chip-text">项目 {selectedProject}</span>
+                  <span className="lc-chip-tail" aria-hidden="true">×</span>
                 </button>
               ) : null}
               {selectedPick ? (
                 <button
                   type="button"
                   className="lc-ov-day-chip"
+                  title={`${selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
                   onClick={() => {
                     setSelectedPick(null);
                     setPage(1);
                   }}
                 >
-                  {selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'}{' '}
-                  {selectedPick.name} ×
+                  <span className="lc-chip-text">
+                    {selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'}{' '}
+                    {selectedPick.name}
+                  </span>
+                  <span className="lc-chip-tail" aria-hidden="true">×</span>
                 </button>
               ) : null}
             </div>
@@ -463,7 +483,8 @@ export function InsightsView(props: {
                 setPage(1);
               }}
             >
-              全部 <span>{data.sessions.length}</span>
+              <span className="lc-chip-text">全部</span>
+              <span className="lc-chip-tail">{data.sessions.length}</span>
             </button>
             {data.projects.slice(0, 10).map((p) => (
               <button
@@ -476,7 +497,8 @@ export function InsightsView(props: {
                   setPage(1);
                 }}
               >
-                {p.name} <span>{p.sessions}</span>
+                <span className="lc-chip-text">{p.name}</span>
+                <span className="lc-chip-tail">{p.sessions}</span>
               </button>
             ))}
           </div>

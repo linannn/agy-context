@@ -33,13 +33,13 @@ const SHELL_KEYWORDS = new Set([
   'case', 'esac', 'in', 'function', 'select', 'export', 'local', 'declare', 'readonly', 'set', 'unset',
 ]);
 
-export function firstLineOf(cmd: string): string {
+function firstLineOf(cmd: string): string {
   const trimmed = cmd.trim();
   const nl = trimmed.indexOf('\n');
   return (nl < 0 ? trimmed : trimmed.slice(0, nl)).trim();
 }
 
-export function lineCountOf(text: string): number {
+function lineCountOf(text: string): number {
   if (!text) return 0;
   let n = 1;
   for (let i = 0; i < text.length; i++) {
@@ -56,27 +56,35 @@ export function extractProgram(cmd: string): string {
   let rest = cmd.trim();
   if (!rest) return 'shell';
 
-  // Skip leading comments / blank lines
+  // Skip leading comments, blank lines, and standalone preamble lines (env assignment, bare cd/export/set)
   const lines = rest.split('\n');
+  let firstNonComment = '';
   let active = '';
   for (const l of lines) {
     const t = l.trim();
     if (!t || t.startsWith('#')) continue;
+    if (!firstNonComment) firstNonComment = t;
+    if (
+      /^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;|&]*)\s*(?:#.*)?$/.test(t) ||
+      /^(?:cd|export|set|unset|local|declare|readonly)\b(?![^;|&]*(?:&&|;|\|))/.test(t)
+    ) {
+      continue;
+    }
     active = t;
     break;
   }
-  rest = active || rest;
+  rest = (active || firstNonComment || rest).replace(/^[({]+\s*/, '');
 
   // Strip leading `cd <dir> &&` / `export X=Y &&` prefixes in any order
   for (let guard = 0; guard < 8; guard++) {
     const cdMatch = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
     if (cdMatch) {
-      rest = rest.slice(cdMatch[0].length).trim();
+      rest = rest.slice(cdMatch[0].length).trim().replace(/^[({]+\s*/, '');
       continue;
     }
-    const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
+    const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
     if (expMatch) {
-      rest = rest.slice(expMatch[0].length).trim();
+      rest = rest.slice(expMatch[0].length).trim().replace(/^[({]+\s*/, '');
       continue;
     }
     break;
@@ -92,8 +100,20 @@ export function extractProgram(cmd: string): string {
     let tok = '';
     while (i < rest.length && !/[\s|;&]/.test(rest[i])) {
       const ch = rest[i];
-      if (ch === '"' || ch === "'") {
-        const end = rest.indexOf(ch, i + 1);
+      if (ch === '"') {
+        i++;
+        while (i < rest.length && rest[i] !== '"') {
+          if (rest[i] === '\\' && i + 1 < rest.length) {
+            tok += rest[i + 1];
+            i += 2;
+          } else {
+            tok += rest[i];
+            i++;
+          }
+        }
+        if (i < rest.length && rest[i] === '"') i++;
+      } else if (ch === "'") {
+        const end = rest.indexOf("'", i + 1);
         if (end === -1) {
           tok += rest.slice(i + 1);
           i = rest.length;
@@ -145,7 +165,7 @@ export function extractProgram(cmd: string): string {
 
   while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
 
-  const head = tokens[idx] || tokens[0] || 'shell';
+  const head = idx < tokens.length ? tokens[idx] : 'shell';
   let name = head.includes('/') ? head.slice(head.lastIndexOf('/') + 1) : head;
   name = name.replace(/^[({]+|[)}]+$/g, '');
   if (!name || SHELL_KEYWORDS.has(name)) return 'shell';
@@ -165,6 +185,11 @@ export function parseToolTimingFromOutput(output: string): { startMs: number; en
   const endMs = Date.parse(eMatch[1].trim());
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
   return { startMs, endMs, durationMs: Math.max(0, endMs - startMs) };
+}
+
+function extractCommandMetaHeader(output: string): string {
+  const outIdx = output.indexOf('\nCommand output:');
+  return outIdx >= 0 ? output.slice(0, outIdx) : output;
 }
 
 function extractRunCommandExitCode(output: string, error: string): number | undefined {
@@ -250,15 +275,16 @@ export function extractCommandRecords(input: {
     const cmd = String(args.CommandLine || args.command || '').trim();
     if (!cmd) return [];
     const summary = typeof args.toolSummary === 'string' ? args.toolSummary.trim() : undefined;
+    const metaHeader = extractCommandMetaHeader(output);
     const background =
       args.IsDaemon === true ||
-      /running (?:in the background|as a background task)/i.test(output);
+      /running (?:in the background|as a background task)/i.test(metaHeader);
     const bypassSandbox = args.BypassSandbox === true;
     const exitCode = extractRunCommandExitCode(output, error);
     const isErr = status === 'ERROR' || Boolean(error) || (exitCode !== undefined && exitCode !== 0);
     const killed =
       (isErr || status !== 'DONE') &&
-      (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${output}\n${error}`) ||
+      (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${metaHeader}\n${error}`) ||
         /\bterminated\b/i.test(error));
     const cmdStatus: CommandStatus = killed
       ? 'killed'

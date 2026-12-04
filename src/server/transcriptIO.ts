@@ -100,6 +100,7 @@ export function resolveCompactionThreshold(
 export function statOf(path: string): { size: number; mtime: number; ino: number } {
   try {
     const st = statSync(path);
+    if (!st.isFile()) return { size: -1, mtime: 0, ino: 0 };
     return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
   } catch {
     return { size: -1, mtime: 0, ino: 0 };
@@ -134,10 +135,10 @@ export function unquote(val: unknown): string {
       const parsed = JSON.parse(s);
       return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
     } catch {
-      return s.slice(1, -1);
+      return val;
     }
   }
-  return s;
+  return val;
 }
 
 export function oneLine(s: unknown, maxLen = 110): string {
@@ -213,19 +214,45 @@ export function parseToolCalls(raw: unknown): Array<{ name?: string; args?: unkn
   return [];
 }
 
+const RAW_TEXT_ARG_KEYS = new Set([
+  'Content',
+  'CodeContent',
+  'ReplacementContent',
+  'TargetContent',
+  'Target',
+  'Replacement',
+  'target',
+  'replacement',
+  'create',
+  'CommandLine',
+  'command',
+  'Prompt',
+  'Message',
+  'Query',
+  'Pattern',
+  'pattern',
+  'Script',
+  'Input',
+  'Summary',
+  'Description',
+  'SystemPrompt',
+]);
+
 export function normalizeArgs(rawArgs: unknown): Record<string, unknown> {
   if (!rawArgs || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return Object.create(null) as Record<string, unknown>;
   const out = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
     if (isUnsafeObjectKey(k)) continue;
     if (typeof v === 'string') {
-      const trimmed = v.trim();
-      if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
-        try {
-          out[k] = JSON.parse(trimmed);
-          continue;
-        } catch {
-          // fall through
+      if (!RAW_TEXT_ARG_KEYS.has(k)) {
+        const trimmed = v.trim();
+        if ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}'))) {
+          try {
+            out[k] = JSON.parse(trimmed);
+            continue;
+          } catch {
+            // fall through
+          }
         }
       }
       out[k] = unquote(v);
@@ -293,6 +320,7 @@ export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[];
   const offsets: OffsetEntry[] = [];
   let pos = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
   let lineIndex = 0;
+  let maxSeenStepIndex = -1;
 
   while (pos < buf.length) {
     let nl = buf.indexOf(0x0a, pos);
@@ -310,7 +338,8 @@ export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[];
             const stepIndex =
               typeof rec.step_index === 'number' && Number.isFinite(rec.step_index) && rec.step_index >= 0
                 ? Math.floor(rec.step_index)
-                : lineIndex;
+                : Math.max(lineIndex, maxSeenStepIndex + 1);
+            if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
             const offsetEntry: OffsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
             rawSteps.push({ obj: rec, offsetEntry });
             offsets.push(offsetEntry);
@@ -389,9 +418,19 @@ export function readStepDetail(
   try {
     fd = openSync(transcriptPath, 'r');
     const buf = Buffer.allocUnsafe(offsetEntry.length);
-    const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
+    let bytesRead = 0;
+    while (bytesRead < offsetEntry.length) {
+      const n = readSync(fd, buf, bytesRead, offsetEntry.length - bytesRead, offsetEntry.start + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
     const slice = buf.subarray(0, bytesRead).toString('utf-8');
-    const step = JSON.parse(slice) as Record<string, unknown>;
+    const parsed = JSON.parse(slice);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const step = Object.create(null) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!isUnsafeObjectKey(k)) step[k] = v;
+    }
     const truncState = { truncated: false };
 
     for (const field of ['content', 'thinking', 'error']) {
@@ -399,6 +438,8 @@ export function readStepDetail(
         const res = truncateString(step[field], maxDisplayBytes);
         step[field] = res.value;
         if (res.truncated) truncState.truncated = true;
+      } else if (step[field] && typeof step[field] === 'object') {
+        step[field] = truncateValue(step[field], maxDisplayBytes, truncState, false, 0);
       }
     }
     const rawToolCalls = typeof step.tool_calls === 'string' ? parseToolCalls(step.tool_calls) : step.tool_calls;
@@ -406,8 +447,8 @@ export function readStepDetail(
       step.tool_calls = rawToolCalls.map((tc) => {
         if (!tc || typeof tc !== 'object') return tc;
         const copy = { ...(tc as Record<string, unknown>) };
-        if (copy.args && typeof copy.args === 'object' && !Array.isArray(copy.args)) {
-          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, true, 0);
+        if (copy.args && typeof copy.args === 'object') {
+          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, !Array.isArray(copy.args), 0);
         } else if (typeof copy.args === 'string') {
           const res = truncateString(copy.args, maxDisplayBytes);
           copy.args = res.value;
@@ -419,6 +460,13 @@ export function readStepDetail(
     if (Array.isArray(step.media)) {
       const mediaMax = Math.min(maxDisplayBytes, 4096);
       step.media = truncateValue(step.media, mediaMax, truncState, false, 0);
+    }
+    const handledKeys = new Set(['content', 'thinking', 'error', 'tool_calls', 'media']);
+    for (const [k, v] of Object.entries(step)) {
+      if (handledKeys.has(k)) continue;
+      if (typeof v === 'string' || (v && typeof v === 'object')) {
+        step[k] = truncateValue(v, maxDisplayBytes, truncState, false, 0);
+      }
     }
     return { step: step as StepDetailResponse['step'], truncatedDisplay: truncState.truncated };
   } catch {

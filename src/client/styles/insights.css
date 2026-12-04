@@ -145,8 +145,9 @@
   cursor: pointer;
   flex: none;
 }
-.lc-heat-cell:hover { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--color-blue-500) 75%, transparent); }
-.lc-heat-on { box-shadow: 0 0 0 2px var(--color-blue-500); }
+.lc-heat-cell:not(.lc-heat-out):hover { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--color-blue-500) 75%, transparent); }
+.lc-heat-cell.lc-heat-on,
+.lc-heat-cell.lc-heat-on:hover { box-shadow: 0 0 0 2px var(--color-blue-500); }
 .lc-heat-out { opacity: 0.38; cursor: default; }
 .lc-heat-out:hover { opacity: 0.72; }
 .lc-heat-0 { background: color-mix(in srgb, var(--lc-fg-2) 15%, transparent); }
@@ -314,6 +315,13 @@
 }
 .lc-drill-bar { display: block; height: 100%; border-radius: 999px; }
 .lc-drill-val { flex: none; font-size: 10.5px; color: var(--lc-fg-2); white-space: nowrap; }
+@container lc-card (max-width: 290px) {
+  .lc-drill-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+  }
+  .lc-drill-bar-wrap { display: none; }
+}
 
 /* Auto-sizing 4-up Tally Tiles (no wasted bottom space when rows are few) */
 .lc-ov-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: start; }
@@ -385,6 +393,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 9px;
   border-radius: 999px;
   border: var(--lc-line-strong);
@@ -393,19 +403,34 @@
   color: var(--lc-fg-2);
 }
 .lc-ov-chip:hover { background: var(--lc-hover); color: var(--lc-fg); }
-.lc-ov-chip-on,
-.lc-ov-chip-on:hover {
+.lc-ov-chip.lc-ov-chip-on,
+.lc-ov-chip.lc-ov-chip-on:hover {
   background: var(--lc-btn-primary-bg);
   border-color: transparent;
   color: var(--lc-btn-primary-fg);
 }
 .lc-ov-day-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid color-mix(in srgb, var(--color-blue-500) 45%, transparent);
   color: var(--color-blue-500);
   background: color-mix(in srgb, var(--color-blue-500) 11%, transparent);
   border-radius: 999px;
   font-size: 11px;
   padding: 1px 9px;
+}
+.lc-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lc-chip-tail {
+  flex: none;
+  white-space: nowrap;
 }
 
 .lc-ov-grid {
@@ -427,7 +452,8 @@
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .lc-ov-session:hover { border-color: var(--lc-border-4); }
-.lc-ov-session-cur { border-color: color-mix(in srgb, var(--color-blue-500) 65%, transparent); }
+.lc-ov-session.lc-ov-session-cur,
+.lc-ov-session.lc-ov-session-cur:hover { border-color: color-mix(in srgb, var(--color-blue-500) 65%, transparent); }
 .lc-ov-session-head { display: flex; align-items: flex-start; gap: 6px; }
 .lc-ov-session-title {
   flex: 1 1 auto;

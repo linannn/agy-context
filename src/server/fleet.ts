@@ -277,7 +277,7 @@ export async function buildFleetSnapshot(
 
   const allMeta = getAllCachedConvMeta();
   let selfMeta = getCachedConvMeta(convId);
-  if (!swarm && !selfMeta) {
+  if (opts.force === true || (!swarm && !selfMeta)) {
     selfMeta = await ensureConversationMeta(convId, 800, opts.force === true);
   }
 
@@ -315,10 +315,16 @@ export async function buildFleetSnapshot(
     listChildConversations(rootId, opts.force === true),
     convId !== rootId ? listChildConversations(convId, opts.force === true) : Promise.resolve([]),
   ]);
-  for (const child of [...rootChildren, ...convChildren]) {
+  for (const child of rootChildren) {
     agentIds.add(child.id);
     if (!parentMap.has(child.id)) {
       parentMap.set(child.id, child.parentConversationId || rootId);
+    }
+  }
+  for (const child of convChildren) {
+    agentIds.add(child.id);
+    if (!parentMap.has(child.id)) {
+      parentMap.set(child.id, child.parentConversationId || convId);
     }
   }
 
@@ -365,13 +371,18 @@ export async function buildFleetSnapshot(
   }
 
   const orderedIds = [rootId, ...[...agentIds].filter((id) => id !== rootId)];
+  const justRefreshed = new Set<string>([
+    ...(opts.force === true ? [convId] : []),
+    ...rootChildren.map((c) => c.id),
+    ...convChildren.map((c) => c.id),
+  ]);
   const agents: FleetAgent[] = [];
   const events: FleetEvent[] = [];
   const tasks: FleetTask[] = [];
 
   orderedIds.forEach((id, idx) => {
     const snap = visitedSnaps.get(id) || null;
-    const meta = getCachedConvMeta(id);
+    const meta = getCachedConvMeta(id, opts.force === true && !justRefreshed.has(id));
     const appData = getAppData(id);
     const snippet = appData ? peekConversationPromptSnippet(appData, id) : '';
     const isRoot = id === rootId;
@@ -474,7 +485,7 @@ export async function buildFleetSnapshot(
       const taskStatus: FleetTask['status'] =
         target?.status === 'running'
           ? 'in_progress'
-          : target?.status === 'failed' || target?.status === 'killed'
+          : target?.status === 'failed' || target?.status === 'killed' || (!target && sub.status === 'ERROR')
             ? 'failed'
             : target?.hasTranscript
               ? 'done'

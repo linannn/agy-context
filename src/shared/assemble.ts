@@ -36,6 +36,7 @@ export function assembleAt(
   const req = requests.find((r) => r.seq === seq) || null;
   const visible = nodes.filter((n) => {
     if (req ? n.seq >= seq : n.seq > seq) return false;
+    if (!req && n.pending) return false;
     if (n.gone !== undefined && n.gone <= seq) return false;
     return true;
   });
@@ -124,7 +125,7 @@ export function computeStepDelta(
     const prev = beforeMap.get(n.seq);
     if (!prev) {
       addedSeqs.push(n.seq);
-      const tok = n.tokens || n.estTokens;
+      const tok = n.pending ? n.estTokens : n.tokens;
       byCat[n.cat].addedCount += 1;
       byCat[n.cat].addedTokens += tok;
     }
@@ -133,7 +134,7 @@ export function computeStepDelta(
     for (const n of before.nodes) {
       if (!afterMap.has(n.seq)) {
         removedSeqs.push(n.seq);
-        const tok = n.tokens || n.estTokens;
+        const tok = n.pending ? n.estTokens : n.tokens;
         byCat[n.cat].removedCount += 1;
         byCat[n.cat].removedTokens += tok;
       }

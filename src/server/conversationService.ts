@@ -20,18 +20,20 @@ export interface ConvMeta {
 
 const META_TTL_MS = 5000;
 const META_FAIL_BACKOFF_MS = 15_000;
-const META_CACHE_MAX = 500;
+const META_CACHE_MAX = 2000;
 const LIST_TTL_MS = 10_000;
-const MAX_LIST_PAGES = 3;
+const MAX_LIST_PAGES = 15;
+const MAX_CHILD_PAGES = 10;
 
 const metaCache = new Map<string, ConvMeta>();
 const inFlightConv = new Map<string, Promise<ConvMeta | null>>();
 const failedMetaAt = new Map<string, number>();
 const topLevelIds = new Set<string>();
-const listState: { fetchedAt: number; inFlight: Promise<void> | null; loaded: boolean } = {
+const listState: { fetchedAt: number; inFlight: Promise<void> | null; loaded: boolean; rpcFailed: boolean } = {
   fetchedAt: 0,
   inFlight: null,
   loaded: false,
+  rpcFailed: false,
 };
 
 function setMetaCache(id: string, meta: ConvMeta): void {
@@ -181,14 +183,17 @@ export async function ensureConversationMeta(convId: string, timeoutMs = 800, fo
 export function refreshConversationList(force = false): Promise<void> {
   const now = Date.now();
   if (listState.inFlight) return listState.inFlight;
-  if (!force && listState.loaded && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
-  if (!force && !listState.loaded && now - listState.fetchedAt < 2000) return Promise.resolve();
+  const settled = listState.fetchedAt > 0 && !listState.rpcFailed;
+  if (!force && settled && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
+  if (!force && !settled && now - listState.fetchedAt < 2000) return Promise.resolve();
   const req = (async () => {
     let pageToken = '';
     const seenTokens = new Set<string>();
     const nextTopLevel = new Set<string>();
+    const collectedMetas: ConvMeta[] = [];
     let gotAnyPage = false;
     let completed = true;
+    let rpcFailed = false;
 
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const body: Record<string, unknown> = { pageSize: 100, includeArchived: true };
@@ -196,6 +201,7 @@ export function refreshConversationList(force = false): Promise<void> {
       const res = await callConversationService('ListConversations', body);
       if (!res || !Array.isArray(res.conversations)) {
         completed = false;
+        rpcFailed = true;
         break;
       }
       gotAnyPage = true;
@@ -203,14 +209,14 @@ export function refreshConversationList(force = false): Promise<void> {
         const parsed = parseMeta(item);
         if (!parsed) continue;
         if (!parsed.parentConversationId) nextTopLevel.add(parsed.id);
-        const prev = metaCache.get(parsed.id);
-        setMetaCache(parsed.id, {
-          ...parsed,
-          title: parsed.title || prev?.title || '',
-        });
+        collectedMetas.push(parsed);
       }
       const nextTok = typeof res.nextPageToken === 'string' ? res.nextPageToken.trim() : '';
-      if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      if (!nextTok || res.conversations.length === 0) break;
+      if (seenTokens.has(nextTok)) {
+        completed = false;
+        break;
+      }
       if (page === MAX_LIST_PAGES - 1) {
         completed = false;
         break;
@@ -219,7 +225,18 @@ export function refreshConversationList(force = false): Promise<void> {
       pageToken = nextTok;
     }
 
+    // Insert oldest-to-newest so page 0's freshest conversations remain newest in LRU
+    for (let idx = collectedMetas.length - 1; idx >= 0; idx--) {
+      const parsed = collectedMetas[idx];
+      const prev = metaCache.get(parsed.id);
+      setMetaCache(parsed.id, {
+        ...parsed,
+        title: parsed.title || prev?.title || '',
+      });
+    }
+
     listState.fetchedAt = Date.now();
+    listState.rpcFailed = rpcFailed;
     if (gotAnyPage) {
       if (completed) {
         listState.loaded = true;
@@ -261,55 +278,91 @@ export function isTopLevelListLoaded(): boolean {
   return listState.loaded;
 }
 
+export function isConversationListSettled(): boolean {
+  return listState.fetchedAt > 0 && !listState.rpcFailed;
+}
+
 export function isKnownTopLevelConversation(id: string): boolean {
   return topLevelIds.has(id);
 }
 
 const CHILD_LIST_TTL_MS = 4_000;
 const childListCache = new Map<string, { fetchedAt: number; items: ConvMeta[] }>();
+const inFlightChildList = new Map<string, Promise<ConvMeta[]>>();
 
-export async function listChildConversations(parentId: string, force = false): Promise<ConvMeta[]> {
-  if (!parentId || !ID_RE.test(parentId)) return [];
+export function listChildConversations(parentId: string, force = false): Promise<ConvMeta[]> {
+  if (!parentId || !ID_RE.test(parentId)) return Promise.resolve([]);
   const now = Date.now();
   const cached = childListCache.get(parentId);
   if (!force && cached && now - cached.fetchedAt < CHILD_LIST_TTL_MS) {
-    return cached.items;
+    return Promise.resolve(cached.items);
   }
-  const res = await callConversationService('ListConversations', {
-    parentConversationId: parentId,
-    pageSize: 100,
-    includeArchived: true,
-  });
-  if (!res || !Array.isArray(res.conversations)) {
-    // Do not poison cache with empty list on transient RPC error/timeout
-    return cached?.items || [];
-  }
-  const out: ConvMeta[] = [];
-  for (const item of res.conversations) {
-    const parsed = parseMeta(item);
-    if (parsed) {
-      const prev = metaCache.get(parsed.id);
-      const merged: ConvMeta = {
-        ...parsed,
-        title: parsed.title || prev?.title || '',
+  const pending = inFlightChildList.get(parentId);
+  if (pending && !force) return pending;
+
+  let req!: Promise<ConvMeta[]>;
+  req = (async (): Promise<ConvMeta[]> => {
+    let pageToken = '';
+    const seenTokens = new Set<string>();
+    const out: ConvMeta[] = [];
+    const seenIds = new Set<string>();
+    let failed = false;
+
+    for (let page = 0; page < MAX_CHILD_PAGES; page++) {
+      const body: Record<string, unknown> = {
+        parentConversationId: parentId,
+        pageSize: 100,
+        includeArchived: true,
       };
-      setMetaCache(parsed.id, merged);
-      out.push(merged);
+      if (pageToken) body.pageToken = pageToken;
+      const res = await callConversationService('ListConversations', body);
+      if (!res || !Array.isArray(res.conversations)) {
+        failed = true;
+        break;
+      }
+      for (const item of res.conversations) {
+        const parsed = parseMeta(item);
+        if (!parsed || parsed.id === parentId || parsed.parentConversationId !== parentId) continue;
+        if (seenIds.has(parsed.id)) continue;
+        seenIds.add(parsed.id);
+        const prev = metaCache.get(parsed.id);
+        const merged: ConvMeta = {
+          ...parsed,
+          title: parsed.title || prev?.title || '',
+        };
+        setMetaCache(parsed.id, merged);
+        out.push(merged);
+      }
+      const nextTok = typeof res.nextPageToken === 'string' ? res.nextPageToken.trim() : '';
+      if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      seenTokens.add(nextTok);
+      pageToken = nextTok;
     }
-  }
-  childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
-  if (childListCache.size > 60) {
-    const first = childListCache.keys().next().value;
-    if (first !== undefined) childListCache.delete(first);
-  }
-  return out;
+
+    if (failed) {
+      // Do not poison cache with partial/empty list on transient RPC error/timeout
+      return cached?.items || out;
+    }
+    if (inFlightChildList.get(parentId) === req) {
+      childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
+      if (childListCache.size > 60) {
+        const first = childListCache.keys().next().value;
+        if (first !== undefined) childListCache.delete(first);
+      }
+    }
+    return out;
+  })().finally(() => {
+    if (inFlightChildList.get(parentId) === req) inFlightChildList.delete(parentId);
+  });
+  inFlightChildList.set(parentId, req);
+  return req;
 }
 
-export function getCachedConvMeta(convId: string): ConvMeta | null {
+export function getCachedConvMeta(convId: string, force = false): ConvMeta | null {
   if (!convId || !ID_RE.test(convId)) return null;
   const hit = metaCache.get(convId) || null;
-  if (!hit || Date.now() - hit.fetchedAt >= META_TTL_MS) {
-    void refreshConversationMeta(convId);
+  if (force || !hit || Date.now() - hit.fetchedAt >= META_TTL_MS) {
+    void refreshConversationMeta(convId, force);
   }
   return hit;
 }
@@ -325,7 +378,9 @@ export function resetConversationServiceForTests(): void {
   failedMetaAt.clear();
   topLevelIds.clear();
   childListCache.clear();
+  inFlightChildList.clear();
   listState.fetchedAt = 0;
   listState.inFlight = null;
   listState.loaded = false;
+  listState.rpcFailed = false;
 }

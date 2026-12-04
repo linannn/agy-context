@@ -49,18 +49,23 @@ export function InsightsTrendChart(props: {
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
 
-    chart.on('click', (params: { dataIndex?: number }) => {
+    const handleZrClick = (event: { offsetX: number; offsetY: number }) => {
       if (unitRef.current !== 'day') return;
-      const idx = typeof params.dataIndex === 'number' ? params.dataIndex : -1;
-      const pt = idx >= 0 ? pointsRef.current[idx] : null;
-      if (pt) onSelectRef.current(pt.day);
-    });
+      const pt = [event.offsetX, event.offsetY];
+      if (!chart.containPixel('grid', pt)) return;
+      const coord = chart.convertFromPixel({ seriesIndex: 0 }, pt) as number[] | undefined;
+      const idx = Array.isArray(coord) && typeof coord[0] === 'number' ? Math.round(coord[0]) : -1;
+      const ptItem = idx >= 0 ? pointsRef.current[idx] : null;
+      if (ptItem) onSelectRef.current(ptItem.day);
+    };
+    chart.getZr().on('click', handleZrClick);
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => chart.resize()) : null;
     ro?.observe(el);
 
     return () => {
       ro?.disconnect();
+      chart.getZr().off('click', handleZrClick);
       chart.dispose();
       chartRef.current = null;
     };

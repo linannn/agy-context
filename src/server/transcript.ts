@@ -20,7 +20,7 @@ import type {
   TimingSpan,
   TimingStatsData,
 } from '../shared/types.ts';
-import { emptyBreakdown } from '../shared/categories.ts';
+import { CONTEXT_SPIKE_THRESHOLD, emptyBreakdown } from '../shared/categories.ts';
 import { extractCommandRecords, parseToolTimingFromOutput } from './commandParser.ts';
 import { extractFileOps } from './fileOpsParser.ts';
 import {
@@ -53,26 +53,17 @@ import {
 } from './workspaceConfig.ts';
 
 export {
-  describeToolCall,
   distributeInteger,
   estimateTextTokens,
   inferContextWindow,
   invalidateConversationDirCache,
   listRecentConversations,
   oneLine,
-  parseToolCalls,
   parseTranscriptBuffer,
   peekConversationPromptSnippet,
   readStepDetail,
-  resolveCompactionThreshold,
   resolveTranscriptPath,
   shortModelName,
-  statOf,
-  unquote,
-  type DiscoveredConversation,
-  type NormalizedToolCall,
-  type OffsetEntry,
-  type RawStepRecord,
 } from './transcriptIO.ts';
 
 export {
@@ -215,6 +206,7 @@ export function buildContextSnapshot(
   let pendingCalls: NormalizedToolCall[] = [];
   let pendingIdx = 0;
   let currentTurn = 0;
+  let maxSeenStepIndex = -1;
 
   // Pass 1: Normalize all steps and pair GENERIC results with preceding PLANNER_RESPONSE.tool_calls
   for (let i = 0; i < rawStepsInput.length; i++) {
@@ -228,19 +220,20 @@ export function buildContextSnapshot(
     const offsetEntry: OffsetEntry = isWrapped
       ? (entry as RawStepRecord).offsetEntry
       : {
-          stepIndex: validStepIdx ?? i,
+          stepIndex: validStepIdx ?? Math.max(i, maxSeenStepIndex + 1),
           lineIndex: i,
           start: 0,
           length: 0,
         };
 
-    const type = String(raw.type || '');
-    const source = String(raw.source || '');
-    const status = String(raw.status || '');
+    const type = typeof raw.type === 'string' ? raw.type : '';
+    const source = typeof raw.source === 'string' ? raw.source : '';
+    const status = typeof raw.status === 'string' ? raw.status : '';
     const createdAt = typeof raw.created_at === 'string' ? raw.created_at : '';
     const parsedTime = createdAt ? Date.parse(createdAt) : 0;
     const time = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : 0;
     const stepIndex = validStepIdx ?? offsetEntry.stepIndex;
+    if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
 
     if (type === 'USER_INPUT') {
       currentTurn++;
@@ -541,13 +534,19 @@ export function buildContextSnapshot(
 
     if (epPlanners.length === 0) {
       if (isActive) {
+        let pendingCount = 0;
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
           if (steps[i].cat !== 'checkpoint') {
             steps[i].pendingInNextPrompt = true;
             pendingTailEstTokens += steps[i].estTokens;
+            pendingCount++;
           }
         }
-        hasPendingTail = pendingTailEstTokens > 0 || ep.endIdx > ep.startIdx;
+        hasPendingTail = pendingCount > 0;
+      } else {
+        for (let i = ep.startIdx; i < ep.endIdx; i++) {
+          steps[i].tokens = steps[i].estTokens;
+        }
       }
       continue;
     }
@@ -610,12 +609,12 @@ export function buildContextSnapshot(
     // Tail of active epoch after latest planner
     if (isActive) {
       currentPromptTokens = latestP.promptTokens;
+      hasPendingTail = ep.endIdx - 1 > latestP.idx;
       for (let i = latestP.idx; i < ep.endIdx; i++) {
         steps[i].tokens = 0;
         steps[i].pendingInNextPrompt = true;
-        pendingTailEstTokens += steps[i].estTokens;
+        if (hasPendingTail) pendingTailEstTokens += steps[i].estTokens;
       }
-      hasPendingTail = ep.endIdx - 1 > latestP.idx;
     } else {
       // Historical epoch tail steps before next compaction keep raw estimates
       for (let i = latestP.idx; i < ep.endIdx; i++) {
@@ -766,8 +765,10 @@ export function buildContextSnapshot(
 
   // Map each step index to the turn/step number of its owning request
   const stepToTurnStep = new Map<number, { turn: number; step: number }>();
+  const stepDisplayTokens = (st: InternalStep): number => (st.pendingInNextPrompt ? st.estTokens : st.tokens);
 
   let lastPlannerIdx = -1;
+  let prevActiveEnd = 0;
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
@@ -817,7 +818,7 @@ export function buildContextSnapshot(
         kind: s.type === 'ERROR_MESSAGE' || s.form === 'error' ? 'error' : 'inject',
         label: s.label,
         detail: s.preview,
-        tokensDelta: s.tokens || s.estTokens,
+        tokensDelta: stepDisplayTokens(s),
         inActiveWindow: s.inActiveWindow,
       });
     }
@@ -904,7 +905,7 @@ export function buildContextSnapshot(
         label: `${prevShortModel} -> ${shortM}`,
         detail: switchColdPrefillTokens > 0 ? `Cold prefill ~${switchColdPrefillTokens.toLocaleString()} tok` : 'Model switch',
       });
-    } else if (!isPostCheckpoint && globalStepCounter > 1 && deltaTokens >= 20_000) {
+    } else if (!isPostCheckpoint && globalStepCounter > 1 && deltaTokens >= CONTEXT_SPIKE_THRESHOLD) {
       events.push({
         id: `ev-spike-${s.stepIndex}`,
         seq: s.stepIndex,
@@ -975,12 +976,17 @@ export function buildContextSnapshot(
       }
       const prevT = latestPrevT || earliestPrevT;
       if (prevT > 0) {
+        if (prevActiveEnd > 0 && prevT > prevActiveEnd && prevT - prevActiveEnd >= IDLE_GAP_MS) {
+          totalIdleCarvedMs += prevT - prevActiveEnd;
+        }
         if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
           totalIdleCarvedMs += s.time - prevT;
           stepStartMs = s.time;
         } else if (s.time <= 0 || prevT <= s.time) {
           stepStartMs = prevT;
         }
+      } else if (prevActiveEnd > 0 && s.time > prevActiveEnd && s.time - prevActiveEnd >= IDLE_GAP_MS) {
+        totalIdleCarvedMs += s.time - prevActiveEnd;
       }
     }
 
@@ -1030,6 +1036,7 @@ export function buildContextSnapshot(
     totalLlmMs += llmMs;
     totalToolBusyMs += toolBusyMs;
     totalOverheadMs += overheadMs;
+    if (activeEnd > prevActiveEnd) prevActiveEnd = activeEnd;
 
     if (llmMs > 0) {
       timingSpans.push({
@@ -1066,7 +1073,7 @@ export function buildContextSnapshot(
         opener = {
           seq: steps[j].stepIndex,
           text: steps[j].preview || steps[j].label,
-          tokens: steps[j].tokens || steps[j].estTokens,
+          tokens: stepDisplayTokens(steps[j]),
         };
         break;
       }
@@ -1074,27 +1081,25 @@ export function buildContextSnapshot(
     }
 
     const inputs: StepBrief['inputs'] = [];
-    if (lastPlannerIdx >= 0) {
-      for (let j = lastPlannerIdx + 1; j < i; j++) {
-        const st = steps[j];
-        if (st.type === 'USER_INPUT' && opener && st.stepIndex === opener.seq) continue;
-        if (st.cat === 'checkpoint') continue;
-        inputs.push({
-          seq: st.stepIndex,
-          cat: st.cat,
-          label: st.label,
-          tool: st.toolName || undefined,
-          err: st.hasError || undefined,
-          tokens: st.tokens || st.estTokens,
-        });
-      }
+    for (let j = lastPlannerIdx + 1; j < i; j++) {
+      const st = steps[j];
+      if (st.type === 'USER_INPUT' && opener && st.stepIndex === opener.seq) continue;
+      if (st.cat === 'checkpoint') continue;
+      inputs.push({
+        seq: st.stepIndex,
+        cat: st.cat,
+        label: st.label,
+        tool: st.toolName || undefined,
+        err: st.hasError || undefined,
+        tokens: stepDisplayTokens(st),
+      });
     }
 
     const response: StepBrief['response'] = {
       seq: s.stepIndex,
       text: s.preview || s.label,
       calls: s.calls.map((c) => c.name),
-      tokens: s.outputTokens || s.tokens || s.estTokens,
+      tokens: s.outputTokens || stepDisplayTokens(s),
       err: batchHasError || undefined,
     };
 
@@ -1188,8 +1193,9 @@ export function buildContextSnapshot(
       lastTime: s.time,
       mcpServer: s.mcpServer || undefined,
     };
+    const stepTok = stepDisplayTokens(s);
     tg.count += 1;
-    tg.tokens += s.tokens || s.estTokens;
+    tg.tokens += stepTok;
     if (s.hasError) tg.errors = (tg.errors || 0) + 1;
     tg.lastTime = Math.max(tg.lastTime || 0, s.time);
     toolGroups.set(tName, tg);
@@ -1203,7 +1209,7 @@ export function buildContextSnapshot(
         lastTime: s.time,
       };
       sg.count += 1;
-      sg.tokens += s.tokens || s.estTokens;
+      sg.tokens += stepTok;
       sg.lastTime = Math.max(sg.lastTime || 0, s.time);
       skillGroups.set(s.skillName, sg);
 
@@ -1217,7 +1223,7 @@ export function buildContextSnapshot(
         kind: 'skill',
         label: `Skill loaded: ${s.skillName}`,
         detail: sg.path,
-        tokensDelta: s.tokens || s.estTokens,
+        tokensDelta: stepTok,
         inActiveWindow: s.inActiveWindow,
       });
       milestones.push({
@@ -1238,7 +1244,7 @@ export function buildContextSnapshot(
           : tName;
       const mg = mcpGroups.get(mKey) || { name: mKey, count: 0, tokens: 0, errors: 0, mcpServer: s.mcpServer };
       mg.count += 1;
-      mg.tokens += s.tokens || s.estTokens;
+      mg.tokens += stepTok;
       if (s.hasError) mg.errors = (mg.errors || 0) + 1;
       mcpGroups.set(mKey, mg);
     }
@@ -1253,7 +1259,7 @@ export function buildContextSnapshot(
         toolName: tName,
         args: tc.args,
         err: s.hasError,
-        tokens: s.tokens || s.estTokens,
+        tokens: stepTok,
         inActiveWindow: s.inActiveWindow,
         uriCache: fileUriCache,
       });
@@ -1270,7 +1276,7 @@ export function buildContextSnapshot(
         output: s.rawContent,
         error: s.rawError,
         status: s.status,
-        tokens: s.tokens || s.estTokens,
+        tokens: stepTok,
         chars: s.chars,
         inActiveWindow: s.inActiveWindow,
       });
@@ -1307,7 +1313,7 @@ export function buildContextSnapshot(
           model: String(tc.args.Model || 'inherit'),
           conversationId: subId,
           ...(clippedPrompt ? { prompt: clippedPrompt } : {}),
-          tokens: s.tokens || s.estTokens,
+          tokens: stepTok,
           status: s.status,
           time: s.time,
         });
@@ -1321,7 +1327,7 @@ export function buildContextSnapshot(
           kind: 'agent',
           label: `Spawned subagent: ${role}`,
           detail: subId || undefined,
-          tokensDelta: s.tokens || s.estTokens,
+          tokensDelta: stepTok,
           agentId: subId || undefined,
           inActiveWindow: s.inActiveWindow,
         });
@@ -1348,7 +1354,7 @@ export function buildContextSnapshot(
         kind: 'error',
         label: `${s.label} failed`,
         detail: s.preview,
-        tokensDelta: s.tokens || s.estTokens,
+        tokensDelta: stepTok,
         inActiveWindow: s.inActiveWindow,
       });
     }
@@ -1411,10 +1417,22 @@ export function buildContextSnapshot(
   const latestModel = latestReq?.model || steps.find((s) => s.model)?.model || '';
   const { contextWindow, maxOutputTokens, windowSource } = inferContextWindow(latestModel);
 
-  const firstTime = steps.find((s) => s.time > 0)?.time || 0;
-  const lastTime = [...steps].reverse().find((s) => s.time > 0)?.time || firstTime;
-  const wallMs = firstTime > 0 && lastTime >= firstTime ? lastTime - firstTime : totalLlmMs + totalToolBusyMs;
+  let minTime = Infinity;
+  let maxTime = 0;
+  for (const s of steps) {
+    if (s.time > 0) {
+      if (s.time < minTime) minTime = s.time;
+      if (s.time > maxTime) maxTime = s.time;
+    }
+    if (s.toolTiming) {
+      if (s.toolTiming.startMs > 0 && s.toolTiming.startMs < minTime) minTime = s.toolTiming.startMs;
+      if (s.toolTiming.endMs > maxTime) maxTime = s.toolTiming.endMs;
+    }
+  }
+  const firstTime = Number.isFinite(minTime) ? minTime : 0;
+  const lastTime = maxTime > 0 ? maxTime : firstTime;
   const activeMs = totalLlmMs + totalToolBusyMs + totalOverheadMs;
+  const wallMs = firstTime > 0 && lastTime >= firstTime ? Math.max(lastTime - firstTime, activeMs) : activeMs;
   const overallTps = totalLlmMs > 0 && totalOutputTokens > 0 ? Math.round((totalOutputTokens / (totalLlmMs / 1000)) * 10) / 10 : 0;
 
   const sessionTotalPromptTokens = sessionInputTokens + sessionCacheReadTokens;
@@ -1667,7 +1685,22 @@ export function analyzeConversation(
       };
     }
     setParseCache(path, hit);
-    return hit.snapshot;
+    const snap = hit.snapshot;
+    const needTitle = options.title !== undefined && options.title !== snap.title;
+    const needRunning = options.running !== undefined && options.running !== snap.summary.running;
+    const needProject = options.project !== undefined && options.project !== snap.summary.project;
+    if (needTitle || needRunning || needProject) {
+      return {
+        ...snap,
+        title: options.title !== undefined ? options.title : snap.title,
+        summary: {
+          ...snap.summary,
+          running: options.running !== undefined ? options.running : snap.summary.running,
+          project: options.project !== undefined ? options.project : snap.summary.project,
+        },
+      };
+    }
+    return snap;
   }
 
   let buf: Buffer;

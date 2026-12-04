@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CheckpointRecord, ContextEventRecord, RequestRecord, SessionSnapshot } from '../../shared/types.ts';
-import { CATS } from '../../shared/categories.ts';
+import { CATS, CONTEXT_SPIKE_THRESHOLD, CONTEXT_WARN_THRESHOLD } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtSigned, fmtTime } from '../../shared/format.ts';
 import { CAT_ZH_LABEL } from './OverviewTab.tsx';
 import {
@@ -318,6 +318,7 @@ export function TimelineTab(props: {
           <TimelineChart
             conversationId={`${snap.conversationId}:${modelFilter}`}
             requests={filteredRequests}
+            prevTotalBySeq={prevTotalBySeq}
             checkpoints={snap.checkpoints}
             metric={metric}
             colorMode={colorMode}
@@ -437,10 +438,11 @@ export function TimelineTab(props: {
                       key={inp.seq}
                       type="button"
                       className={`ci-tool-chip ${inp.err ? 'err' : ''}`}
+                      title={inp.label}
                       onClick={() => onJumpStep(inp.seq)}
                     >
-                      <span>{inp.label}</span>
-                      <span>{fmtCompact(inp.tokens)}</span>
+                      <span className="ci-tool-chip-label">{inp.label}</span>
+                      <span className="ci-tool-chip-tok">{fmtCompact(inp.tokens)}</span>
                     </button>
                   ))}
                 </div>
@@ -655,13 +657,25 @@ export function TimelineTab(props: {
                   const isNormalStep = !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched;
                   const deltaSign = fmtSigned(effDelta);
                   const deltaCls =
-                    isNormalStep && effDelta >= 25000 ? 'spike' : isNormalStep && effDelta >= 10000 ? 'warn' : '';
+                    isNormalStep && effDelta >= CONTEXT_SPIKE_THRESHOLD
+                      ? 'spike'
+                      : isNormalStep && effDelta >= CONTEXT_WARN_THRESHOLD
+                        ? 'warn'
+                        : '';
 
                   return (
                     <div
                       key={r.seq}
+                      role="button"
+                      tabIndex={0}
                       className={`ci-tl-item ${pinnedSeq === r.seq ? 'highlight' : ''}`}
                       onClick={() => setPinnedSeq(r.seq)}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          setPinnedSeq(r.seq);
+                        }
+                      }}
                     >
                       <div className="ci-tl-head">
                         <span className="ci-tl-turn">#{r.globalStep}</span>
@@ -709,11 +723,11 @@ export function TimelineTab(props: {
                               key={t.seq}
                               type="button"
                               className={`ci-tool-chip ${t.err ? 'err' : ''}`}
-                              title={`点击查看 Step #${t.seq}`}
+                              title={`${t.label} · 点击查看 Step #${t.seq}`}
                               onClick={() => onJumpStep(t.seq)}
                             >
-                              <span>{t.label}</span>
-                              <span>{fmtCompact(t.tokens)}</span>
+                              <span className="ci-tool-chip-label">{t.label}</span>
+                              <span className="ci-tool-chip-tok">{fmtCompact(t.tokens)}</span>
                             </button>
                           ))}
                         </div>

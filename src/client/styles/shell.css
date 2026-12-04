@@ -334,9 +334,6 @@ html, body, #root {
   flex: 1 1 auto;
   padding: 12px var(--inline) 28px;
 }
-.ci-secondary-wrap {
-  container: lc-root / inline-size;
-}
 .ci-tab-stack {
   display: flex;
   flex-direction: column;
@@ -378,6 +375,7 @@ html, body, #root {
   border: 1px dashed var(--ci-border);
   border-radius: var(--r-lg);
   color: var(--ci-fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .ci-alert {
@@ -395,6 +393,7 @@ html, body, #root {
 .ci-alert-text {
   flex: 1 1 auto;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 .ci-alert-actions {
   flex: none;

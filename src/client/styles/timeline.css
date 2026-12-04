@@ -12,6 +12,7 @@
 .ci-pill-xs:hover { color: var(--ci-fg); background: var(--ci-hover); }
 .ci-echarts-wrap {
   position: relative;
+  isolation: isolate;
   width: 100%;
 }
 .ci-echarts-box {
@@ -314,12 +315,24 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 7px;
   border-radius: var(--r-sm);
   border: 1px solid var(--ci-border);
   background: var(--ci-field);
   font-size: var(--text-2xs);
   color: var(--ci-fg-2);
+}
+.ci-tool-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ci-tool-chip-tok {
+  flex: none;
+  white-space: nowrap;
 }
 .ci-tool-chip:hover { background: var(--ci-hover); color: var(--ci-fg); }
 .ci-tool-chip.err { border-color: color-mix(in srgb, var(--ci-error) 50%, transparent); color: var(--ci-error); }

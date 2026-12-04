@@ -52,7 +52,7 @@ export function App() {
   const [recent, setRecent] = useState<RecentConversationItem[]>([]);
   const [live, setLive] = useState(true);
   const [initialLoading, setInitialLoading] = useState(true);
-  const [sessionError, setSessionError] = useState<{ status?: number; message: string } | null>(null);
+  const [sessionError, setSessionError] = useState<{ convId: string; status?: number; message: string } | null>(null);
 
   const [inspectorJump, setInspectorJump] = useState<InspectorJump | null>(null);
   const [timelineJump, setTimelineJump] = useState<TimelineJump | null>(null);
@@ -60,7 +60,8 @@ export function App() {
 
   const [fleet, setFleet] = useState<FleetSnapshot | null>(null);
   const [fleetLoading, setFleetLoading] = useState(false);
-  const [fleetError, setFleetError] = useState<string | null>(null);
+  const [fleetResolvedConv, setFleetResolvedConv] = useState('');
+  const [fleetError, setFleetError] = useState<{ convId: string; message: string } | null>(null);
 
   const [insights, setInsights] = useState<InsightsSnapshot | null>(null);
   const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>('7d');
@@ -130,6 +131,7 @@ export function App() {
       const seq = ++pollSeqRef.current;
       const conv = targetConv();
       if (conv !== activeConvRef.current || force) {
+        if (conv !== activeConvRef.current) setSessionError(null);
         activeConvRef.current = conv;
         etagRef.current = '';
       }
@@ -149,10 +151,12 @@ export function App() {
       } catch (err) {
         if (seq !== pollSeqRef.current) return;
         runningRef.current = false;
+        etagRef.current = '';
         sessionFailCountRef.current = Math.min(sessionFailCountRef.current + 1, 5);
         setLive(false);
         setInitialLoading(false);
         setSessionError({
+          convId: conv,
           status: err instanceof ApiError ? err.status : undefined,
           message: err instanceof Error ? err.message : String(err),
         });
@@ -219,6 +223,7 @@ export function App() {
       if (!conv) {
         fleetConvRef.current = '';
         fleetEtagRef.current = '';
+        setFleetResolvedConv('');
         setFleetError(null);
         return;
       }
@@ -234,6 +239,7 @@ export function App() {
         const data = await fetchFleet(conv, fleetEtagRef.current || undefined, force);
         if (seq !== fleetSeqRef.current || conv !== fleetConvRef.current) return;
         fleetFailCountRef.current = 0;
+        setFleetResolvedConv(conv);
         setFleetError(null);
         fleetRunningRef.current = (data.stats?.running || 0) > 0;
         if (!data.unchanged) {
@@ -246,7 +252,10 @@ export function App() {
         fleetRunningRef.current = false;
         fleetEtagRef.current = '';
         fleetFailCountRef.current = Math.min(fleetFailCountRef.current + 1, 5);
-        setFleetError(err instanceof Error ? err.message : String(err));
+        setFleetError({
+          convId: conv,
+          message: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         if (seq === fleetSeqRef.current) {
           fleetInFlightRef.current = false;
@@ -256,6 +265,9 @@ export function App() {
     },
     [targetConv],
   );
+
+  const hostConv = currentHostConversationId();
+  const activeTargetConv = manualConv || hostConv || snap?.conversationId || '';
 
   useEffect(() => {
     if (tab !== 'fleet') return;
@@ -298,7 +310,7 @@ export function App() {
       document.removeEventListener('visibilitychange', wakeNow);
       window.removeEventListener('focus', wakeNow);
     };
-  }, [tab, loadFleetNow, targetConv]);
+  }, [tab, loadFleetNow, targetConv, activeTargetConv]);
 
   // Insights fetching with out-of-order response guard
   const loadInsightsNow = useCallback(
@@ -477,19 +489,24 @@ export function App() {
     }
   }, []);
 
-  const s = snap?.summary;
+  const visibleSessionError =
+    sessionError && (!activeTargetConv || !sessionError.convId || sessionError.convId === activeTargetConv)
+      ? sessionError
+      : null;
+  const switchFailed = Boolean(activeTargetConv && snap && snap.conversationId !== activeTargetConv && visibleSessionError);
+  const displaySnap = switchFailed ? null : snap;
+  const s = displaySnap?.summary;
   const effectiveWindow = s?.contextWindow || 1_000_000;
 
   const hotspotCount = useMemo(() => {
-    if (!snap?.found) return 0;
+    if (!displaySnap?.found) return 0;
     return Math.min(
       30,
-      snap.nodes.filter((n) => n.inActiveWindow && (n.type === 'GENERIC' || n.cat === 'tool' || n.cat === 'skill'))
+      displaySnap.nodes.filter((n) => n.inActiveWindow && (n.type === 'GENERIC' || n.cat === 'tool' || n.cat === 'skill'))
         .length,
     );
-  }, [snap]);
+  }, [displaySnap]);
 
-  const hostConv = currentHostConversationId();
   const defaultConvLabel = hostConv
     ? snap?.conversationId === hostConv && snap?.title
       ? `当前会话: ${snap.title}`
@@ -535,11 +552,20 @@ export function App() {
   }, [recent, hostConv, manualConv, s?.projectId, s?.project]);
 
   const displayTitle =
-    snap?.title || (snap?.conversationId ? `会话 ${snap.conversationId.slice(0, 8)}` : 'Agy Context');
+    displaySnap?.title ||
+    (displaySnap?.conversationId
+      ? `会话 ${displaySnap.conversationId.slice(0, 8)}`
+      : activeTargetConv
+        ? `会话 ${activeTargetConv.slice(0, 8)}`
+        : 'Agy Context');
 
-  const activeTargetConv = manualConv || hostConv || snap?.conversationId || '';
   const visibleFleet =
     fleet && activeTargetConv && fleet.currentId === activeTargetConv ? fleet : null;
+  const visibleFleetError =
+    fleetError && activeTargetConv && fleetError.convId === activeTargetConv ? fleetError.message : null;
+  const effectiveFleetLoading =
+    fleetLoading ||
+    (Boolean(activeTargetConv) && fleetResolvedConv !== activeTargetConv && !visibleFleet && !visibleFleetError);
 
   const fleetCount = s?.subagentCount ? s.subagentCount + 1 : 0;
 
@@ -660,23 +686,23 @@ export function App() {
             </span>
           ) : null}
 
-          {s?.isMultiModel && snap && snap.models.length > 1 ? (
+          {s?.isMultiModel && displaySnap && displaySnap.models.length > 1 ? (
             <span
               className="ci-badge ci-badge-blue"
-              title={snap.models.map((m) => m.shortName).join(' + ')}
+              title={displaySnap.models.map((m) => m.shortName).join(' + ')}
             >
-              多模型 ({snap.models.length})
+              多模型 ({displaySnap.models.length})
             </span>
           ) : null}
 
-          {snap?.found && snap.counts.compactions > 0 ? (
+          {displaySnap?.found && displaySnap.counts.compactions > 0 ? (
             <button
               type="button"
               className="ci-badge ci-badge-violet ci-badge-btn"
               title="点击跳转到时间线「会话关键事件」查看压缩记录"
               onClick={handleJumpCompactions}
             >
-              {snap.counts.compactions} 次压缩
+              {displaySnap.counts.compactions} 次压缩
             </button>
           ) : null}
         </div>
@@ -684,7 +710,7 @@ export function App() {
         {/* Return Banner when inspecting a subagent or non-host conversation */}
         {manualConv ? (
           (() => {
-            const matchedSnap = snap?.conversationId === manualConv ? snap : null;
+            const matchedSnap = displaySnap?.conversationId === manualConv ? displaySnap : null;
             const ms = matchedSnap?.summary;
             const showParentBtn = Boolean(ms?.parentConversationId && ms.parentConversationId !== hostConv);
             const showInsightsBtn = returnFromTab === 'insights';
@@ -697,8 +723,8 @@ export function App() {
               <div className="ci-return-bar" role="status">
                 <span className="ci-return-text">
                   {!matchedSnap ? (
-                    sessionError ? (
-                      <>切换会话失败：{sessionError.message}</>
+                    visibleSessionError ? (
+                      <>切换会话失败：{visibleSessionError.message}</>
                     ) : (
                       <>正在切换会话…</>
                     )
@@ -780,8 +806,8 @@ export function App() {
             onClick={() => switchTab('timeline')}
           >
             时间线
-            {snap?.found && snap.requests.length > 0 ? (
-              <span className="ci-tab-count">{snap.requests.length}</span>
+            {displaySnap?.found && displaySnap.requests.length > 0 ? (
+              <span className="ci-tab-count">{displaySnap.requests.length}</span>
             ) : null}
           </button>
           <button
@@ -802,8 +828,8 @@ export function App() {
             onClick={() => switchTab('inspector')}
           >
             检视
-            {snap?.found && snap.counts.totalSteps > 0 ? (
-              <span className="ci-tab-count">{snap.counts.totalSteps}</span>
+            {displaySnap?.found && displaySnap.counts.totalSteps > 0 ? (
+              <span className="ci-tab-count">{displaySnap.counts.totalSteps}</span>
             ) : null}
           </button>
 
@@ -833,12 +859,12 @@ export function App() {
 
       {/* Main Content */}
       <main className="ci-main">
-        {sessionError && tab !== 'fleet' && tab !== 'insights' && snap && snap.found ? (
+        {visibleSessionError && tab !== 'fleet' && tab !== 'insights' && displaySnap && displaySnap.found ? (
           <div className="ci-alert danger" role="alert" style={{ marginBottom: 10 }}>
             <span className="ci-alert-text">
-              {sessionError.status === 404
+              {visibleSessionError.status === 404
                 ? '检测到旧版 Sidecar 后端进程仍在运行 (HTTP 404)，请重载插件或重启 Antigravity。'
-                : `后端连接异常（当前展示缓存快照）：${sessionError.message}`}
+                : `后端连接异常（当前展示缓存快照）：${visibleSessionError.message}`}
             </span>
             <div className="ci-alert-actions">
               <button type="button" className="ci-ghost-btn" onClick={() => void pollSession(true)}>
@@ -849,35 +875,31 @@ export function App() {
         ) : null}
 
         {tab === 'fleet' ? (
-          <div className="ci-secondary-wrap">
-            <FleetView
-              fleet={visibleFleet}
-              loading={fleetLoading}
-              error={fleetError}
-              onRetry={() => void loadFleetNow(true, false)}
-              locale="zh"
-              onInspectSession={(id) => handleInspectSession(id, 'fleet')}
-              onToast={showToast}
-            />
-          </div>
+          <FleetView
+            fleet={visibleFleet}
+            loading={effectiveFleetLoading}
+            error={visibleFleetError}
+            onRetry={() => void loadFleetNow(true, false)}
+            locale="zh"
+            onInspectSession={(id) => handleInspectSession(id, 'fleet')}
+            onToast={showToast}
+          />
         ) : tab === 'insights' ? (
-          <div className="ci-secondary-wrap">
-            <InsightsView
-              data={insights}
-              loading={insightsLoading}
-              error={insightsError}
-              preset={insightsPreset}
-              onPresetChange={setInsightsPreset}
-              onRefresh={() => loadInsightsNow(true)}
-              locale="zh"
-              onInspectSession={(id) => handleInspectSession(id, 'insights')}
-              onToast={showToast}
-            />
-          </div>
-        ) : snap && snap.found ? (
+          <InsightsView
+            data={insights}
+            loading={insightsLoading}
+            error={insightsError}
+            preset={insightsPreset}
+            onPresetChange={setInsightsPreset}
+            onRefresh={() => loadInsightsNow(true)}
+            locale="zh"
+            onInspectSession={(id) => handleInspectSession(id, 'insights')}
+            onToast={showToast}
+          />
+        ) : displaySnap && displaySnap.found ? (
           tab === 'overview' ? (
             <OverviewTab
-              snap={snap}
+              snap={displaySnap}
               windowCap={effectiveWindow}
               onJumpStep={handleJumpStep}
               onJumpSpike={handleJumpSpike}
@@ -888,7 +910,7 @@ export function App() {
             />
           ) : tab === 'timeline' ? (
             <TimelineTab
-              snap={snap}
+              snap={displaySnap}
               jump={timelineJump}
               onConsumeJump={handleConsumeTimelineJump}
               onJumpStep={handleJumpStep}
@@ -896,13 +918,13 @@ export function App() {
             />
           ) : tab === 'hotspots' ? (
             <HotspotsTab
-              snap={snap}
+              snap={displaySnap}
               onJumpStep={handleJumpStep}
               onFilterTool={handleFilterTool}
             />
           ) : (
             <InspectorTab
-              snap={snap}
+              snap={displaySnap}
               jump={inspectorJump}
               onConsumeJump={handleConsumeInspectorJump}
               onToast={showToast}
@@ -910,25 +932,25 @@ export function App() {
           )
         ) : (
           <div className="ci-empty-inline">
-            {sessionError?.status === 404 ? (
+            {visibleSessionError?.status === 404 ? (
               <>
                 <div style={{ fontWeight: 600, color: 'var(--ci-warning)', marginBottom: 6 }}>
                   检测到旧版 Sidecar 后端进程仍在运行 (HTTP 404)
                 </div>
                 <div>请在 Customizations 页面关闭再重新启用 Agy Context 插件（或重启 Antigravity）。</div>
               </>
-            ) : sessionError ? (
+            ) : visibleSessionError ? (
               <>
                 <div style={{ fontWeight: 600, color: 'var(--ci-error)', marginBottom: 6 }}>
-                  无法连接 Agy Context 后端
+                  {switchFailed ? '切换会话失败' : '无法连接 Agy Context 后端'}
                 </div>
                 <div className="mono" style={{ fontSize: 11 }}>
-                  {sessionError.message}
+                  {visibleSessionError.message}
                 </div>
               </>
-            ) : snap?.conversationId ? (
+            ) : displaySnap?.conversationId ? (
               <>
-                未找到会话 <code>{snap.conversationId.slice(0, 8)}</code> 的本地上下文日志（新会话发送首条消息后会自动出现）。
+                未找到会话 <code>{displaySnap.conversationId.slice(0, 8)}</code> 的本地上下文日志（新会话发送首条消息后会自动出现）。
               </>
             ) : (
               '暂未检测到活跃会话，请在桌面端打开一个对话或从上方下拉框选择历史会话。'

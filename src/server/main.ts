@@ -15,6 +15,7 @@ import {
   findAppDataDirs,
   getCachedConvMeta,
   ID_RE,
+  isConversationListSettled,
   isKnownTopLevelConversation,
   isTopLevelListLoaded,
   peekCachedConvMeta,
@@ -147,7 +148,7 @@ async function buildRecentList(
       projectId: entry.meta?.projectId || entry.wsRoot || undefined,
     };
   });
-  recentListCache = { key, fetchedAt: now, ready: topReady, items };
+  recentListCache = { key, fetchedAt: now, ready: topReady || isConversationListSettled(), items };
   return items;
 }
 

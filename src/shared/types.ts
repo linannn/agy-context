@@ -425,7 +425,6 @@ export interface SessionSnapshot {
   mcpTally: TallyItem[];
   subagents: SubagentRef[];
   localConfigRef: LocalConfigRef | null;
-  recentConversations?: RecentConversationItem[];
 }
 
 export interface StepDetailResponse {

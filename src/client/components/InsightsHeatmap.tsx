@@ -1,4 +1,4 @@
-import type { MouseEvent } from 'react';
+import type { SyntheticEvent } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { InsightsDailyPoint, InsightsPreset } from '../../shared/types.ts';
 import { fmtCompact } from '../../shared/format.ts';
@@ -134,7 +134,7 @@ export function InsightsHeatmap(props: {
                   const on = selectedDay === d.day;
                   const inRange =
                     preset === 'all' || (d.day >= rangeFrom && d.day <= rangeTo);
-                  const showTip = (ev: MouseEvent<HTMLButtonElement>) => {
+                  const showTip = (ev: SyntheticEvent<HTMLElement>) => {
                     const box = heatBoxRef.current?.getBoundingClientRect();
                     const cell = ev.currentTarget.getBoundingClientRect();
                     if (!box) return;
@@ -151,16 +151,28 @@ export function InsightsHeatmap(props: {
                       below,
                     });
                   };
+                  if (!inRange) {
+                    return (
+                      <span
+                        key={d.day}
+                        aria-hidden="true"
+                        className={`lc-heat-cell lc-heat-${lv} lc-heat-out`}
+                        onMouseEnter={showTip}
+                      />
+                    );
+                  }
+                  const cellLabel = `${d.day}，消耗 ${fmtCompact(d.billedTokens)} tokens，${d.sessions} 个会话`;
                   return (
                     <button
                       key={d.day}
                       type="button"
-                      className={`lc-heat-cell lc-heat-${lv} ${on ? 'lc-heat-on' : ''} ${inRange ? '' : 'lc-heat-out'}`}
+                      aria-label={cellLabel}
+                      aria-pressed={on}
+                      className={`lc-heat-cell lc-heat-${lv} ${on ? 'lc-heat-on' : ''}`}
                       onMouseEnter={showTip}
-                      onClick={() => {
-                        if (!inRange) return;
-                        onSelectDay(on ? null : d.day);
-                      }}
+                      onFocus={showTip}
+                      onBlur={() => setHoverHeat(null)}
+                      onClick={() => onSelectDay(on ? null : d.day)}
                     />
                   );
                 })}

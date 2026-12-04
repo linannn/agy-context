@@ -1,7 +1,13 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { ContextCategory, SessionSnapshot } from '../../shared/types.ts';
-import { CATS, defaultCompactionThreshold, distributeInteger, pressureColorOf } from '../../shared/categories.ts';
+import {
+  CATS,
+  CONTEXT_SPIKE_THRESHOLD,
+  defaultCompactionThreshold,
+  distributeInteger,
+  pressureColorOf,
+} from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
 import { OverviewResourcesCard, SCOPE_LABEL } from './OverviewResourcesCard.tsx';
 import { Donut, SliceList } from './Primitives.tsx';
@@ -156,9 +162,9 @@ export function OverviewTab(props: {
       (best, r) => (r.deltaTokens > (best?.deltaTokens || 0) ? r : best),
       null,
     );
-    const majorSpikeThreshold = Math.max(20_000, Math.round(effectiveBudget * 0.15));
+    const majorSpikeThreshold = Math.max(CONTEXT_SPIKE_THRESHOLD, Math.round(effectiveBudget * 0.15));
     const isMajorSpike = Boolean(maxSpike && maxSpike.deltaTokens >= majorSpikeThreshold);
-    const isNotableSpike = Boolean(maxSpike && maxSpike.deltaTokens >= 25_000);
+    const isNotableSpike = Boolean(maxSpike && maxSpike.deltaTokens >= CONTEXT_SPIKE_THRESHOLD);
     const hasCold = (s.activeSwitchColdPrefillTokens || 0) >= 50_000;
     const reasons: string[] = [];
 

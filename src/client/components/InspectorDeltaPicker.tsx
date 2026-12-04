@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RequestRecord } from '../../shared/types.ts';
+import { CONTEXT_SPIKE_THRESHOLD } from '../../shared/categories.ts';
 import { fmtCompact, fmtSigned } from '../../shared/format.ts';
 
 export function InspectorDeltaPicker(props: {
@@ -170,7 +171,8 @@ export function InspectorDeltaPicker(props: {
                   const isCur = r.seq === target.seq;
                   const prevTot = prevTotalBySeq.get(r.seq);
                   const effDelta = r.isPostCheckpoint && prevTot !== undefined ? r.total - prevTot : r.deltaTokens;
-                  const isSpike = !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched && effDelta >= 25_000;
+                  const isSpike =
+                    !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched && effDelta >= CONTEXT_SPIKE_THRESHOLD;
                   return (
                     <button
                       key={r.seq}

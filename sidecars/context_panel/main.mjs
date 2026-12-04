@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
 // src/shared/categories.ts
+var CONTEXT_SPIKE_THRESHOLD = 25e3;
 var RING_ORDER = [
   "system",
   "checkpoint",
@@ -52,13 +53,22 @@ function distributeInteger(total, weights) {
   if (n === 0 || intTotal <= 0) return new Array(n).fill(0);
   const safeWeights = weights.map((w) => Number.isFinite(w) && w > 0 ? w : 0);
   let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
-  const effective = sumW > 0 ? safeWeights : new Array(n).fill(1);
-  if (sumW <= 0) sumW = n;
+  let effective;
+  if (!Number.isFinite(sumW)) {
+    const maxW = safeWeights.reduce((m, w) => w > m ? w : m, 0);
+    effective = maxW > 0 ? safeWeights.map((w) => w / maxW) : new Array(n).fill(1);
+    sumW = effective.reduce((acc, w) => acc + w, 0);
+  } else if (sumW > 0) {
+    effective = safeWeights;
+  } else {
+    effective = new Array(n).fill(1);
+    sumW = n;
+  }
   const floors = new Array(n);
   const remainders = new Array(n);
   let floorSum = 0;
   for (let i = 0; i < n; i++) {
-    const exact = intTotal * effective[i] / sumW;
+    const exact = intTotal * (effective[i] / sumW);
     const fl = Math.floor(exact);
     floors[i] = fl;
     floorSum += fl;
@@ -94,6 +104,7 @@ function assembleAt(nodes, requests, current, seq) {
   const req = requests.find((r) => r.seq === seq) || null;
   const visible = nodes.filter((n) => {
     if (req ? n.seq >= seq : n.seq > seq) return false;
+    if (!req && n.pending) return false;
     if (n.gone !== void 0 && n.gone <= seq) return false;
     return true;
   });
@@ -169,7 +180,7 @@ function computeStepDelta(nodes, requests, current, seq, baseSeq) {
     const prev = beforeMap.get(n.seq);
     if (!prev) {
       addedSeqs.push(n.seq);
-      const tok = n.tokens || n.estTokens;
+      const tok = n.pending ? n.estTokens : n.tokens;
       byCat[n.cat].addedCount += 1;
       byCat[n.cat].addedTokens += tok;
     }
@@ -178,7 +189,7 @@ function computeStepDelta(nodes, requests, current, seq, baseSeq) {
     for (const n of before.nodes) {
       if (!afterMap.has(n.seq)) {
         removedSeqs.push(n.seq);
-        const tok = n.tokens || n.estTokens;
+        const tok = n.pending ? n.estTokens : n.tokens;
         byCat[n.cat].removedCount += 1;
         byCat[n.cat].removedTokens += tok;
       }
@@ -211,9 +222,10 @@ import { basename, dirname, join } from "node:path";
 var ID_RE = /^[0-9a-f-]{8,}$/i;
 var META_TTL_MS = 5e3;
 var META_FAIL_BACKOFF_MS = 15e3;
-var META_CACHE_MAX = 500;
+var META_CACHE_MAX = 2e3;
 var LIST_TTL_MS = 1e4;
-var MAX_LIST_PAGES = 3;
+var MAX_LIST_PAGES = 15;
+var MAX_CHILD_PAGES = 10;
 var metaCache = /* @__PURE__ */ new Map();
 var inFlightConv = /* @__PURE__ */ new Map();
 var failedMetaAt = /* @__PURE__ */ new Map();
@@ -221,7 +233,8 @@ var topLevelIds = /* @__PURE__ */ new Set();
 var listState = {
   fetchedAt: 0,
   inFlight: null,
-  loaded: false
+  loaded: false,
+  rpcFailed: false
 };
 function setMetaCache(id, meta) {
   metaCache.delete(id);
@@ -353,20 +366,24 @@ async function ensureConversationMeta(convId, timeoutMs = 800, force = false) {
 function refreshConversationList(force = false) {
   const now = Date.now();
   if (listState.inFlight) return listState.inFlight;
-  if (!force && listState.loaded && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
-  if (!force && !listState.loaded && now - listState.fetchedAt < 2e3) return Promise.resolve();
+  const settled = listState.fetchedAt > 0 && !listState.rpcFailed;
+  if (!force && settled && now - listState.fetchedAt < LIST_TTL_MS) return Promise.resolve();
+  if (!force && !settled && now - listState.fetchedAt < 2e3) return Promise.resolve();
   const req = (async () => {
     let pageToken = "";
     const seenTokens = /* @__PURE__ */ new Set();
     const nextTopLevel = /* @__PURE__ */ new Set();
+    const collectedMetas = [];
     let gotAnyPage = false;
     let completed = true;
+    let rpcFailed = false;
     for (let page = 0; page < MAX_LIST_PAGES; page++) {
       const body = { pageSize: 100, includeArchived: true };
       if (pageToken) body.pageToken = pageToken;
       const res = await callConversationService("ListConversations", body);
       if (!res || !Array.isArray(res.conversations)) {
         completed = false;
+        rpcFailed = true;
         break;
       }
       gotAnyPage = true;
@@ -374,14 +391,14 @@ function refreshConversationList(force = false) {
         const parsed = parseMeta(item);
         if (!parsed) continue;
         if (!parsed.parentConversationId) nextTopLevel.add(parsed.id);
-        const prev = metaCache.get(parsed.id);
-        setMetaCache(parsed.id, {
-          ...parsed,
-          title: parsed.title || prev?.title || ""
-        });
+        collectedMetas.push(parsed);
       }
       const nextTok = typeof res.nextPageToken === "string" ? res.nextPageToken.trim() : "";
-      if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      if (!nextTok || res.conversations.length === 0) break;
+      if (seenTokens.has(nextTok)) {
+        completed = false;
+        break;
+      }
       if (page === MAX_LIST_PAGES - 1) {
         completed = false;
         break;
@@ -389,7 +406,16 @@ function refreshConversationList(force = false) {
       seenTokens.add(nextTok);
       pageToken = nextTok;
     }
+    for (let idx = collectedMetas.length - 1; idx >= 0; idx--) {
+      const parsed = collectedMetas[idx];
+      const prev = metaCache.get(parsed.id);
+      setMetaCache(parsed.id, {
+        ...parsed,
+        title: parsed.title || prev?.title || ""
+      });
+    }
     listState.fetchedAt = Date.now();
+    listState.rpcFailed = rpcFailed;
     if (gotAnyPage) {
       if (completed) {
         listState.loaded = true;
@@ -426,51 +452,83 @@ function peekCachedConvMeta(convId) {
 function isTopLevelListLoaded() {
   return listState.loaded;
 }
+function isConversationListSettled() {
+  return listState.fetchedAt > 0 && !listState.rpcFailed;
+}
 function isKnownTopLevelConversation(id) {
   return topLevelIds.has(id);
 }
 var CHILD_LIST_TTL_MS = 4e3;
 var childListCache = /* @__PURE__ */ new Map();
-async function listChildConversations(parentId, force = false) {
-  if (!parentId || !ID_RE.test(parentId)) return [];
+var inFlightChildList = /* @__PURE__ */ new Map();
+function listChildConversations(parentId, force = false) {
+  if (!parentId || !ID_RE.test(parentId)) return Promise.resolve([]);
   const now = Date.now();
   const cached = childListCache.get(parentId);
   if (!force && cached && now - cached.fetchedAt < CHILD_LIST_TTL_MS) {
-    return cached.items;
+    return Promise.resolve(cached.items);
   }
-  const res = await callConversationService("ListConversations", {
-    parentConversationId: parentId,
-    pageSize: 100,
-    includeArchived: true
-  });
-  if (!res || !Array.isArray(res.conversations)) {
-    return cached?.items || [];
-  }
-  const out = [];
-  for (const item of res.conversations) {
-    const parsed = parseMeta(item);
-    if (parsed) {
-      const prev = metaCache.get(parsed.id);
-      const merged = {
-        ...parsed,
-        title: parsed.title || prev?.title || ""
+  const pending = inFlightChildList.get(parentId);
+  if (pending && !force) return pending;
+  let req;
+  req = (async () => {
+    let pageToken = "";
+    const seenTokens = /* @__PURE__ */ new Set();
+    const out = [];
+    const seenIds = /* @__PURE__ */ new Set();
+    let failed = false;
+    for (let page = 0; page < MAX_CHILD_PAGES; page++) {
+      const body = {
+        parentConversationId: parentId,
+        pageSize: 100,
+        includeArchived: true
       };
-      setMetaCache(parsed.id, merged);
-      out.push(merged);
+      if (pageToken) body.pageToken = pageToken;
+      const res = await callConversationService("ListConversations", body);
+      if (!res || !Array.isArray(res.conversations)) {
+        failed = true;
+        break;
+      }
+      for (const item of res.conversations) {
+        const parsed = parseMeta(item);
+        if (!parsed || parsed.id === parentId || parsed.parentConversationId !== parentId) continue;
+        if (seenIds.has(parsed.id)) continue;
+        seenIds.add(parsed.id);
+        const prev = metaCache.get(parsed.id);
+        const merged = {
+          ...parsed,
+          title: parsed.title || prev?.title || ""
+        };
+        setMetaCache(parsed.id, merged);
+        out.push(merged);
+      }
+      const nextTok = typeof res.nextPageToken === "string" ? res.nextPageToken.trim() : "";
+      if (!nextTok || seenTokens.has(nextTok) || res.conversations.length === 0) break;
+      seenTokens.add(nextTok);
+      pageToken = nextTok;
     }
-  }
-  childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
-  if (childListCache.size > 60) {
-    const first = childListCache.keys().next().value;
-    if (first !== void 0) childListCache.delete(first);
-  }
-  return out;
+    if (failed) {
+      return cached?.items || out;
+    }
+    if (inFlightChildList.get(parentId) === req) {
+      childListCache.set(parentId, { fetchedAt: Date.now(), items: out });
+      if (childListCache.size > 60) {
+        const first = childListCache.keys().next().value;
+        if (first !== void 0) childListCache.delete(first);
+      }
+    }
+    return out;
+  })().finally(() => {
+    if (inFlightChildList.get(parentId) === req) inFlightChildList.delete(parentId);
+  });
+  inFlightChildList.set(parentId, req);
+  return req;
 }
-function getCachedConvMeta(convId) {
+function getCachedConvMeta(convId, force = false) {
   if (!convId || !ID_RE.test(convId)) return null;
   const hit = metaCache.get(convId) || null;
-  if (!hit || Date.now() - hit.fetchedAt >= META_TTL_MS) {
-    void refreshConversationMeta(convId);
+  if (force || !hit || Date.now() - hit.fetchedAt >= META_TTL_MS) {
+    void refreshConversationMeta(convId, force);
   }
   return hit;
 }
@@ -554,23 +612,28 @@ function extractProgram(cmd) {
   let rest = cmd.trim();
   if (!rest) return "shell";
   const lines = rest.split("\n");
+  let firstNonComment = "";
   let active = "";
   for (const l of lines) {
     const t = l.trim();
     if (!t || t.startsWith("#")) continue;
+    if (!firstNonComment) firstNonComment = t;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;|&]*)\s*(?:#.*)?$/.test(t) || /^(?:cd|export|set|unset|local|declare|readonly)\b(?![^;|&]*(?:&&|;|\|))/.test(t)) {
+      continue;
+    }
     active = t;
     break;
   }
-  rest = active || rest;
+  rest = (active || firstNonComment || rest).replace(/^[({]+\s*/, "");
   for (let guard = 0; guard < 8; guard++) {
     const cdMatch = /^cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
     if (cdMatch) {
-      rest = rest.slice(cdMatch[0].length).trim();
+      rest = rest.slice(cdMatch[0].length).trim().replace(/^[({]+\s*/, "");
       continue;
     }
-    const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
+    const expMatch = /^export\s+[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|\S+)\s*(?:&&|;)\s*/.exec(rest);
     if (expMatch) {
-      rest = rest.slice(expMatch[0].length).trim();
+      rest = rest.slice(expMatch[0].length).trim().replace(/^[({]+\s*/, "");
       continue;
     }
     break;
@@ -584,8 +647,20 @@ function extractProgram(cmd) {
     let tok = "";
     while (i < rest.length && !/[\s|;&]/.test(rest[i])) {
       const ch = rest[i];
-      if (ch === '"' || ch === "'") {
-        const end = rest.indexOf(ch, i + 1);
+      if (ch === '"') {
+        i++;
+        while (i < rest.length && rest[i] !== '"') {
+          if (rest[i] === "\\" && i + 1 < rest.length) {
+            tok += rest[i + 1];
+            i += 2;
+          } else {
+            tok += rest[i];
+            i++;
+          }
+        }
+        if (i < rest.length && rest[i] === '"') i++;
+      } else if (ch === "'") {
+        const end = rest.indexOf("'", i + 1);
         if (end === -1) {
           tok += rest.slice(i + 1);
           i = rest.length;
@@ -631,7 +706,7 @@ function extractProgram(cmd) {
     }
   }
   while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
-  const head = tokens[idx] || tokens[0] || "shell";
+  const head = idx < tokens.length ? tokens[idx] : "shell";
   let name = head.includes("/") ? head.slice(head.lastIndexOf("/") + 1) : head;
   name = name.replace(/^[({]+|[)}]+$/g, "");
   if (!name || SHELL_KEYWORDS.has(name)) return "shell";
@@ -647,6 +722,10 @@ function parseToolTimingFromOutput(output) {
   const endMs = Date.parse(eMatch[1].trim());
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
   return { startMs, endMs, durationMs: Math.max(0, endMs - startMs) };
+}
+function extractCommandMetaHeader(output) {
+  const outIdx = output.indexOf("\nCommand output:");
+  return outIdx >= 0 ? output.slice(0, outIdx) : output;
 }
 function extractRunCommandExitCode(output, error) {
   const outIdx = output.indexOf("\nCommand output:");
@@ -707,11 +786,12 @@ function extractCommandRecords(input) {
     const cmd = String(args.CommandLine || args.command || "").trim();
     if (!cmd) return [];
     const summary = typeof args.toolSummary === "string" ? args.toolSummary.trim() : void 0;
-    const background = args.IsDaemon === true || /running (?:in the background|as a background task)/i.test(output);
+    const metaHeader = extractCommandMetaHeader(output);
+    const background = args.IsDaemon === true || /running (?:in the background|as a background task)/i.test(metaHeader);
     const bypassSandbox = args.BypassSandbox === true;
     const exitCode = extractRunCommandExitCode(output, error);
     const isErr = status === "ERROR" || Boolean(error) || exitCode !== void 0 && exitCode !== 0;
-    const killed = (isErr || status !== "DONE") && (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${output}
+    const killed = (isErr || status !== "DONE") && (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${metaHeader}
 ${error}`) || /\bterminated\b/i.test(error));
     const cmdStatus = killed ? "killed" : isErr ? "failed" : background && exitCode === void 0 ? "running" : "completed";
     return [
@@ -899,7 +979,7 @@ function extractFileOps(input) {
     const edits = args.edits;
     const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
     for (const e of edits) {
-      if (!e?.path) continue;
+      if (typeof e?.path !== "string" || !e.path.trim()) continue;
       const fullPath = resolveMaybeRelative(e.path, cwd);
       let added = 0;
       let removed = 0;
@@ -966,8 +1046,8 @@ function extractFileOps(input) {
     const queries = args.queries;
     const perTok = queries.length > 0 ? Math.round(tokens / queries.length) : tokens;
     for (const q of queries) {
-      if (!q?.pattern || q.type === "git") continue;
-      const target = q.path ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
+      if (typeof q?.pattern !== "string" || !q.pattern.trim() || q.type === "git") continue;
+      const target = typeof q.path === "string" && q.path.trim() ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
       pushOp(target, "search", { detail: `${q.type || "search"}: ${q.pattern}`, tok: perTok });
     }
     return out;
@@ -1032,6 +1112,7 @@ function resolveCompactionThreshold(model, contextWindow, maxOutputTokens) {
 function statOf(path) {
   try {
     const st = statSync2(path);
+    if (!st.isFile()) return { size: -1, mtime: 0, ino: 0 };
     return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
   } catch {
     return { size: -1, mtime: 0, ino: 0 };
@@ -1064,10 +1145,10 @@ function unquote(val) {
       const parsed = JSON.parse(s);
       return typeof parsed === "string" ? parsed : JSON.stringify(parsed);
     } catch {
-      return s.slice(1, -1);
+      return val;
     }
   }
-  return s;
+  return val;
 }
 function oneLine(s, maxLen = 110) {
   const raw = String(s || "");
@@ -1127,18 +1208,43 @@ function parseToolCalls(raw) {
   }
   return [];
 }
+var RAW_TEXT_ARG_KEYS = /* @__PURE__ */ new Set([
+  "Content",
+  "CodeContent",
+  "ReplacementContent",
+  "TargetContent",
+  "Target",
+  "Replacement",
+  "target",
+  "replacement",
+  "create",
+  "CommandLine",
+  "command",
+  "Prompt",
+  "Message",
+  "Query",
+  "Pattern",
+  "pattern",
+  "Script",
+  "Input",
+  "Summary",
+  "Description",
+  "SystemPrompt"
+]);
 function normalizeArgs(rawArgs) {
   if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return /* @__PURE__ */ Object.create(null);
   const out = /* @__PURE__ */ Object.create(null);
   for (const [k, v] of Object.entries(rawArgs)) {
     if (isUnsafeObjectKey(k)) continue;
     if (typeof v === "string") {
-      const trimmed = v.trim();
-      if (trimmed.startsWith("[") && trimmed.endsWith("]") || trimmed.startsWith("{") && trimmed.endsWith("}")) {
-        try {
-          out[k] = JSON.parse(trimmed);
-          continue;
-        } catch {
+      if (!RAW_TEXT_ARG_KEYS.has(k)) {
+        const trimmed = v.trim();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") || trimmed.startsWith("{") && trimmed.endsWith("}")) {
+          try {
+            out[k] = JSON.parse(trimmed);
+            continue;
+          } catch {
+          }
         }
       }
       out[k] = unquote(v);
@@ -1202,6 +1308,7 @@ function parseTranscriptBuffer(buf) {
   const offsets = [];
   let pos = buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191 ? 3 : 0;
   let lineIndex = 0;
+  let maxSeenStepIndex = -1;
   while (pos < buf.length) {
     let nl = buf.indexOf(10, pos);
     if (nl === -1) nl = buf.length;
@@ -1214,7 +1321,8 @@ function parseTranscriptBuffer(buf) {
           const obj = JSON.parse(slice);
           if (obj && typeof obj === "object" && !Array.isArray(obj)) {
             const rec = obj;
-            const stepIndex = typeof rec.step_index === "number" && Number.isFinite(rec.step_index) && rec.step_index >= 0 ? Math.floor(rec.step_index) : lineIndex;
+            const stepIndex = typeof rec.step_index === "number" && Number.isFinite(rec.step_index) && rec.step_index >= 0 ? Math.floor(rec.step_index) : Math.max(lineIndex, maxSeenStepIndex + 1);
+            if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
             const offsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
             rawSteps.push({ obj: rec, offsetEntry });
             offsets.push(offsetEntry);
@@ -1277,15 +1385,27 @@ function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPL
   try {
     fd = openSync(transcriptPath, "r");
     const buf = Buffer.allocUnsafe(offsetEntry.length);
-    const bytesRead = readSync(fd, buf, 0, offsetEntry.length, offsetEntry.start);
+    let bytesRead = 0;
+    while (bytesRead < offsetEntry.length) {
+      const n = readSync(fd, buf, bytesRead, offsetEntry.length - bytesRead, offsetEntry.start + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
     const slice = buf.subarray(0, bytesRead).toString("utf-8");
-    const step = JSON.parse(slice);
+    const parsed = JSON.parse(slice);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const step = /* @__PURE__ */ Object.create(null);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!isUnsafeObjectKey(k)) step[k] = v;
+    }
     const truncState = { truncated: false };
     for (const field of ["content", "thinking", "error"]) {
       if (typeof step[field] === "string") {
         const res = truncateString(step[field], maxDisplayBytes);
         step[field] = res.value;
         if (res.truncated) truncState.truncated = true;
+      } else if (step[field] && typeof step[field] === "object") {
+        step[field] = truncateValue(step[field], maxDisplayBytes, truncState, false, 0);
       }
     }
     const rawToolCalls = typeof step.tool_calls === "string" ? parseToolCalls(step.tool_calls) : step.tool_calls;
@@ -1293,8 +1413,8 @@ function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPL
       step.tool_calls = rawToolCalls.map((tc) => {
         if (!tc || typeof tc !== "object") return tc;
         const copy = { ...tc };
-        if (copy.args && typeof copy.args === "object" && !Array.isArray(copy.args)) {
-          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, true, 0);
+        if (copy.args && typeof copy.args === "object") {
+          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, !Array.isArray(copy.args), 0);
         } else if (typeof copy.args === "string") {
           const res = truncateString(copy.args, maxDisplayBytes);
           copy.args = res.value;
@@ -1306,6 +1426,13 @@ function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPL
     if (Array.isArray(step.media)) {
       const mediaMax = Math.min(maxDisplayBytes, 4096);
       step.media = truncateValue(step.media, mediaMax, truncState, false, 0);
+    }
+    const handledKeys = /* @__PURE__ */ new Set(["content", "thinking", "error", "tool_calls", "media"]);
+    for (const [k, v] of Object.entries(step)) {
+      if (handledKeys.has(k)) continue;
+      if (typeof v === "string" || v && typeof v === "object") {
+        step[k] = truncateValue(v, maxDisplayBytes, truncState, false, 0);
+      }
     }
     return { step, truncatedDisplay: truncState.truncated };
   } catch {
@@ -1915,24 +2042,26 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let pendingCalls = [];
   let pendingIdx = 0;
   let currentTurn = 0;
+  let maxSeenStepIndex = -1;
   for (let i = 0; i < rawStepsInput.length; i++) {
     const entry = rawStepsInput[i];
     const isWrapped = "obj" in entry && entry.obj && typeof entry.obj === "object" && "offsetEntry" in entry;
     const raw = isWrapped ? entry.obj : entry;
     const validStepIdx = typeof raw.step_index === "number" && Number.isFinite(raw.step_index) && raw.step_index >= 0 ? Math.floor(raw.step_index) : null;
     const offsetEntry = isWrapped ? entry.offsetEntry : {
-      stepIndex: validStepIdx ?? i,
+      stepIndex: validStepIdx ?? Math.max(i, maxSeenStepIndex + 1),
       lineIndex: i,
       start: 0,
       length: 0
     };
-    const type = String(raw.type || "");
-    const source = String(raw.source || "");
-    const status = String(raw.status || "");
+    const type = typeof raw.type === "string" ? raw.type : "";
+    const source = typeof raw.source === "string" ? raw.source : "";
+    const status = typeof raw.status === "string" ? raw.status : "";
     const createdAt = typeof raw.created_at === "string" ? raw.created_at : "";
     const parsedTime = createdAt ? Date.parse(createdAt) : 0;
     const time = Number.isFinite(parsedTime) && parsedTime > 0 ? parsedTime : 0;
     const stepIndex = validStepIdx ?? offsetEntry.stepIndex;
+    if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
     if (type === "USER_INPUT") {
       currentTurn++;
     }
@@ -2197,13 +2326,19 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     if (epPlanners.length === 0) {
       if (isActive) {
+        let pendingCount = 0;
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
           if (steps[i].cat !== "checkpoint") {
             steps[i].pendingInNextPrompt = true;
             pendingTailEstTokens += steps[i].estTokens;
+            pendingCount++;
           }
         }
-        hasPendingTail = pendingTailEstTokens > 0 || ep.endIdx > ep.startIdx;
+        hasPendingTail = pendingCount > 0;
+      } else {
+        for (let i = ep.startIdx; i < ep.endIdx; i++) {
+          steps[i].tokens = steps[i].estTokens;
+        }
       }
       continue;
     }
@@ -2258,12 +2393,12 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     if (isActive) {
       currentPromptTokens = latestP.promptTokens;
+      hasPendingTail = ep.endIdx - 1 > latestP.idx;
       for (let i = latestP.idx; i < ep.endIdx; i++) {
         steps[i].tokens = 0;
         steps[i].pendingInNextPrompt = true;
-        pendingTailEstTokens += steps[i].estTokens;
+        if (hasPendingTail) pendingTailEstTokens += steps[i].estTokens;
       }
-      hasPendingTail = ep.endIdx - 1 > latestP.idx;
     } else {
       for (let i = latestP.idx; i < ep.endIdx; i++) {
         steps[i].tokens = steps[i].estTokens;
@@ -2398,7 +2533,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let totalOverheadMs = 0;
   let totalIdleCarvedMs = 0;
   const stepToTurnStep = /* @__PURE__ */ new Map();
+  const stepDisplayTokens = (st) => st.pendingInNextPrompt ? st.estTokens : st.tokens;
   let lastPlannerIdx = -1;
+  let prevActiveEnd = 0;
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     if (s.type === "CHECKPOINT" && !s.hasError) {
@@ -2445,7 +2582,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         kind: s.type === "ERROR_MESSAGE" || s.form === "error" ? "error" : "inject",
         label: s.label,
         detail: s.preview,
-        tokensDelta: s.tokens || s.estTokens,
+        tokensDelta: stepDisplayTokens(s),
         inActiveWindow: s.inActiveWindow
       });
     }
@@ -2521,7 +2658,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         label: `${prevShortModel} -> ${shortM}`,
         detail: switchColdPrefillTokens > 0 ? `Cold prefill ~${switchColdPrefillTokens.toLocaleString()} tok` : "Model switch"
       });
-    } else if (!isPostCheckpoint && globalStepCounter > 1 && deltaTokens >= 2e4) {
+    } else if (!isPostCheckpoint && globalStepCounter > 1 && deltaTokens >= CONTEXT_SPIKE_THRESHOLD) {
       events.push({
         id: `ev-spike-${s.stepIndex}`,
         seq: s.stepIndex,
@@ -2589,12 +2726,17 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       }
       const prevT = latestPrevT || earliestPrevT;
       if (prevT > 0) {
+        if (prevActiveEnd > 0 && prevT > prevActiveEnd && prevT - prevActiveEnd >= IDLE_GAP_MS) {
+          totalIdleCarvedMs += prevT - prevActiveEnd;
+        }
         if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
           totalIdleCarvedMs += s.time - prevT;
           stepStartMs = s.time;
         } else if (s.time <= 0 || prevT <= s.time) {
           stepStartMs = prevT;
         }
+      } else if (prevActiveEnd > 0 && s.time > prevActiveEnd && s.time - prevActiveEnd >= IDLE_GAP_MS) {
+        totalIdleCarvedMs += s.time - prevActiveEnd;
       }
     }
     const toolIntervals = [];
@@ -2637,6 +2779,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     totalLlmMs += llmMs;
     totalToolBusyMs += toolBusyMs;
     totalOverheadMs += overheadMs;
+    if (activeEnd > prevActiveEnd) prevActiveEnd = activeEnd;
     if (llmMs > 0) {
       timingSpans.push({
         kind: "llm",
@@ -2670,33 +2813,31 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         opener = {
           seq: steps[j].stepIndex,
           text: steps[j].preview || steps[j].label,
-          tokens: steps[j].tokens || steps[j].estTokens
+          tokens: stepDisplayTokens(steps[j])
         };
         break;
       }
       if (steps[j].turn < s.turn) break;
     }
     const inputs = [];
-    if (lastPlannerIdx >= 0) {
-      for (let j = lastPlannerIdx + 1; j < i; j++) {
-        const st = steps[j];
-        if (st.type === "USER_INPUT" && opener && st.stepIndex === opener.seq) continue;
-        if (st.cat === "checkpoint") continue;
-        inputs.push({
-          seq: st.stepIndex,
-          cat: st.cat,
-          label: st.label,
-          tool: st.toolName || void 0,
-          err: st.hasError || void 0,
-          tokens: st.tokens || st.estTokens
-        });
-      }
+    for (let j = lastPlannerIdx + 1; j < i; j++) {
+      const st = steps[j];
+      if (st.type === "USER_INPUT" && opener && st.stepIndex === opener.seq) continue;
+      if (st.cat === "checkpoint") continue;
+      inputs.push({
+        seq: st.stepIndex,
+        cat: st.cat,
+        label: st.label,
+        tool: st.toolName || void 0,
+        err: st.hasError || void 0,
+        tokens: stepDisplayTokens(st)
+      });
     }
     const response = {
       seq: s.stepIndex,
       text: s.preview || s.label,
       calls: s.calls.map((c) => c.name),
-      tokens: s.outputTokens || s.tokens || s.estTokens,
+      tokens: s.outputTokens || stepDisplayTokens(s),
       err: batchHasError || void 0
     };
     const bd = reqBreakdownByIdx.get(s.idx) || emptyBreakdown();
@@ -2780,8 +2921,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       lastTime: s.time,
       mcpServer: s.mcpServer || void 0
     };
+    const stepTok = stepDisplayTokens(s);
     tg.count += 1;
-    tg.tokens += s.tokens || s.estTokens;
+    tg.tokens += stepTok;
     if (s.hasError) tg.errors = (tg.errors || 0) + 1;
     tg.lastTime = Math.max(tg.lastTime || 0, s.time);
     toolGroups.set(tName, tg);
@@ -2794,7 +2936,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         lastTime: s.time
       };
       sg.count += 1;
-      sg.tokens += s.tokens || s.estTokens;
+      sg.tokens += stepTok;
       sg.lastTime = Math.max(sg.lastTime || 0, s.time);
       skillGroups.set(s.skillName, sg);
       events.push({
@@ -2807,7 +2949,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         kind: "skill",
         label: `Skill loaded: ${s.skillName}`,
         detail: sg.path,
-        tokensDelta: s.tokens || s.estTokens,
+        tokensDelta: stepTok,
         inActiveWindow: s.inActiveWindow
       });
       milestones.push({
@@ -2824,7 +2966,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       const mKey = tName === "call_mcp_tool" ? `${tc?.args?.ServerName || "mcp"}/${tc?.args?.ToolName || "tool"}` : tName;
       const mg = mcpGroups.get(mKey) || { name: mKey, count: 0, tokens: 0, errors: 0, mcpServer: s.mcpServer };
       mg.count += 1;
-      mg.tokens += s.tokens || s.estTokens;
+      mg.tokens += stepTok;
       if (s.hasError) mg.errors = (mg.errors || 0) + 1;
       mcpGroups.set(mKey, mg);
     }
@@ -2837,7 +2979,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         toolName: tName,
         args: tc.args,
         err: s.hasError,
-        tokens: s.tokens || s.estTokens,
+        tokens: stepTok,
         inActiveWindow: s.inActiveWindow,
         uriCache: fileUriCache
       });
@@ -2852,7 +2994,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         output: s.rawContent,
         error: s.rawError,
         status: s.status,
-        tokens: s.tokens || s.estTokens,
+        tokens: stepTok,
         chars: s.chars,
         inActiveWindow: s.inActiveWindow
       });
@@ -2882,7 +3024,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
           model: String(tc.args.Model || "inherit"),
           conversationId: subId,
           ...clippedPrompt ? { prompt: clippedPrompt } : {},
-          tokens: s.tokens || s.estTokens,
+          tokens: stepTok,
           status: s.status,
           time: s.time
         });
@@ -2896,7 +3038,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
           kind: "agent",
           label: `Spawned subagent: ${role}`,
           detail: subId || void 0,
-          tokensDelta: s.tokens || s.estTokens,
+          tokensDelta: stepTok,
           agentId: subId || void 0,
           inActiveWindow: s.inActiveWindow
         });
@@ -2922,7 +3064,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         kind: "error",
         label: `${s.label} failed`,
         detail: s.preview,
-        tokensDelta: s.tokens || s.estTokens,
+        tokensDelta: stepTok,
         inActiveWindow: s.inActiveWindow
       });
     }
@@ -2973,10 +3115,22 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   const latestReq = requests.length > 0 ? requests[requests.length - 1] : null;
   const latestModel = latestReq?.model || steps.find((s) => s.model)?.model || "";
   const { contextWindow, maxOutputTokens, windowSource } = inferContextWindow(latestModel);
-  const firstTime = steps.find((s) => s.time > 0)?.time || 0;
-  const lastTime = [...steps].reverse().find((s) => s.time > 0)?.time || firstTime;
-  const wallMs = firstTime > 0 && lastTime >= firstTime ? lastTime - firstTime : totalLlmMs + totalToolBusyMs;
+  let minTime = Infinity;
+  let maxTime = 0;
+  for (const s of steps) {
+    if (s.time > 0) {
+      if (s.time < minTime) minTime = s.time;
+      if (s.time > maxTime) maxTime = s.time;
+    }
+    if (s.toolTiming) {
+      if (s.toolTiming.startMs > 0 && s.toolTiming.startMs < minTime) minTime = s.toolTiming.startMs;
+      if (s.toolTiming.endMs > maxTime) maxTime = s.toolTiming.endMs;
+    }
+  }
+  const firstTime = Number.isFinite(minTime) ? minTime : 0;
+  const lastTime = maxTime > 0 ? maxTime : firstTime;
   const activeMs = totalLlmMs + totalToolBusyMs + totalOverheadMs;
+  const wallMs = firstTime > 0 && lastTime >= firstTime ? Math.max(lastTime - firstTime, activeMs) : activeMs;
   const overallTps = totalLlmMs > 0 && totalOutputTokens > 0 ? Math.round(totalOutputTokens / (totalLlmMs / 1e3) * 10) / 10 : 0;
   const sessionTotalPromptTokens = sessionInputTokens + sessionCacheReadTokens;
   const sessionCacheHitRate = sessionTotalPromptTokens > 0 ? sessionCacheReadTokens / sessionTotalPromptTokens : 0;
@@ -3193,7 +3347,22 @@ function analyzeConversation(appData, convId, options = {}) {
       };
     }
     setParseCache(path, hit);
-    return hit.snapshot;
+    const snap = hit.snapshot;
+    const needTitle = options.title !== void 0 && options.title !== snap.title;
+    const needRunning = options.running !== void 0 && options.running !== snap.summary.running;
+    const needProject = options.project !== void 0 && options.project !== snap.summary.project;
+    if (needTitle || needRunning || needProject) {
+      return {
+        ...snap,
+        title: options.title !== void 0 ? options.title : snap.title,
+        summary: {
+          ...snap.summary,
+          running: options.running !== void 0 ? options.running : snap.summary.running,
+          project: options.project !== void 0 ? options.project : snap.summary.project
+        }
+      };
+    }
+    return snap;
   }
   let buf;
   try {
@@ -3424,7 +3593,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   }
   const allMeta = getAllCachedConvMeta();
   let selfMeta = getCachedConvMeta(convId);
-  if (!swarm && !selfMeta) {
+  if (opts.force === true || !swarm && !selfMeta) {
     selfMeta = await ensureConversationMeta(convId, 800, opts.force === true);
   }
   let rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
@@ -3457,10 +3626,16 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     listChildConversations(rootId, opts.force === true),
     convId !== rootId ? listChildConversations(convId, opts.force === true) : Promise.resolve([])
   ]);
-  for (const child of [...rootChildren, ...convChildren]) {
+  for (const child of rootChildren) {
     agentIds.add(child.id);
     if (!parentMap.has(child.id)) {
       parentMap.set(child.id, child.parentConversationId || rootId);
+    }
+  }
+  for (const child of convChildren) {
+    agentIds.add(child.id);
+    if (!parentMap.has(child.id)) {
+      parentMap.set(child.id, child.parentConversationId || convId);
     }
   }
   for (const m of allMeta.values()) {
@@ -3502,12 +3677,17 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     }
   }
   const orderedIds = [rootId, ...[...agentIds].filter((id) => id !== rootId)];
+  const justRefreshed = /* @__PURE__ */ new Set([
+    ...opts.force === true ? [convId] : [],
+    ...rootChildren.map((c) => c.id),
+    ...convChildren.map((c) => c.id)
+  ]);
   const agents = [];
   const events = [];
   const tasks = [];
   orderedIds.forEach((id, idx) => {
     const snap = visitedSnaps.get(id) || null;
-    const meta = getCachedConvMeta(id);
+    const meta = getCachedConvMeta(id, opts.force === true && !justRefreshed.has(id));
     const appData = getAppData(id);
     const snippet = appData ? peekConversationPromptSnippet(appData, id) : "";
     const isRoot = id === rootId;
@@ -3591,7 +3771,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         convId: agent.id,
         stepIndex: sub.stepIndex
       });
-      const taskStatus = target?.status === "running" ? "in_progress" : target?.status === "failed" || target?.status === "killed" ? "failed" : target?.hasTranscript ? "done" : "pending";
+      const taskStatus = target?.status === "running" ? "in_progress" : target?.status === "failed" || target?.status === "killed" || !target && sub.status === "ERROR" ? "failed" : target?.hasTranscript ? "done" : "pending";
       tasks.push({
         id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
         subject: sub.role,
@@ -4052,9 +4232,24 @@ var diskSaveTimer = null;
 var pendingSavePath = null;
 var diskWriteInFlight = false;
 var diskWritePendingPath = null;
+var diskWriteSeq = 0;
+var diskWritePromise = null;
 var backfillTimer = null;
 var backfillGen = 0;
 var backfillPendingRecheck = null;
+var failedIndexMap = /* @__PURE__ */ new Map();
+function recordFailedIndex(id, mtime, size) {
+  failedIndexMap.delete(id);
+  failedIndexMap.set(id, { mtime, size });
+  if (failedIndexMap.size > MAX_CORPUS_SESSIONS) {
+    const oldest = failedIndexMap.keys().next().value;
+    if (oldest !== void 0) failedIndexMap.delete(oldest);
+  }
+}
+function isKnownFailedIndex(id, mtime, size) {
+  const prev = failedIndexMap.get(id);
+  return Boolean(prev && prev.mtime === mtime && prev.size === size);
+}
 function flushDiskCache(targetPath) {
   const p = targetPath || cacheFilePath();
   if (diskWriteInFlight) {
@@ -4063,7 +4258,7 @@ function flushDiskCache(targetPath) {
   }
   diskWriteInFlight = true;
   diskWritePendingPath = null;
-  const tmp = `${p}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq}.tmp`;
   try {
     mkdirSync(dirname3(p), { recursive: true, mode: 448 });
     const sessions = /* @__PURE__ */ Object.create(null);
@@ -4072,15 +4267,15 @@ function flushDiskCache(targetPath) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
     const payload = JSON.stringify({ version: 5, sessions });
-    void writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => {
-      void unlink(tmp).catch(() => {
-      });
-    }).finally(() => {
+    const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
+    })).finally(() => {
       diskWriteInFlight = false;
+      if (diskWritePromise === run) diskWritePromise = null;
       const nextPath = diskWritePendingPath;
       diskWritePendingPath = null;
       if (nextPath) flushDiskCache(nextPath);
     });
+    diskWritePromise = run;
   } catch {
     diskWriteInFlight = false;
   }
@@ -4219,7 +4414,7 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
       d.userTurns += 1;
     } else if (n.type === "GENERIC") {
       d.toolCalls += 1;
-      const tok = n.tokens || n.estTokens;
+      const tok = n.pending ? n.estTokens : n.tokens;
       const tName = n.tool || "tool";
       if (!isUnsafeObjectKey(tName)) {
         d.tools[tName] = ownNum(d.tools, tName) + 1;
@@ -4365,11 +4560,21 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
     cmdDurationMs,
     models
   };
+  failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   return summary;
 }
 function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
   loadDiskCacheOnce();
+  if (force) {
+    if (!skipIds?.size) {
+      failedIndexMap.clear();
+    } else {
+      for (const id of [...failedIndexMap.keys()]) {
+        if (!skipIds.has(id)) failedIndexMap.delete(id);
+      }
+    }
+  }
   if (backfillState.running) {
     if (force) {
       backfillGen++;
@@ -4389,6 +4594,7 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
   const stale = discovered.filter((d) => {
     if (skipIds?.has(d.id)) return false;
     if (force) return true;
+    if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
     const hit = indexMap.get(d.id);
     return !hit || hit.mtime !== d.mtime || hit.size !== d.size;
   });
@@ -4413,8 +4619,10 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
         if (myGen !== backfillGen) return;
         const item = stale[i];
         try {
-          indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          if (!indexed) recordFailedIndex(item.id, item.mtime, item.size);
         } catch {
+          recordFailedIndex(item.id, item.mtime, item.size);
         }
       }
       if (myGen !== backfillGen) return;
@@ -4440,8 +4648,8 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
   backfillTimer = setTimeout(step, 30);
   backfillTimer.unref?.();
 }
-function dateDaysAgo(daysAgo) {
-  const d = /* @__PURE__ */ new Date();
+function dateDaysAgo(daysAgo, now = /* @__PURE__ */ new Date()) {
+  const d = new Date(now.getTime());
   d.setHours(0, 0, 0, 0);
   d.setDate(d.getDate() - daysAgo);
   return toLocalDateKey(d.getTime());
@@ -4451,11 +4659,11 @@ function isValidDateKey(s) {
   const d = /* @__PURE__ */ new Date(`${s}T00:00:00`);
   return Number.isFinite(d.getTime()) && toLocalDateKey(d.getTime()) === s;
 }
-function resolveRange(preset, customFrom, customTo) {
-  const today = dateDaysAgo(0);
+function resolveRange(preset, customFrom, customTo, now = /* @__PURE__ */ new Date()) {
+  const today = dateDaysAgo(0, now);
   if (preset === "today") return { from: today, to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === "7d") return { from: dateDaysAgo(6), to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === "30d") return { from: dateDaysAgo(29), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === "7d") return { from: dateDaysAgo(6, now), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === "30d") return { from: dateDaysAgo(29, now), to: today, sliceByDay: true, isCustomValid: false };
   if (preset === "custom" && isValidDateKey(customFrom) && isValidDateKey(customTo)) {
     const [from, to] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
     return { from, to, sliceByDay: true, isCustomValid: true };
@@ -4463,27 +4671,39 @@ function resolveRange(preset, customFrom, customTo) {
   return { from: "2000-01-01", to: today, sliceByDay: false, isCustomValid: false };
 }
 function buildInsightsSnapshot(appDataDirs, opts = {}) {
+  const now = /* @__PURE__ */ new Date();
   loadDiskCacheOnce();
   const force = opts.forceRefresh === true;
-  if (force) invalidateConversationDirCache();
+  if (force) {
+    invalidateConversationDirCache();
+    failedIndexMap.clear();
+  }
   const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
   let quickIndexed = 0;
+  let quickSucceeded = 0;
   const freshlyIndexed = /* @__PURE__ */ new Set();
   for (const item of discovered) {
+    if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
     const hit = indexMap.get(item.id);
     if (force || !hit || hit.mtime !== item.mtime || hit.size !== item.size) {
       if (quickIndexed < 4) {
-        indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+        try {
+          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          if (indexed) quickSucceeded++;
+          else recordFailedIndex(item.id, item.mtime, item.size);
+        } catch {
+          recordFailedIndex(item.id, item.mtime, item.size);
+        }
         freshlyIndexed.add(item.id);
         quickIndexed++;
       }
     }
   }
-  if (quickIndexed > 0) saveDiskCache();
+  if (quickSucceeded > 0) saveDiskCache();
   triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
   const preset = opts.preset || "7d";
-  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to);
+  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to, now);
   const convMetaMap = getAllCachedConvMeta();
   const skillCatalog = getLocalSkillCatalog();
   const discoveredIds = new Set(discovered.map((d) => d.id));
@@ -4532,7 +4752,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   }
   const daily7 = [];
   for (let i = 6; i >= 0; i--) {
-    const day = dateDaysAgo(i);
+    const day = dateDaysAgo(i, now);
     const b = dayAgg.get(day);
     daily7.push({
       day,
@@ -4547,7 +4767,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   let trend = [];
   if (preset === "today") {
     trendUnit = "hour";
-    const today = dateDaysAgo(0);
+    const today = dateDaysAgo(0, now);
     for (let h = 0; h < 24; h++) {
       const hh = String(h).padStart(2, "0");
       const key = `${today} ${hh}`;
@@ -4567,7 +4787,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   } else if (preset === "30d") {
     trendUnit = "day";
     for (let i = 29; i >= 0; i--) {
-      const day = dateDaysAgo(i);
+      const day = dateDaysAgo(i, now);
       const b = dayAgg.get(day);
       trend.push({
         day,
@@ -4580,7 +4800,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     }
   } else {
     const activeDays = [...dayAgg.keys()].filter((d) => d >= from && d <= to).sort();
-    const earliest = isCustomValid ? from : activeDays[0] || dateDaysAgo(6);
+    const earliest = isCustomValid ? from : activeDays[0] || dateDaysAgo(6, now);
     const latest = isCustomValid ? to : activeDays[activeDays.length - 1] || to;
     const spanDays = Math.max(
       1,
@@ -4638,7 +4858,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   }
   const heatmap56 = [];
   for (let i = 55; i >= 0; i--) {
-    const day = dateDaysAgo(i);
+    const day = dateDaysAgo(i, now);
     const b = dayAgg.get(day);
     heatmap56.push({
       day,
@@ -4648,7 +4868,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       toolCalls: b?.toolCalls || 0
     });
   }
-  const todayStr = dateDaysAgo(0);
+  const todayStr = dateDaysAgo(0, now);
   const todayMondayStr = weekStartOf(todayStr);
   const minStartDate = /* @__PURE__ */ new Date(`${todayMondayStr}T00:00:00`);
   minStartDate.setDate(minStartDate.getDate() - 25 * 7);
@@ -5072,7 +5292,7 @@ async function buildRecentList(appDataDirs, forceRefresh = false) {
       projectId: entry.meta?.projectId || entry.wsRoot || void 0
     };
   });
-  recentListCache = { key, fetchedAt: now, ready: topReady, items };
+  recentListCache = { key, fetchedAt: now, ready: topReady || isConversationListSettled(), items };
   return items;
 }
 function jsonError(status, message) {

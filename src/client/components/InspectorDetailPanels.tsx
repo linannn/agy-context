@@ -135,6 +135,19 @@ export function RuleDetailPanel(props: {
   );
 }
 
+function toDisplayText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (v == null) return '';
+  if (typeof v === 'object') {
+    try {
+      return JSON.stringify(v, null, 2);
+    } catch {
+      return String(v);
+    }
+  }
+  return String(v);
+}
+
 export function StepDetailPanel(props: {
   detail: LoadedDetail;
   onToggleMode: () => void;
@@ -160,14 +173,17 @@ export function StepDetailPanel(props: {
   const d = detail.data;
   if (!d) return null;
   const raw = d.step || {};
-  const copyPayload = raw.content || raw.error || JSON.stringify(raw, null, 2);
+  const contentText = toDisplayText(raw.content);
+  const thinkingText = toDisplayText(raw.thinking);
+  const errorText = toDisplayText(raw.error);
+  const copyPayload = contentText || errorText || JSON.stringify(raw, null, 2);
 
   return (
     <div className="ci-step-detail">
       <div className="ci-detail-actions">
         <span className="ci-card-sub">{d.truncatedDisplay ? '已按 512KB 截断显示' : ''}</span>
         <div className="ci-seg-row">
-          {raw.content ? (
+          {contentText ? (
             <button type="button" className="ci-ghost-btn" onClick={onToggleMode}>
               {detail.renderMode === 'raw' ? 'Markdown 视图' : '原文视图'}
             </button>
@@ -192,34 +208,34 @@ export function StepDetailPanel(props: {
         </div>
       ) : null}
 
-      {raw.thinking ? (
+      {thinkingText ? (
         <details className="ci-res-details">
-          <summary>展开 Thinking 过程 ({fmtCompact(raw.thinking.length)} chars)</summary>
+          <summary>展开 Thinking 过程 ({fmtCompact(thinkingText.length)} chars)</summary>
           <pre className="ci-detail-pre" style={{ marginTop: 6 }}>
-            {raw.thinking}
+            {thinkingText}
           </pre>
         </details>
       ) : null}
 
-      {raw.error ? (
+      {errorText ? (
         <div>
           <div className="ci-label-sm" style={{ color: 'var(--ci-error)' }}>
             Error
           </div>
-          <pre className="ci-detail-pre">{raw.error}</pre>
+          <pre className="ci-detail-pre">{errorText}</pre>
         </div>
       ) : null}
 
-      {raw.content ? (
+      {contentText ? (
         <div>
-          <div className="ci-label-sm">原文 Content ({fmtCompact(raw.content.length)} chars)</div>
+          <div className="ci-label-sm">原文 Content ({fmtCompact(contentText.length)} chars)</div>
           {detail.renderMode === 'md' ? (
             <div
               className="ci-detail-md"
-              dangerouslySetInnerHTML={{ __html: renderSimpleMarkdown(raw.content) }}
+              dangerouslySetInnerHTML={{ __html: renderSimpleMarkdown(contentText) }}
             />
           ) : (
-            <pre className="ci-detail-pre">{raw.content}</pre>
+            <pre className="ci-detail-pre">{contentText}</pre>
           )}
         </div>
       ) : null}

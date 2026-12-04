@@ -355,7 +355,7 @@ export function FleetView(props: {
               const desc = tk.description ? makeBrief(tk.description) : null;
               const rep = tk.reply ? makeBrief(tk.reply) : null;
               const canExpand = Boolean(desc?.expandable || rep?.expandable);
-              const ownerText = `执行者：${tk.ownerName}${owner ? ` · ${owner.shortModel} · 消耗 ${fmtCompact(owner.totalBilledTokens)}` : ''}`;
+              const ownerText = `执行者：${tk.ownerName}${owner ? `${owner.shortModel ? ` · ${owner.shortModel}` : ''} · 消耗 ${fmtCompact(owner.totalBilledTokens)}` : ''}`;
               return (
                 <div
                   key={tk.id}
@@ -503,28 +503,42 @@ export function FleetView(props: {
                     <span className="lc-ft-line" />
                   </div>
                   <div className={`lc-ft-card kind-${ev.kind}`}>
-                    <button
-                      type="button"
-                      className={`lc-ft-head ${body.expandable ? '' : 'static'}`}
-                      aria-expanded={body.expandable ? isOpen : undefined}
-                      onClick={() => body.expandable && setExpandedEventId(isOpen ? null : ev.id)}
-                    >
-                      <span className={`lc-ft-kind kind-${ev.kind}`}>{kindText}</span>
-                      <span className="lc-ft-route">
-                        {renderParty(fromAgent, ev.fromName)}
-                        <span className="lc-ft-arrow" aria-hidden="true">
-                          →
+                    {body.expandable ? (
+                      <button
+                        type="button"
+                        className="lc-ft-head"
+                        aria-expanded={isOpen}
+                        onClick={() => setExpandedEventId(isOpen ? null : ev.id)}
+                      >
+                        <span className={`lc-ft-kind kind-${ev.kind}`}>{kindText}</span>
+                        <span className="lc-ft-route">
+                          {renderParty(fromAgent, ev.fromName)}
+                          <span className="lc-ft-arrow" aria-hidden="true">
+                            →
+                          </span>
+                          {renderParty(toAgent, ev.toName)}
                         </span>
-                        {renderParty(toAgent, ev.toName)}
-                      </span>
-                      {body.expandable ? (
                         <span className="lc-ft-toggle">{isOpen ? '收起 ▴' : '展开 ▾'}</span>
-                      ) : null}
-                      <span className="lc-event-at">{fmtTime(ev.time)}</span>
-                    </button>
+                        <span className="lc-event-at">{fmtTime(ev.time)}</span>
+                      </button>
+                    ) : (
+                      <div className="lc-ft-head static">
+                        <span className={`lc-ft-kind kind-${ev.kind}`}>{kindText}</span>
+                        <span className="lc-ft-route">
+                          {renderParty(fromAgent, ev.fromName)}
+                          <span className="lc-ft-arrow" aria-hidden="true">
+                            →
+                          </span>
+                          {renderParty(toAgent, ev.toName)}
+                        </span>
+                        <span className="lc-event-at">{fmtTime(ev.time)}</span>
+                      </div>
+                    )}
                     <div
-                      className={`lc-ft-content ${body.expandable ? 'clickable' : ''} ${isOpen ? 'open' : ''}`}
-                      onClick={() => body.expandable && setExpandedEventId(isOpen ? null : ev.id)}
+                      className={`lc-ft-content ${body.expandable && !isOpen ? 'clickable' : ''} ${isOpen ? 'open' : ''}`}
+                      onClick={() => {
+                        if (body.expandable && !isOpen) setExpandedEventId(ev.id);
+                      }}
                     >
                       {isOpen ? ev.text : body.brief}
                     </div>

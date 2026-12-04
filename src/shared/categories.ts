@@ -1,5 +1,8 @@
 import type { BilledCategory, CategoryBreakdownMap, ContextCategory, ContextReserve } from './types.ts';
 
+export const CONTEXT_SPIKE_THRESHOLD = 25_000;
+export const CONTEXT_WARN_THRESHOLD = 10_000;
+
 export interface PartsPart {
   key: string;
   color: string;
@@ -130,14 +133,23 @@ export function distributeInteger(total: number, weights: readonly number[]): nu
   if (n === 0 || intTotal <= 0) return new Array<number>(n).fill(0);
   const safeWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
   let sumW = safeWeights.reduce((acc, w) => acc + w, 0);
-  const effective = sumW > 0 ? safeWeights : new Array<number>(n).fill(1);
-  if (sumW <= 0) sumW = n;
+  let effective: number[];
+  if (!Number.isFinite(sumW)) {
+    const maxW = safeWeights.reduce((m, w) => (w > m ? w : m), 0);
+    effective = maxW > 0 ? safeWeights.map((w) => w / maxW) : new Array<number>(n).fill(1);
+    sumW = effective.reduce((acc, w) => acc + w, 0);
+  } else if (sumW > 0) {
+    effective = safeWeights;
+  } else {
+    effective = new Array<number>(n).fill(1);
+    sumW = n;
+  }
 
   const floors = new Array<number>(n);
   const remainders: Array<{ idx: number; frac: number }> = new Array(n);
   let floorSum = 0;
   for (let i = 0; i < n; i++) {
-    const exact = (intTotal * effective[i]) / sumW;
+    const exact = intTotal * (effective[i] / sumW);
     const fl = Math.floor(exact);
     floors[i] = fl;
     floorSum += fl;

@@ -3,10 +3,17 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const target = process.argv[2] || '.';
+const rawArgs = process.argv.slice(2);
+const extraFlags = [];
+let target = '.';
+for (const arg of rawArgs) {
+  if (arg === '--' || arg === '--json' || arg === '--strict') continue;
+  if (arg.startsWith('-')) extraFlags.push(arg);
+  else if (target === '.') target = arg;
+}
 const isRepoRoot = resolve(root, target) === root;
 
-const res = spawnSync('agy', ['plugin', 'validate', '--json', target], {
+const res = spawnSync('agy', ['plugin', 'validate', '--json', ...extraFlags, target], {
   cwd: root,
   encoding: 'utf-8',
 });
@@ -47,11 +54,13 @@ for (const f of findings) {
   }
 }
 
-if (blocking.length > 0 || (res.status && res.status !== 0)) {
+if (blocking.length > 0 || res.status !== 0 || Boolean(res.signal)) {
   for (const f of blocking) {
     console.error(`[${f.severity}] ${f.file || '(plugin)'}: ${f.message}`);
   }
-  if (blocking.length === 0 && res.stderr) {
+  if (blocking.length === 0 && res.signal) {
+    console.error(`[validate-plugin] agy CLI terminated by signal ${res.signal}`);
+  } else if (blocking.length === 0 && res.stderr) {
     console.error(res.stderr.trim());
   }
   process.exit(1);

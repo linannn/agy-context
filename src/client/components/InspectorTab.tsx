@@ -559,7 +559,12 @@ export function InspectorTab(props: {
             const detail = activeExpandedRules.get(rule.path);
             return (
               <div key={rule.path} id={`insp-rule-${idx}`} className="ci-step-card">
-                <button type="button" className="ci-step-summary" onClick={() => loadRule(rule.path)}>
+                <button
+                  type="button"
+                  className="ci-step-summary"
+                  aria-expanded={Boolean(detail)}
+                  onClick={() => loadRule(rule.path)}
+                >
                   <div className="ci-step-left">
                     <div className="ci-step-top">
                       <span className="ci-step-cat" style={{ background: 'var(--cat-rules)' }}>
@@ -642,7 +647,12 @@ export function InspectorTab(props: {
                       id={`insp-step-${n.seq}`}
                       className={`ci-step-card ${isAdded ? 'delta-add' : ''} ${isRemoved ? 'delta-del' : ''}`}
                     >
-                      <button type="button" className="ci-step-summary" onClick={() => loadStep(n.seq)}>
+                      <button
+                        type="button"
+                        className="ci-step-summary"
+                        aria-expanded={Boolean(detail)}
+                        onClick={() => loadStep(n.seq)}
+                      >
                         <div className="ci-step-left">
                           <div className="ci-step-top">
                             <span className="ci-step-idx">#{n.seq}</span>

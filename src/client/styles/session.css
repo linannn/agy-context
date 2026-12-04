@@ -84,7 +84,8 @@
   transition: background-color 0.14s ease, opacity 0.14s ease;
 }
 .lc-sl-row:hover, .lc-sl-row-on { background: var(--lc-hover); }
-.lc-sl-row-active {
+.lc-sl-row.lc-sl-row-active,
+.lc-sl-row.lc-sl-row-active:hover {
   background: color-mix(in srgb, var(--lc-brand) 12%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--lc-brand) 38%, transparent);
 }

@@ -7,7 +7,7 @@ import type {
   TooltipComponentOption,
 } from 'echarts/components';
 import type { CheckpointRecord, ContextCategory, RequestRecord } from '../../shared/types.ts';
-import { CATS } from '../../shared/categories.ts';
+import { CATS, CONTEXT_SPIKE_THRESHOLD, CONTEXT_WARN_THRESHOLD } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtSigned } from '../../shared/format.ts';
 import { echarts, probeCssColor } from '../echarts.ts';
 import { CAT_ZH_LABEL } from './OverviewTab.tsx';
@@ -110,6 +110,7 @@ function escHtml(s: string): string {
 export function TimelineChart(props: {
   conversationId: string;
   requests: readonly RequestRecord[];
+  prevTotalBySeq?: ReadonlyMap<number, number>;
   checkpoints: readonly CheckpointRecord[];
   metric: ChartMetric;
   colorMode: ChartColorMode;
@@ -122,6 +123,7 @@ export function TimelineChart(props: {
   const {
     conversationId,
     requests,
+    prevTotalBySeq,
     checkpoints,
     metric,
     colorMode,
@@ -508,15 +510,15 @@ export function TimelineChart(props: {
         barMaxWidth: 26,
         data: requests.map((r, idx) => {
           const isSel = pinnedSeq === r.seq;
-          const prevReq = idx > 0 ? requests[idx - 1] : null;
-          const effDelta = r.isPostCheckpoint && prevReq ? r.total - prevReq.total : r.deltaTokens;
+          const prevTot = prevTotalBySeq ? prevTotalBySeq.get(r.seq) : idx > 0 ? requests[idx - 1].total : undefined;
+          const effDelta = r.isPostCheckpoint && prevTot !== undefined ? r.total - prevTot : r.deltaTokens;
           const isNormalStep = !r.isPostCheckpoint && r.globalStep > 1 && !r.modelSwitched;
           const color =
             effDelta < 0
               ? colors.purple
-              : isNormalStep && effDelta >= 25000
+              : isNormalStep && effDelta >= CONTEXT_SPIKE_THRESHOLD
                 ? colors.error
-                : isNormalStep && effDelta >= 10000
+                : isNormalStep && effDelta >= CONTEXT_WARN_THRESHOLD
                   ? colors.warning
                   : colors.blue;
           return {
@@ -629,8 +631,8 @@ export function TimelineChart(props: {
           if (!r) return '';
           const hitPct = (r.cacheHitRate * 100).toFixed(1);
           const dur = r.activeMs > 0 ? ` · ${fmtDuration(r.activeMs)}` : '';
-          const prevReq = idx > 0 ? requests[idx - 1] : null;
-          const effDelta = r.isPostCheckpoint && prevReq ? r.total - prevReq.total : r.deltaTokens;
+          const prevTot = prevTotalBySeq ? prevTotalBySeq.get(r.seq) : idx > 0 ? requests[idx - 1].total : undefined;
+          const effDelta = r.isPostCheckpoint && prevTot !== undefined ? r.total - prevTot : r.deltaTokens;
           const deltaStr = fmtSigned(effDelta);
           return [
             `<div style="font-weight:600;margin-bottom:3px">#${r.globalStep} (Turn ${r.turn}) · ${escHtml(r.shortModel || r.model)}</div>`,
@@ -703,7 +705,7 @@ export function TimelineChart(props: {
 
     chart.setOption(option, { notMerge: true });
     syncCpLinesRef.current();
-  }, [conversationId, requests, checkpoints, metric, colorMode, pinnedSeq, colors]);
+  }, [conversationId, requests, prevTotalBySeq, checkpoints, metric, colorMode, pinnedSeq, colors]);
 
   // Apply explicit range preset only when user actively triggers a new rangeNonce
   useEffect(() => {
