@@ -122,33 +122,57 @@ html, body, #root {
   gap: 6px;
   min-width: 0;
 }
-.ci-conv-title {
+.ci-title-select-wrap {
+  position: relative;
   flex: 1 1 auto;
   min-width: 0;
-  margin: 0;
-  font-size: var(--text-base);
-  font-weight: 600;
-  line-height: 20px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ci-live {
-  flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: var(--text-xs);
-  color: var(--ci-fg-muted);
-  margin-right: 2px;
+  border-radius: var(--r-md);
+  transition: background-color 0.14s ease;
 }
-.ci-live-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ci-success);
+.ci-title-select-wrap:hover {
+  background: var(--ci-hover);
 }
-.ci-live.stale .ci-live-dot { background: var(--ci-warning); }
+.ci-title-select {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 2px 22px 2px 4px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ci-fg);
+  font-family: var(--ci-font);
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  cursor: pointer;
+  outline: none;
+}
+.ci-title-select:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ci-primary) 55%, transparent);
+}
+.ci-title-select option,
+.ci-title-select optgroup {
+  background: var(--ci-card);
+  color: var(--ci-fg);
+}
+.ci-title-caret {
+  position: absolute;
+  right: 5px;
+  pointer-events: none;
+  fill: none;
+  stroke: var(--ci-fg-muted);
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 .ci-icon-btn {
   position: relative;
@@ -224,6 +248,35 @@ html, body, #root {
 .ci-badge-blue {
   background: color-mix(in srgb, var(--cat-assistant) 14%, transparent);
   color: var(--cat-assistant);
+}
+.ci-badge-quota {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--ci-success) 12%, transparent);
+  color: var(--ci-fg-2);
+}
+.ci-badge-quota:hover {
+  background: color-mix(in srgb, var(--ci-success) 18%, transparent);
+  border-color: color-mix(in srgb, var(--ci-success) 38%, transparent);
+  color: var(--ci-fg);
+}
+.ci-badge-quota.tone-warn {
+  background: color-mix(in srgb, var(--ci-warning) 14%, transparent);
+  color: var(--ci-warning);
+}
+.ci-badge-quota.tone-warn:hover {
+  background: color-mix(in srgb, var(--ci-warning) 22%, transparent);
+  border-color: color-mix(in srgb, var(--ci-warning) 44%, transparent);
+}
+.ci-badge-quota.tone-danger {
+  background: color-mix(in srgb, var(--ci-error) 14%, transparent);
+  color: var(--ci-error);
+}
+.ci-badge-quota.tone-danger:hover {
+  background: color-mix(in srgb, var(--ci-error) 22%, transparent);
+  border-color: color-mix(in srgb, var(--ci-error) 44%, transparent);
 }
 
 /* Return Banner when inspecting subagent or another session */

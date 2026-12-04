@@ -5,6 +5,7 @@ import type {
   InsightsSnapshot,
   RecentConversationItem,
   SessionSnapshot,
+  UsageSnapshot,
 } from '../shared/types.ts';
 import {
   ApiError,
@@ -13,6 +14,7 @@ import {
   fetchInsights,
   fetchRecent,
   fetchSession,
+  fetchUsage,
 } from './api.ts';
 import { initHostThemeSync } from './settings.ts';
 import { OverviewTab, type OverviewBucketKey } from './components/OverviewTab.tsx';
@@ -21,6 +23,7 @@ import { HotspotsTab } from './components/HotspotsTab.tsx';
 import { InspectorTab, type InspectorJump } from './components/InspectorTab.tsx';
 import { FleetView } from './components/FleetView.tsx';
 import { InsightsView } from './components/InsightsView.tsx';
+import { buildQuotaBadgeSummary } from './components/UsageQuotaCard.tsx';
 
 type ActiveTab = 'overview' | 'timeline' | 'hotspots' | 'inspector' | 'fleet' | 'insights';
 
@@ -50,7 +53,6 @@ export function App() {
 
   const [snap, setSnap] = useState<SessionSnapshot | null>(null);
   const [recent, setRecent] = useState<RecentConversationItem[]>([]);
-  const [live, setLive] = useState(true);
   const [initialLoading, setInitialLoading] = useState(true);
   const [sessionError, setSessionError] = useState<{ convId: string; status?: number; message: string } | null>(null);
 
@@ -67,6 +69,10 @@ export function App() {
   const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>('7d');
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
+
+  const [usage, setUsage] = useState<UsageSnapshot | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageSyncing, setUsageSyncing] = useState(false);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
@@ -91,6 +97,11 @@ export function App() {
   const insightsRef = useRef<InsightsSnapshot | null>(null);
   const insightsSeqRef = useRef(0);
   const insightsInFlightRef = useRef(false);
+  const usageRef = useRef<UsageSnapshot | null>(null);
+  const usageSeqRef = useRef(0);
+  const usageInFlightRef = useRef(false);
+  const usageStaleTimerRef = useRef<number>(0);
+  const usageStaleAttemptsRef = useRef(0);
   const warmedInsightsRef = useRef(false);
   const warmedFleetConvRef = useRef('');
 
@@ -139,7 +150,6 @@ export function App() {
         const res = await fetchSession(conv, etagRef.current || undefined, force);
         if (seq !== pollSeqRef.current || conv !== activeConvRef.current) return;
         sessionFailCountRef.current = 0;
-        setLive(true);
         setSessionError(null);
         setInitialLoading(false);
         if (!res.unchanged) {
@@ -153,7 +163,6 @@ export function App() {
         runningRef.current = false;
         etagRef.current = '';
         sessionFailCountRef.current = Math.min(sessionFailCountRef.current + 1, 5);
-        setLive(false);
         setInitialLoading(false);
         setSessionError({
           convId: conv,
@@ -378,6 +387,62 @@ export function App() {
     };
   }, [tab, insightsBackfillRunning, insightsError, loadInsightsNow]);
 
+  // Async account quota fetch (backed by server-side agy usage --json cache & SWR)
+  const loadUsageNow = useCallback(async (force = false, isStaleFollowup = false) => {
+    if (!force && usageInFlightRef.current) return;
+    const seq = ++usageSeqRef.current;
+    usageInFlightRef.current = true;
+    window.clearTimeout(usageStaleTimerRef.current);
+    if (!isStaleFollowup) usageStaleAttemptsRef.current = 0;
+    if (!isStaleFollowup) setUsageLoading(true);
+    try {
+      const data = await fetchUsage(force);
+      if (seq !== usageSeqRef.current) return;
+      usageRef.current = data;
+      setUsage(data);
+      const hasIssue = Boolean(data.error || data.reason);
+      if (data.available && data.stale && !hasIssue && !force && usageStaleAttemptsRef.current < 3) {
+        usageStaleAttemptsRef.current += 1;
+        setUsageSyncing(true);
+        usageStaleTimerRef.current = window.setTimeout(() => {
+          void loadUsageNow(false, true);
+        }, 5500);
+      } else {
+        usageStaleAttemptsRef.current = 0;
+        setUsageSyncing(false);
+      }
+    } catch {
+      if (seq === usageSeqRef.current) {
+        usageStaleAttemptsRef.current = 0;
+        setUsageSyncing(false);
+      }
+      // quota is optional; never disrupt main context views
+    } finally {
+      if (seq === usageSeqRef.current) {
+        usageInFlightRef.current = false;
+        setUsageLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      if (!usageRef.current) void loadUsageNow(false);
+    }, 900);
+    return () => {
+      window.clearTimeout(t);
+      window.clearTimeout(usageStaleTimerRef.current);
+    };
+  }, [loadUsageNow]);
+
+  useEffect(() => {
+    if (tab !== 'insights') return;
+    const cur = usageRef.current;
+    if (!cur || Date.now() - cur.fetchedAt > 5 * 60_000) {
+      void loadUsageNow(false);
+    }
+  }, [tab, loadUsageNow]);
+
   // Silent idle prefetch for Insights after first paint
   useEffect(() => {
     if (!snap?.found || warmedInsightsRef.current) return;
@@ -507,11 +572,34 @@ export function App() {
     );
   }, [displaySnap]);
 
-  const defaultConvLabel = hostConv
-    ? snap?.conversationId === hostConv && snap?.title
-      ? `当前会话: ${snap.title}`
-      : `跟随当前会话 (${hostConv.slice(0, 8)})`
-    : '自动跟随当前会话';
+  const displayTitle =
+    displaySnap?.title ||
+    (displaySnap?.conversationId
+      ? `会话 ${displaySnap.conversationId.slice(0, 8)}`
+      : activeTargetConv
+        ? `会话 ${activeTargetConv.slice(0, 8)}`
+        : 'Agy Context');
+
+  const defaultConvLabel = !manualConv
+    ? displayTitle
+    : hostConv
+      ? snap?.conversationId === hostConv && snap?.title
+        ? `回到当前会话: ${snap.title}`
+        : `回到当前会话 (${hostConv.slice(0, 8)})`
+      : '自动跟随当前会话';
+
+  const quotaBadge = useMemo(
+    () => buildQuotaBadgeSummary(usage, s?.model || s?.shortModel),
+    [usage, s?.model, s?.shortModel],
+  );
+  const showMetaBar =
+    tab !== 'insights' &&
+    Boolean(
+      s?.model ||
+        (s?.isMultiModel && displaySnap && displaySnap.models.length > 1) ||
+        (displaySnap?.found && displaySnap.counts.compactions > 0) ||
+        quotaBadge,
+    );
 
   const groupedRecent = useMemo(() => {
     const curProjId = s?.projectId || '';
@@ -551,14 +639,6 @@ export function App() {
     };
   }, [recent, hostConv, manualConv, s?.projectId, s?.project]);
 
-  const displayTitle =
-    displaySnap?.title ||
-    (displaySnap?.conversationId
-      ? `会话 ${displaySnap.conversationId.slice(0, 8)}`
-      : activeTargetConv
-        ? `会话 ${activeTargetConv.slice(0, 8)}`
-        : 'Agy Context');
-
   const visibleFleet =
     fleet && activeTargetConv && fleet.currentId === activeTargetConv ? fleet : null;
   const visibleFleetError =
@@ -596,54 +676,28 @@ export function App() {
       {/* Sticky Header with Unified Tab Bar */}
       <header ref={headerRef} className="ci-header">
         <div className="ci-header-row">
-          <h1 className="ci-conv-title" title={displayTitle}>
-            {displayTitle}
-          </h1>
-
-          <span
-            className={`ci-live ${live ? '' : 'stale'}`}
-            role="status"
-            title="运行中 3 秒刷新 · 空闲 15 秒刷新 · 切回窗口自动同步"
-          >
-            <span className="ci-live-dot" aria-hidden="true" />
-            <span>{live ? 'Live' : 'Offline'}</span>
-          </span>
-
-          <button
-            type="button"
-            className="ci-icon-btn"
-            title="立即刷新"
-            aria-label="立即刷新"
-            onClick={() => {
-              void loadRecent(true);
-              if (tab === 'fleet') void loadFleetNow(true);
-              else if (tab === 'insights') void loadInsightsNow(true);
-              else void pollSession(true);
-            }}
-          >
-            <svg className="ci-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72M13.5 2.5v2.75h-2.75" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="ci-meta-bar">
-          <span className="ci-select-wrap" title="切换要查看的本地会话（按当前项目优先分组）">
+          <div className="ci-title-select-wrap" title={`${displayTitle}（点击切换本地会话）`}>
             <select
+              className="ci-title-select"
               aria-label="选择会话"
               value={manualConv}
               onChange={(e) => {
-                setManualConv(e.target.value);
+                const next = e.target.value;
+                setManualConv(next);
                 setReturnFromTab(null);
                 setInspectorJump(null);
                 setTimelineJump(null);
                 etagRef.current = '';
+                if (tab === 'insights') {
+                  setTab('overview');
+                  requestAnimationFrame(scrollPageToTop);
+                }
               }}
             >
               <option value="">{defaultConvLabel}</option>
               {manualConv && !groupedRecent.hasManualInList ? (
                 <option value={manualConv}>
-                  查看中: {snap?.conversationId === manualConv && snap?.title ? snap.title : manualConv.slice(0, 8)}
+                  {snap?.conversationId === manualConv && snap?.title ? snap.title : manualConv.slice(0, 8)}
                 </option>
               ) : null}
               {groupedRecent.sameProject.length > 0 ? (
@@ -678,34 +732,76 @@ export function App() {
                 )
               ) : null}
             </select>
-          </span>
+            <svg className="ci-title-caret" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4.2 6.2 8 10l3.8-3.8" />
+            </svg>
+          </div>
 
-          {s?.model ? (
-            <span className="ci-badge mono" title={s.model}>
-              {s.shortModel || s.model}
-            </span>
-          ) : null}
-
-          {s?.isMultiModel && displaySnap && displaySnap.models.length > 1 ? (
-            <span
-              className="ci-badge ci-badge-blue"
-              title={displaySnap.models.map((m) => m.shortName).join(' + ')}
-            >
-              多模型 ({displaySnap.models.length})
-            </span>
-          ) : null}
-
-          {displaySnap?.found && displaySnap.counts.compactions > 0 ? (
-            <button
-              type="button"
-              className="ci-badge ci-badge-violet ci-badge-btn"
-              title="点击跳转到时间线「会话关键事件」查看压缩记录"
-              onClick={handleJumpCompactions}
-            >
-              {displaySnap.counts.compactions} 次压缩
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="ci-icon-btn"
+            title="立即刷新"
+            aria-label="立即刷新"
+            onClick={() => {
+              void loadRecent(true);
+              if (tab === 'fleet') {
+                void loadFleetNow(true);
+                void loadUsageNow(false);
+              } else if (tab === 'insights') {
+                void loadInsightsNow(true);
+                void loadUsageNow(true);
+              } else {
+                void pollSession(true);
+                void loadUsageNow(false);
+              }
+            }}
+          >
+            <svg className="ci-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72M13.5 2.5v2.75h-2.75" />
+            </svg>
+          </button>
         </div>
+
+        {showMetaBar ? (
+          <div className="ci-meta-bar">
+            {s?.model ? (
+              <span className="ci-badge mono" title={s.model}>
+                {s.shortModel || s.model}
+              </span>
+            ) : null}
+
+            {s?.isMultiModel && displaySnap && displaySnap.models.length > 1 ? (
+              <span
+                className="ci-badge ci-badge-blue"
+                title={displaySnap.models.map((m) => m.shortName).join(' + ')}
+              >
+                多模型 ({displaySnap.models.length})
+              </span>
+            ) : null}
+
+            {displaySnap?.found && displaySnap.counts.compactions > 0 ? (
+              <button
+                type="button"
+                className="ci-badge ci-badge-violet ci-badge-btn"
+                title="点击跳转到时间线「会话关键事件」查看压缩记录"
+                onClick={handleJumpCompactions}
+              >
+                {displaySnap.counts.compactions} 次压缩
+              </button>
+            ) : null}
+
+            {quotaBadge ? (
+              <button
+                type="button"
+                className={`ci-badge ci-badge-quota tone-${quotaBadge.tone} ci-badge-btn`}
+                title={quotaBadge.title}
+                onClick={() => switchTab('insights')}
+              >
+                {quotaBadge.text}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* Return Banner when inspecting a subagent or non-host conversation */}
         {manualConv ? (
@@ -889,9 +985,15 @@ export function App() {
             data={insights}
             loading={insightsLoading}
             error={insightsError}
+            usage={usage}
+            usageLoading={usageLoading}
+            usageSyncing={usageSyncing}
             preset={insightsPreset}
             onPresetChange={setInsightsPreset}
-            onRefresh={() => loadInsightsNow(true)}
+            onRefresh={() => {
+              void loadInsightsNow(true);
+              void loadUsageNow(true);
+            }}
             locale="zh"
             onInspectSession={(id) => handleInspectSession(id, 'insights')}
             onToast={showToast}

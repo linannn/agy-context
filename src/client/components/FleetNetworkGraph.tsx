@@ -12,6 +12,8 @@ export interface FoldedGroupInfo {
   count: number;
   latestTs: number;
   totalBilled: number;
+  label: string;
+  allEnded: boolean;
 }
 
 type LaidNode =
@@ -32,6 +34,8 @@ type LaidNode =
       count: number;
       latestTs: number;
       totalBilled: number;
+      label: string;
+      allEnded: boolean;
       x: number;
       y: number;
       w: number;
@@ -75,7 +79,16 @@ function layoutAgentTree(
 
   type TreeEntry =
     | { kind: 'agent'; id: string; parentId: string | null; agent: FleetAgent }
-    | { kind: 'folded'; id: '__folded__'; parentId: string; count: number; latestTs: number; totalBilled: number };
+    | {
+        kind: 'folded';
+        id: '__folded__';
+        parentId: string;
+        count: number;
+        latestTs: number;
+        totalBilled: number;
+        label: string;
+        allEnded: boolean;
+      };
 
   const byId = new Map(agents.map((a) => [a.id, a]));
   const children = new Map<string, FleetAgent[]>();
@@ -130,6 +143,8 @@ function layoutAgentTree(
             count: foldedGroup.count,
             latestTs: foldedGroup.latestTs,
             totalBilled: foldedGroup.totalBilled,
+            label: foldedGroup.label,
+            allEnded: foldedGroup.allEnded,
           });
         }
       }
@@ -168,14 +183,15 @@ export function FleetNetworkGraph(props: {
   totalAgentCount: number;
   visibleAgents: readonly FleetAgent[];
   foldedGroup: FoldedGroupInfo | null;
-  staleIds: ReadonlySet<string>;
+  dimmedIds: ReadonlySet<string>;
   hiddenCount: number;
   collapsibleCount: number;
+  foldedLabel: string;
   activeAgent: FleetAgent | null;
   locale: Locale;
   onSelectAgent: (agentId: string) => void;
-  onExpandInactive: () => void;
-  onCollapseInactive: () => void;
+  onExpandHistory: () => void;
+  onCollapseHistory: () => void;
   onInspectSession: (convId: string) => void;
   onToast: (msg: string) => void;
 }) {
@@ -183,14 +199,15 @@ export function FleetNetworkGraph(props: {
     totalAgentCount,
     visibleAgents,
     foldedGroup,
-    staleIds,
+    dimmedIds,
     hiddenCount,
     collapsibleCount,
+    foldedLabel,
     activeAgent,
     locale,
     onSelectAgent,
-    onExpandInactive,
-    onCollapseInactive,
+    onExpandHistory,
+    onCollapseHistory,
     onInspectSession,
     onToast,
   } = props;
@@ -234,16 +251,16 @@ export function FleetNetworkGraph(props: {
             <button
               type="button"
               className="lc-pill-btn muted lc-fold-toggle-btn"
-              onClick={onCollapseInactive}
+              onClick={onCollapseHistory}
             >
-              收起 {collapsibleCount} 个不活跃 ▴
+              收起 {collapsibleCount} 个{foldedLabel} ▴
             </button>
           </div>
         ) : (
           <span className="lc-card-sub">
             {hiddenCount > 0
-              ? `已显示 ${visibleAgents.length}/${totalAgentCount} 个 · 折叠 ${hiddenCount} 个不活跃`
-              : `按活跃排序 · 共 ${totalAgentCount} 个`}
+              ? `已显示 ${visibleAgents.length}/${totalAgentCount} 个 · 折叠 ${hiddenCount} 个${foldedLabel}`
+              : `按时间排序 · 共 ${totalAgentCount} 个`}
           </span>
         )
       }
@@ -328,15 +345,15 @@ export function FleetNetworkGraph(props: {
                   type="button"
                   className="lc-agent-card lc-agent-card-folded"
                   style={{ left: node.x, top: node.y, width: node.w }}
-                  title={`点击展开 ${node.count} 个超过 2 小时未活跃的子代理`}
-                  onClick={onExpandInactive}
+                  title={`点击展开其余 ${node.count} 个${node.label}子代理`}
+                  onClick={onExpandHistory}
                 >
                   <div className="lc-agent-roles">
                     <span className="lc-role-pill folded">已折叠</span>
                     <span className="spacer" />
-                    <span className="lc-agent-time">超过 2 小时未活跃</span>
+                    <span className="lc-agent-time">{node.allEnded ? '更早完成' : '更早记录'}</span>
                   </div>
-                  <div className="lc-folded-title">+{node.count} 个不活跃子代理</div>
+                  <div className="lc-folded-title">+{node.count} 个{node.label}子代理</div>
                   <div className="lc-folded-sub">
                     {node.latestTs > 0 ? `最近 ${fmtRelativeTime(node.latestTs, locale)} · ` : ''}
                     累计消耗 {fmtCompact(node.totalBilled)}
@@ -348,7 +365,7 @@ export function FleetNetworkGraph(props: {
 
             const { agent, x, y, w } = node;
             const selected = activeAgent?.id === agent.id;
-            const isStale = staleIds.has(agent.id);
+            const isDimmed = dimmedIds.has(agent.id);
             const actTs = activityTsOf(agent);
             const tot = Math.max(1, agent.promptTokens);
             return (
@@ -356,7 +373,7 @@ export function FleetNetworkGraph(props: {
                 key={agent.id}
                 type="button"
                 aria-pressed={selected}
-                className={`lc-agent-card ${agent.isRoot ? 'lc-agent-card-root' : ''} ${agent.isSelf ? 'lc-agent-card-self' : ''} ${isStale ? 'lc-agent-card-stale' : ''} ${selected ? 'lc-agent-card-pinned' : ''}`}
+                className={`lc-agent-card ${agent.isRoot ? 'lc-agent-card-root' : ''} ${agent.isSelf ? 'lc-agent-card-self' : ''} ${isDimmed ? 'lc-agent-card-stale' : ''} ${selected ? 'lc-agent-card-pinned' : ''}`}
                 style={{ left: x, top: y, width: w, '--lc-member-hue': agent.hue } as CSSProperties}
                 onClick={() => onSelectAgent(agent.id)}
               >

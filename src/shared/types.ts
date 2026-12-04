@@ -644,6 +644,7 @@ export interface InsightsSnapshot {
     sessions: number;
     activeSessions: number;
     archivedSessions: number;
+    deletedSessions: number;
     billedTokens: number;
     inputTokens: number;
     cacheReadTokens: number;
@@ -673,4 +674,33 @@ export interface InsightsSnapshot {
   models: InsightsModelRow[];
   categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>>;
   sessions: InsightsSessionCard[];
+}
+
+// ---------- Account Quota Usage (agy usage --json) ----------
+
+export type UsageWindowKind = '5h' | 'weekly' | 'other';
+
+export interface UsageBucket {
+  id: string;
+  name: string;
+  window: UsageWindowKind;
+  remainingFraction: number;
+  resetTime: string;
+  description?: string;
+}
+
+export interface UsageGroup {
+  name: string;
+  description?: string;
+  buckets: UsageBucket[];
+}
+
+export interface UsageSnapshot {
+  available: boolean;
+  reason?: 'cli_not_found' | 'exec_error' | 'parse_error';
+  error?: string;
+  fetchedAt: number;
+  stale?: boolean;
+  description?: string;
+  groups: UsageGroup[];
 }

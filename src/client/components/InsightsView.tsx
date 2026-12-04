@@ -3,6 +3,7 @@ import type {
   InsightsPreset,
   InsightsSnapshot,
   InsightsTallyRow,
+  UsageSnapshot,
 } from '../../shared/types.ts';
 import { nameColor, partsOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct, fmtRelativeTime } from '../../shared/format.ts';
@@ -11,7 +12,8 @@ import { catLabelOf, makeT, type Locale } from '../i18n.ts';
 import { InsightsHeatmap } from './InsightsHeatmap.tsx';
 import { InsightsStatsBand } from './InsightsStatsBand.tsx';
 import { InsightsTrendChart } from './InsightsTrendChart.tsx';
-import { Card, Donut, IconRefresh, SearchBox } from './Primitives.tsx';
+import { Card, Donut, SearchBox } from './Primitives.tsx';
+import { UsageQuotaCard } from './UsageQuotaCard.tsx';
 
 const PAGE_SIZE = 12;
 
@@ -19,6 +21,9 @@ export function InsightsView(props: {
   data: InsightsSnapshot | null;
   loading: boolean;
   error?: string | null;
+  usage?: UsageSnapshot | null;
+  usageLoading?: boolean;
+  usageSyncing?: boolean;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
   onRefresh: () => void;
@@ -26,7 +31,7 @@ export function InsightsView(props: {
   onInspectSession: (convId: string) => void;
   onToast: (msg: string) => void;
 }) {
-  const { data, loading, error, preset, onPresetChange, onRefresh, locale, onInspectSession, onToast } = props;
+  const { data, loading, error, usage = null, usageLoading = false, usageSyncing = false, preset, onPresetChange, onRefresh, locale, onInspectSession, onToast } = props;
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [chartTab, setChartTab] = useState<'trend' | 'heatmap'>('trend');
@@ -87,6 +92,28 @@ export function InsightsView(props: {
   const heatmapDays = useMemo(() => {
     if (!data) return [];
     return data.heatmap && data.heatmap.length > 0 ? data.heatmap : data.heatmap56 || [];
+  }, [data]);
+
+  const liveProjectChips = useMemo(() => {
+    if (!data) return [] as Array<{ name: string; count: number; path?: string }>;
+    const counts = new Map<string, { count: number; path?: string }>();
+    for (const s of data.sessions) {
+      const prev = counts.get(s.project);
+      if (prev) prev.count += 1;
+      else counts.set(s.project, { count: 1, path: s.projectPath });
+    }
+    const ordered: Array<{ name: string; count: number; path?: string }> = [];
+    for (const p of data.projects) {
+      const hit = counts.get(p.name);
+      if (hit && hit.count > 0) {
+        ordered.push({ name: p.name, count: hit.count, path: p.path || hit.path });
+        counts.delete(p.name);
+      }
+    }
+    for (const [name, info] of counts.entries()) {
+      ordered.push({ name, count: info.count, path: info.path });
+    }
+    return ordered;
   }, [data]);
 
   if (loading && !data) {
@@ -162,9 +189,6 @@ export function InsightsView(props: {
                   ? '加载中…'
                   : `${data.backfill.running ? '索引中…' : '已索引'} ${data.backfill.indexed}/${data.backfill.total}`}
             </span>
-            <button type="button" className="lc-icon-btn" onClick={onRefresh} title={t('nav.refresh')}>
-              <IconRefresh />
-            </button>
           </div>
         </div>
 
@@ -192,6 +216,9 @@ export function InsightsView(props: {
         </div>
       </div>
 
+      {/* Optional Account Quota Card (renders silently only when agy usage CLI data is available) */}
+      <UsageQuotaCard usage={usage} loading={usageLoading} syncing={usageSyncing} locale={locale} />
+
       {/* Band 1: Left-aligned 6 KPIs | Merged Dual-Axis Trend & 8-Week Heatmap Card */}
       <div className="lc-ov-first">
         <div className="lc-ov-kpis">
@@ -200,6 +227,7 @@ export function InsightsView(props: {
             <span className="lc-ov-kpi-val">{fmtNum(k.sessions)}</span>
             <span className="lc-ov-kpi-sub">
               活跃 {k.activeSessions} · 归档 {k.archivedSessions}
+              {k.deletedSessions > 0 ? ` · 已删 ${k.deletedSessions}` : ''}
             </span>
           </div>
           <div
@@ -366,7 +394,17 @@ export function InsightsView(props: {
           <div className="lc-ov-list-row1">
             <div className="lc-ov-list-title-wrap">
               <b style={{ fontSize: 13 }}>{t('insights.sessionList')}</b>
-              <span className="lc-ov-pill">{filteredSessions.length}</span>
+              <span
+                className="lc-ov-pill"
+                title={
+                  k.deletedSessions > 0
+                    ? `仅列出现存会话（另有 ${k.deletedSessions} 个已删会话计入上方汇总统计）`
+                    : undefined
+                }
+              >
+                {filteredSessions.length}
+                {k.deletedSessions > 0 ? ` 现存` : ''}
+              </span>
             </div>
             <div className="lc-gran lc-gran-inline">
               {([
@@ -418,7 +456,7 @@ export function InsightsView(props: {
         {(() => {
           const projectHiddenFromPills =
             Boolean(selectedProject) &&
-            (data.projects.length <= 1 || !data.projects.slice(0, 10).some((p) => p.name === selectedProject));
+            (liveProjectChips.length <= 1 || !liveProjectChips.slice(0, 10).some((p) => p.name === selectedProject));
           if (!selectedDay && !selectedPick && !projectHiddenFromPills) return null;
           return (
             <div className="lc-ov-active-filters">
@@ -472,8 +510,8 @@ export function InsightsView(props: {
           );
         })()}
 
-        {/* Project Filter Chips (click highlights in place without altering header layout) */}
-        {data.projects.length > 1 ? (
+        {/* Project Filter Chips (live session counts so chips always match filter results below) */}
+        {liveProjectChips.length > 1 ? (
           <div className="lc-ov-groups">
             <button
               type="button"
@@ -486,7 +524,7 @@ export function InsightsView(props: {
               <span className="lc-chip-text">全部</span>
               <span className="lc-chip-tail">{data.sessions.length}</span>
             </button>
-            {data.projects.slice(0, 10).map((p) => (
+            {liveProjectChips.slice(0, 10).map((p) => (
               <button
                 key={p.name}
                 type="button"
@@ -498,14 +536,21 @@ export function InsightsView(props: {
                 }}
               >
                 <span className="lc-chip-text">{p.name}</span>
-                <span className="lc-chip-tail">{p.sessions}</span>
+                <span className="lc-chip-tail">{p.count}</span>
               </button>
             ))}
           </div>
         ) : null}
 
         {pageSessions.length === 0 ? (
-          <div className="lc-empty">—</div>
+          <div className="lc-empty">
+            {selectedProject &&
+            k.deletedSessions > 0 &&
+            data.projects.some((p) => p.name === selectedProject) &&
+            !liveProjectChips.some((p) => p.name === selectedProject)
+              ? '该项目下的会话已删除，上方统计仍保留其历史汇总'
+              : '—'}
+          </div>
         ) : (
           <div className="lc-ov-grid">
             {pageSessions.map((s) => {

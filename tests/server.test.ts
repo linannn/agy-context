@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -42,7 +42,16 @@ import {
   buildInsightsSnapshot,
   flushInsightsDiskCacheForTests,
   resetInsightsStateForTests,
+  syncSessionIntoInsights,
+  triggerInsightsBackfill,
 } from '../src/server/insights.ts';
+import {
+  flushUsageDiskCacheForTests,
+  getUsageSnapshot,
+  parseAgyUsageJson,
+  resetUsageStateForTests,
+  setUsageExecForTests,
+} from '../src/server/usage.ts';
 
 test('estimateTextTokens and distributeInteger invariants', () => {
   assert.equal(estimateTextTokens(''), 0);
@@ -1022,14 +1031,26 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v5 disk cache entries (null hourly, invalid calendar date 2025-99-99, missing models, __proto__)
+    // Seed malformed v6 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v5.json'),
+      join(cacheDir, 'insights-cache.v6.json'),
       JSON.stringify({
-        version: 5,
+        version: 6,
         sessions: {
           bad: { id: 'bad', mtime: 1 },
+          badDeletedAt: {
+            id: 'badDeletedAt', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', deletedAt: -5,
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+          },
           badDate: {
             id: 'badDate', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
@@ -2026,6 +2047,339 @@ test('global CR v2 regressions: >300 conversation pagination, strict child filte
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
     if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
     else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Insights v6 preserves core stats for deleted sessions while excluding them from session details', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-del-ledger-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    const cacheDir = join(root, 'cache');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const repoRoot = process.cwd();
+    const expectedRepoName = projectNameFromWorkspaceRoot(repoRoot);
+
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const baseTs = Math.max(todayStart.getTime() + 1_000, Date.now() - 60_000);
+    const iso1 = new Date(baseTs).toISOString();
+    const iso2 = new Date(baseTs + 10_000).toISOString();
+    const iso3 = new Date(baseTs + 20_000).toISOString();
+
+    const c1 = '11111111-1111-4111-8111-111111111111';
+    const c2 = '22222222-2222-4222-8222-222222222222';
+    const c3 = '33333333-3333-4333-8333-333333333333';
+    const c1Dir = join(root, 'brain', c1, '.system_generated', 'logs');
+    const c2Dir = join(root, 'brain', c2, '.system_generated', 'logs');
+    const c3Dir = join(root, 'brain', c3, '.system_generated', 'logs');
+    mkdirSync(c1Dir, { recursive: true });
+    mkdirSync(c2Dir, { recursive: true });
+
+    const c1Lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso1, content: 'Secret alpha prompt' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso2, model: 'gemini-2.5-pro',
+        input_tokens: 12_000, cache_read_tokens: 8_000, output_tokens: 500,
+        tool_calls: [
+          { name: 'read_file', args: { Path: join(repoRoot, 'package.json') } },
+          { name: 'read_file', args: { Path: '/Users/li/.gemini/config/skills/alpha-skill/SKILL.md' } },
+          { name: 'run_command', args: { CommandLine: 'git status' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso3, content: '{"name":"agy-context"}' }),
+      JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', created_at: iso3, content: '# Alpha Skill\ninstructions' }),
+      JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: iso3, content: 'Command exited with code 0.\nM a.ts' }),
+    ].join('\n');
+
+    const c2Lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso1, content: 'Live beta prompt' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso2, model: 'gemini-2.5-pro',
+        input_tokens: 5_000, cache_read_tokens: 0, output_tokens: 200,
+        tool_calls: [{ name: 'read_file', args: { Path: join(root, 'untracked.ts') } }],
+      }),
+    ].join('\n');
+
+    const c1File = join(c1Dir, 'transcript_full.jsonl');
+    writeFileSync(c1File, c1Lines);
+    writeFileSync(join(c2Dir, 'transcript_full.jsonl'), c2Lines);
+    const c1OrigStat = statSync(c1File);
+
+    // Warm recentDirCache BEFORE c3 exists, then sync c3 directly as /api/session does
+    listRecentConversations([root], 0);
+    mkdirSync(c3Dir, { recursive: true });
+    const c3Lines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso1, content: 'Fresh gamma prompt' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso2, model: 'gemini-2.5-pro',
+        input_tokens: 3_000, cache_read_tokens: 0, output_tokens: 100,
+      }),
+    ].join('\n');
+    const c3File = join(c3Dir, 'transcript_full.jsonl');
+    writeFileSync(c3File, c3Lines);
+    const c3Stat = statSync(c3File);
+    const snap3 = analyzeConversation(root, c3, { includeLocalConfig: false });
+    assert.ok(snap3);
+    syncSessionIntoInsights(root, c3, snap3, c3Stat.mtimeMs, c3Stat.size);
+
+    // Sync c1 directly as /api/session does, and index c2 via buildInsightsSnapshot
+    const snap1 = analyzeConversation(root, c1, { includeLocalConfig: false });
+    assert.ok(snap1);
+    syncSessionIntoInsights(root, c1, snap1, c1OrigStat.mtimeMs, c1OrigStat.size);
+
+    // Without forceRefresh (and without manual dir cache clear), c3 must NOT be misclassified as deleted
+    const withFresh = buildInsightsSnapshot([root], { preset: 'today' });
+    assert.equal(withFresh.kpis.deletedSessions, 0, 'newly synced session must not be marked deleted by stale dir cache');
+    assert.ok(withFresh.sessions.some((s) => s.id === c3 && s.lastUser.includes('Fresh gamma')));
+
+    // Clean up c3 before testing deletion/restoration of c1 & c2
+    rmSync(join(root, 'brain', c3), { recursive: true, force: true });
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const before = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    assert.equal(before.kpis.sessions, 2);
+    assert.equal(before.kpis.activeSessions, 2);
+    assert.equal(before.kpis.deletedSessions, 0);
+    assert.equal(before.sessions.length, 2);
+    const totalBilledBefore = before.kpis.billedTokens;
+    const totalToolsBefore = before.kpis.toolCalls;
+    const totalActiveMsBefore = before.kpis.activeMs;
+    await flushInsightsDiskCacheForTests();
+
+    // Unreadable brain dir must NOT mark live sessions as deleted
+    const brainRoot = join(root, 'brain');
+    chmodSync(brainRoot, 0o000);
+    try {
+      invalidateConversationDirCache();
+      const unreadableSnap = buildInsightsSnapshot([root], { preset: 'today' });
+      assert.equal(unreadableSnap.kpis.deletedSessions, 0, 'unreadable brain dir must not misclassify live sessions');
+      assert.equal(unreadableSnap.sessions.length, 2);
+    } finally {
+      chmodSync(brainRoot, 0o755);
+    }
+
+    // Delete c1 from disk (simulating Antigravity DeleteConversation) and simulate server restart
+    rmSync(join(root, 'brain', c1), { recursive: true, force: true });
+    invalidateConversationDirCache();
+    resetInsightsStateForTests();
+
+    const after = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    assert.equal(after.kpis.sessions, 2);
+    assert.equal(after.kpis.activeSessions, 1);
+    assert.equal(after.kpis.deletedSessions, 1);
+    assert.equal(after.kpis.billedTokens, totalBilledBefore);
+    assert.equal(after.kpis.toolCalls, totalToolsBefore);
+    assert.equal(after.kpis.activeMs, totalActiveMsBefore);
+    assert.ok(after.projects.some((p) => p.name === expectedRepoName), 'deleted session project must remain in project tally');
+    assert.ok(after.skills.some((sk) => sk.name === 'alpha-skill'), 'deleted session skill must remain in skill tally');
+    assert.ok(after.tools.some((tl) => tl.name === 'read_file'), 'deleted session tool must remain in tool tally');
+    assert.ok(after.commands.some((cm) => cm.name === 'git'), 'deleted session command must remain in command tally');
+    assert.equal(after.sessions.length, 1);
+    assert.equal(after.sessions[0].id, c2);
+    for (const refs of Object.values(after.categoryTopSessions)) {
+      assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
+    }
+
+    // Verify persisted v6 cache marks c1 deleted and redacts prompt text
+    await flushInsightsDiskCacheForTests();
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v6.json'), 'utf-8'));
+    assert.equal(rawCache.version, 6);
+    assert.ok(rawCache.sessions[c1].deletedAt > 0);
+    assert.equal(rawCache.sessions[c1].lastUser, '');
+    assert.equal(rawCache.sessions[c1].firstSnippet, '');
+    assert.equal(rawCache.sessions[c1].projectName, expectedRepoName);
+
+    // Restoring c1 with IDENTICAL mtime/size via background backfill must re-index and restore prompt snippets
+    mkdirSync(c1Dir, { recursive: true });
+    writeFileSync(c1File, c1Lines);
+    utimesSync(c1File, c1OrigStat.atime, c1OrigStat.mtime);
+    invalidateConversationDirCache();
+    triggerInsightsBackfill([root], false);
+    for (let wait = 0; wait < 20; wait++) {
+      const check = buildInsightsSnapshot([root], { preset: 'today' });
+      if (!check.backfill.running && check.sessions.length === 2) break;
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const restored = buildInsightsSnapshot([root], { preset: 'today' });
+    assert.equal(restored.kpis.deletedSessions, 0);
+    assert.equal(restored.kpis.activeSessions, 2);
+    assert.equal(restored.sessions.length, 2);
+    const restoredC1 = restored.sessions.find((s) => s.id === c1);
+    assert.ok(restoredC1 && restoredC1.lastUser.includes('Secret alpha prompt'), 'revived session must restore redacted prompt text');
+    assert.ok(restoredC1.title.includes('Secret alpha prompt'), 'revived session must restore title snippet');
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Account usage module parses agy usage --json, supports SWR cache, coalescing, and graceful fallback', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-usage-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevAgyBin = process.env.AGY_BIN;
+  try {
+    const cacheDir = join(root, 'cache');
+    const fakeBin = join(root, 'fake-agy');
+    const nonExecBin = join(root, 'non-exec-agy');
+    writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n');
+    chmodSync(fakeBin, 0o755);
+    writeFileSync(nonExecBin, '#!/bin/sh\nexit 0\n');
+    chmodSync(nonExecBin, 0o644);
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+
+    // 1. Parser normalizes epoch reset_time, extracts JSON amid logs, rejects null/bool/empty fractions, supports TSV fallback
+    const sampleJson = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          description: 'Shared quota',
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.27, reset_time: '2026-12-08T06:11:02Z' },
+                { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1.4, reset_time: '2026-12-04T12:54:30Z' },
+                { id: 'bad-null', name: 'Null Bucket', window: 'other', remaining_fraction: null },
+                { id: 'bad-empty', name: 'Empty Bucket', window: 'other', remaining_fraction: '' },
+                { id: 'bad-bool', name: 'Bool Bucket', window: 'other', remaining_fraction: true },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const parsed = parseAgyUsageJson(`warn: noisy stderr\n${sampleJson}`, 12345);
+    assert.ok(parsed && parsed.available);
+    assert.equal(parsed.groups.length, 2);
+    assert.equal(parsed.groups[0].buckets.length, 2, 'null/empty/boolean fractions must be ignored');
+    assert.equal(parsed.groups[0].buckets[1].remainingFraction, 1);
+    assert.equal(parsed.groups[1].buckets[0].resetTime, '');
+    assert.equal(parseAgyUsageJson('not json at all'), null);
+
+    const tsvFallback = parseAgyUsageJson(
+      JSON.stringify({
+        response: 'Gemini Models\tFive Hour Limit Remaining\t82%\t2026-12-04T12:54:30Z\nGemini Models\tWeekly Limit Remaining\t27%\t1970-01-01T00:00:00Z\n',
+      }),
+      999,
+    );
+    assert.ok(tsvFallback && tsvFallback.available);
+    assert.equal(tsvFallback.groups[0].buckets.length, 2);
+    assert.equal(tsvFallback.groups[0].buckets[0].remainingFraction, 0.82);
+    assert.equal(tsvFallback.groups[0].buckets[1].resetTime, '');
+
+    // 2. Missing or non-executable CLI degrades cleanly without throwing
+    resetUsageStateForTests();
+    process.env.AGY_BIN = join(root, 'does-not-exist-agy');
+    const missing = await getUsageSnapshot(false);
+    assert.equal(missing.available, false);
+    assert.equal(missing.reason, 'cli_not_found');
+
+    resetUsageStateForTests();
+    process.env.AGY_BIN = nonExecBin;
+    const nonExec = await getUsageSnapshot(false);
+    assert.equal(nonExec.available, false);
+    assert.equal(nonExec.reason, 'cli_not_found');
+
+    // 2b. Malformed disk cache (remainingFraction: null / '') is rejected strictly
+    mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(
+      join(cacheDir, 'usage-cache.v1.json'),
+      JSON.stringify({
+        version: 1,
+        snapshot: {
+          available: true,
+          fetchedAt: Date.now(),
+          groups: [{ name: 'Gemini Models', buckets: [{ id: 'g', name: 'Bad', window: '5h', remainingFraction: null, resetTime: '' }] }],
+        },
+      }),
+    );
+    resetUsageStateForTests();
+    process.env.AGY_BIN = fakeBin;
+    let failCount = 0;
+    setUsageExecForTests(async () => {
+      failCount++;
+      throw new Error('backend offline');
+    });
+    const failedFirst = await getUsageSnapshot(false);
+    assert.equal(failedFirst.available, false, 'malformed disk cache must be discarded');
+    assert.equal(failedFirst.reason, 'exec_error');
+    assert.equal(failCount, 1);
+    const failedBackoff = await getUsageSnapshot(false);
+    assert.equal(failedBackoff.available, false);
+    assert.equal(failCount, 1, 'failure backoff must suppress immediate CLI re-execution');
+
+    // 3. Coalescing + TTL caching + disk persistence
+    resetUsageStateForTests();
+    process.env.AGY_BIN = fakeBin;
+    let execCount = 0;
+    setUsageExecForTests(async () => {
+      execCount++;
+      await new Promise((r) => setTimeout(r, 25));
+      return { stdout: sampleJson, stderr: '' };
+    });
+
+    const [u1, u2] = await Promise.all([getUsageSnapshot(false), getUsageSnapshot(false)]);
+    assert.equal(execCount, 1, 'concurrent callers must coalesce');
+    assert.equal(u1.available, true);
+    assert.equal(u2.groups.length, 2);
+
+    const u3 = await getUsageSnapshot(false);
+    assert.equal(execCount, 1, 'TTL cache hit must not re-execute CLI');
+    assert.equal(u3.available, true);
+    await flushUsageDiskCacheForTests();
+
+    // 4. Stale disk cache triggers SWR (immediate stale return + background refresh)
+    const stalePayload = JSON.parse(readFileSync(join(cacheDir, 'usage-cache.v1.json'), 'utf-8'));
+    stalePayload.snapshot.fetchedAt = Date.now() - 10 * 60_000;
+    stalePayload.snapshot.groups[0].buckets[0].remainingFraction = 0.11;
+    writeFileSync(join(cacheDir, 'usage-cache.v1.json'), JSON.stringify(stalePayload));
+
+    resetUsageStateForTests();
+    let swrCalls = 0;
+    setUsageExecForTests(async () => {
+      swrCalls++;
+      return { stdout: sampleJson, stderr: '' };
+    });
+    const swrSnap = await getUsageSnapshot(false);
+    assert.equal(swrSnap.available, true);
+    assert.equal(swrSnap.stale, true);
+    assert.equal(swrSnap.groups[0].buckets[0].remainingFraction, 0.11);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(swrCalls, 1, 'SWR must refresh in background');
+    const freshSnap = await getUsageSnapshot(false);
+    assert.equal(freshSnap.stale, undefined);
+    assert.equal(freshSnap.groups[0].buckets[0].remainingFraction, 0.27);
+
+    // 5. Execution error preserves cached snapshot with stale flag
+    setUsageExecForTests(async () => {
+      throw new Error('network timeout');
+    });
+    const errSnap = await getUsageSnapshot(true);
+    assert.equal(errSnap.available, true);
+    assert.equal(errSnap.stale, true);
+    assert.equal(errSnap.reason, 'exec_error');
+  } finally {
+    await flushUsageDiskCacheForTests();
+    resetUsageStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    if (prevAgyBin === undefined) delete process.env.AGY_BIN;
+    else process.env.AGY_BIN = prevAgyBin;
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,7 @@
 // src/server/main.ts
 import { createHash as createHash2 } from "node:crypto";
-import { readFileSync as readFileSync5 } from "node:fs";
-import { dirname as dirname4, join as join7 } from "node:path";
+import { readFileSync as readFileSync6 } from "node:fs";
+import { dirname as dirname5, join as join8 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
@@ -3934,7 +3934,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
 }
 
 // src/server/insights.ts
-import { existsSync as existsSync4, mkdirSync, readFileSync as readFileSync4 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync4, mkdirSync, readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
 import { dirname as dirname3, join as join6 } from "node:path";
@@ -3959,7 +3959,8 @@ function toLocalDateKey(ts) {
 // src/server/insights.ts
 var DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 var MAX_CORPUS_SESSIONS = 250;
-var INDEX_MAP_MAX = MAX_CORPUS_SESSIONS * 2;
+var MAX_DELETED_SESSIONS = 500;
+var INDEX_MAP_MAX = MAX_CORPUS_SESSIONS + MAX_DELETED_SESSIONS;
 var SLICE_BATCH = 2;
 var indexMap = /* @__PURE__ */ new Map();
 var backfillState = {
@@ -4087,6 +4088,10 @@ function sanitizeLoadedSession(expectedId, raw) {
     return null;
   }
   if (raw.workspaceRoot !== void 0 && typeof raw.workspaceRoot !== "string") return null;
+  if (raw.projectId !== void 0 && typeof raw.projectId !== "string") return null;
+  if (raw.projectName !== void 0 && typeof raw.projectName !== "string") return null;
+  if (raw.projectPath !== void 0 && typeof raw.projectPath !== "string") return null;
+  if (raw.deletedAt !== void 0 && (!isFiniteNum(raw.deletedAt) || raw.deletedAt < 0)) return null;
   const breakdown = sanitizeBreakdown(raw.breakdown);
   const billedSlices = sanitizeBilledSlices(raw.billedSlices);
   if (!breakdown || !billedSlices) return null;
@@ -4151,6 +4156,7 @@ function sanitizeLoadedSession(expectedId, raw) {
   }
   const models = sanitizeModelsMap(raw.models);
   if (!models) return null;
+  const deletedAt = typeof raw.deletedAt === "number" && raw.deletedAt > 0 ? raw.deletedAt : void 0;
   return {
     id: raw.id,
     mtime: raw.mtime,
@@ -4179,9 +4185,13 @@ function sanitizeLoadedSession(expectedId, raw) {
     toolCalls: raw.toolCalls,
     breakdown,
     billedSlices,
-    lastUser: raw.lastUser,
-    firstSnippet: raw.firstSnippet,
+    lastUser: deletedAt ? "" : raw.lastUser,
+    firstSnippet: deletedAt ? "" : raw.firstSnippet,
     workspaceRoot: raw.workspaceRoot,
+    ...raw.projectId ? { projectId: raw.projectId } : {},
+    ...raw.projectName ? { projectName: raw.projectName } : {},
+    ...raw.projectPath ? { projectPath: raw.projectPath } : {},
+    ...deletedAt ? { deletedAt } : {},
     daily,
     hourly,
     skills,
@@ -4195,7 +4205,7 @@ function sanitizeLoadedSession(expectedId, raw) {
 }
 function cacheFilePath() {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
-  return join6(dir, "insights-cache.v5.json");
+  return join6(dir, "insights-cache.v6.json");
 }
 function toLocalHourKey(ts) {
   const dateKey = toLocalDateKey(ts);
@@ -4218,7 +4228,7 @@ function loadDiskCacheOnce() {
   try {
     if (!existsSync4(p)) return;
     const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-    if (parsed?.version === 5 && isPlainObj(parsed.sessions)) {
+    if (parsed?.version === 6 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (isUnsafeObjectKey(id)) continue;
         const clean = sanitizeLoadedSession(id, entry);
@@ -4229,6 +4239,7 @@ function loadDiskCacheOnce() {
   }
 }
 var diskSaveTimer = null;
+var diskSaveDueAt = 0;
 var pendingSavePath = null;
 var diskWriteInFlight = false;
 var diskWritePendingPath = null;
@@ -4262,11 +4273,21 @@ function flushDiskCache(targetPath) {
   try {
     mkdirSync(dirname3(p), { recursive: true, mode: 448 });
     const sessions = /* @__PURE__ */ Object.create(null);
-    const entries = [...indexMap.entries()].sort((a, b) => b[1].updatedAt - a[1].updatedAt).slice(0, MAX_CORPUS_SESSIONS);
-    for (const [k, v] of entries) {
+    const liveEntries = [];
+    const deletedEntries = [];
+    for (const entry of indexMap.entries()) {
+      if (entry[1].deletedAt) deletedEntries.push(entry);
+      else liveEntries.push(entry);
+    }
+    liveEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    deletedEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    for (const [k, v] of liveEntries.slice(0, MAX_CORPUS_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 5, sessions });
+    for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
+      if (!isUnsafeObjectKey(k)) sessions[k] = v;
+    }
+    const payload = JSON.stringify({ version: 6, sessions });
     const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight = false;
@@ -4280,39 +4301,47 @@ function flushDiskCache(targetPath) {
     diskWriteInFlight = false;
   }
 }
-function saveDiskCache() {
+function saveDiskCache(delayMs = 50) {
   pendingSavePath = cacheFilePath();
-  if (diskSaveTimer) return;
+  const nextDue = Date.now() + delayMs;
+  if (diskSaveTimer) {
+    if (nextDue >= diskSaveDueAt) return;
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  diskSaveDueAt = nextDue;
   diskSaveTimer = setTimeout(() => {
     const p = pendingSavePath || cacheFilePath();
     diskSaveTimer = null;
+    diskSaveDueAt = 0;
     pendingSavePath = null;
     flushDiskCache(p);
-  }, 50);
+  }, delayMs);
   diskSaveTimer.unref?.();
 }
 function setIndexMapEntry(id, summary) {
   indexMap.delete(id);
   indexMap.set(id, summary);
   if (indexMap.size > INDEX_MAP_MAX) {
+    let oldestDelKey;
+    let oldestDelTs = Infinity;
     let oldestKey;
     let oldestTs = Infinity;
     for (const [k, v] of indexMap.entries()) {
+      if (v.deletedAt && v.updatedAt < oldestDelTs) {
+        oldestDelTs = v.updatedAt;
+        oldestDelKey = k;
+      }
       if (v.updatedAt < oldestTs) {
         oldestTs = v.updatedAt;
         oldestKey = k;
       }
     }
-    if (oldestKey !== void 0) indexMap.delete(oldestKey);
+    const victim = oldestDelKey ?? oldestKey;
+    if (victim !== void 0) indexMap.delete(victim);
   }
 }
-function indexSingleSession(appData, id, mtime, size, force = false) {
-  const existing = indexMap.get(id);
-  if (!force && existing && existing.mtime === mtime && existing.size === size) {
-    return existing;
-  }
-  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
-  if (!snap) return null;
+function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
   const daily = /* @__PURE__ */ Object.create(null);
   const hourly = /* @__PURE__ */ Object.create(null);
   const getDay = (day) => {
@@ -4519,7 +4548,16 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
   const lastUserNode = [...snap.nodes].reverse().find((n) => n.cat === "user" && n.preview);
   const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
   const updatedMs = snap.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : mtime;
-  const summary = {
+  const meta = peekCachedConvMeta(id);
+  const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0;
+  if (meta?.projectId && wsRoot) {
+    registerProjectName(meta.projectId, wsRoot, false);
+  }
+  const proj = resolveProjectDisplay(meta?.projectId, wsRoot, false);
+  const projectId = meta?.projectId || void 0;
+  const projectName = proj.id !== "__unlinked__" ? proj.name : void 0;
+  const projectPath = proj.path || wsRoot || void 0;
+  return {
     id,
     mtime,
     size,
@@ -4549,7 +4587,10 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
     billedSlices,
     lastUser: lastUserNode?.preview || "",
     firstSnippet: peekConversationPromptSnippet(appData, id),
-    workspaceRoot: snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0,
+    workspaceRoot: wsRoot,
+    ...projectId ? { projectId } : {},
+    ...projectName ? { projectName } : {},
+    ...projectPath ? { projectPath } : {},
     daily,
     hourly,
     skills,
@@ -4560,9 +4601,89 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
     cmdDurationMs,
     models
   };
+}
+function indexSingleSession(appData, id, mtime, size, force = false) {
+  const existing = indexMap.get(id);
+  if (!force && existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+    return existing;
+  }
+  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
+  if (!snap) return null;
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
   failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   return summary;
+}
+var SYNC_DISK_DEBOUNCE_MS = 6e3;
+function syncSessionIntoInsights(appData, id, snap, mtime, size) {
+  if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
+  loadDiskCacheOnce();
+  const existing = indexMap.get(id);
+  if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+    const meta = peekCachedConvMeta(id);
+    const wsRoot = existing.workspaceRoot || snap.summary.workspaceRoot || void 0;
+    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
+    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || !existing.projectId && meta?.projectId)) {
+      existing.projectName = proj.name;
+      if (proj.path) existing.projectPath = proj.path;
+      if (meta?.projectId) existing.projectId = meta.projectId;
+      saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+    }
+    return;
+  }
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
+  failedIndexMap.delete(id);
+  setIndexMapEntry(id, summary);
+  if (!existing || existing.deletedAt) {
+    invalidateConversationDirCache();
+  }
+  saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+}
+function areBrainsReadable(appDataDirs) {
+  let foundAny = false;
+  for (const d of appDataDirs) {
+    const brainDir = join6(d, "brain");
+    if (!existsSync4(brainDir)) continue;
+    try {
+      if (!statSync5(brainDir).isDirectory()) return false;
+      accessSync(brainDir, constants.R_OK);
+      foundAny = true;
+    } catch {
+      return false;
+    }
+  }
+  return foundAny;
+}
+function reconcileDeletedSessions(appDataDirs, allDiskIds, nowMs = Date.now()) {
+  if (!areBrainsReadable(appDataDirs)) return false;
+  let changed = false;
+  for (const [id, s] of indexMap.entries()) {
+    if (!allDiskIds.has(id)) {
+      if (appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) {
+        allDiskIds.add(id);
+        if (s.deletedAt) {
+          delete s.deletedAt;
+          s.mtime = 0;
+          s.size = 0;
+          changed = true;
+        }
+        continue;
+      }
+      if (!s.deletedAt || s.lastUser || s.firstSnippet) {
+        s.deletedAt = s.deletedAt || nowMs;
+        s.lastUser = "";
+        s.firstSnippet = "";
+        changed = true;
+      }
+    } else if (s.deletedAt) {
+      delete s.deletedAt;
+      s.mtime = 0;
+      s.size = 0;
+      changed = true;
+    }
+  }
+  return changed;
 }
 function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
   loadDiskCacheOnce();
@@ -4589,18 +4710,22 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
       return;
     }
   }
-  const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
+  const allDiscovered = listRecentConversations(appDataDirs, 0);
+  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
+  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
+  const deletedChanged = reconcileDeletedSessions(appDataDirs, allDiskIds);
   const stale = discovered.filter((d) => {
     if (skipIds?.has(d.id)) return false;
     if (force) return true;
     if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
     const hit = indexMap.get(d.id);
-    return !hit || hit.mtime !== d.mtime || hit.size !== d.size;
+    return !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
   });
   if (stale.length === 0) {
     backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
     backfillState.lastUpdated = Date.now();
+    if (deletedChanged) saveDiskCache();
     return;
   }
   backfillState.running = true;
@@ -4678,7 +4803,9 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     invalidateConversationDirCache();
     failedIndexMap.clear();
   }
-  const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
+  const allDiscovered = listRecentConversations(appDataDirs, 0);
+  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
+  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
   let quickIndexed = 0;
   let quickSucceeded = 0;
@@ -4686,7 +4813,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   for (const item of discovered) {
     if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
     const hit = indexMap.get(item.id);
-    if (force || !hit || hit.mtime !== item.mtime || hit.size !== item.size) {
+    if (force || !hit || Boolean(hit.deletedAt) || hit.mtime !== item.mtime || hit.size !== item.size) {
       if (quickIndexed < 4) {
         try {
           const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
@@ -4700,31 +4827,32 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       }
     }
   }
-  if (quickSucceeded > 0) saveDiskCache();
+  let cacheDirty = quickSucceeded > 0;
+  const hasReadableBrain = areBrainsReadable(appDataDirs);
+  if (reconcileDeletedSessions(appDataDirs, allDiskIds, now.getTime())) {
+    cacheDirty = true;
+  }
   triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
   const preset = opts.preset || "7d";
   const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to, now);
   const convMetaMap = getAllCachedConvMeta();
   const skillCatalog = getLocalSkillCatalog();
-  const discoveredIds = new Set(discovered.map((d) => d.id));
   const inRange = [];
-  for (const [id, s] of indexMap.entries()) {
-    if (!discoveredIds.has(id)) continue;
+  for (const s of indexMap.values()) {
     const days = Object.keys(s.daily);
     const hasOverlap = !sliceByDay ? true : days.length > 0 ? days.some((d) => d >= from && d <= to) : toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to;
     if (hasOverlap) inRange.push(s);
   }
   for (const [id, s] of indexMap.entries()) {
-    if (!discoveredIds.has(id)) continue;
     const meta = convMetaMap.get(id);
-    if (meta?.projectId && s.workspaceRoot) {
-      registerProjectName(meta.projectId, s.workspaceRoot, false);
+    const pid = meta?.projectId || s.projectId;
+    if (pid && s.workspaceRoot) {
+      registerProjectName(pid, s.workspaceRoot, false);
     }
   }
   const dayAgg = /* @__PURE__ */ new Map();
   const hourAgg = /* @__PURE__ */ new Map();
   for (const [id, s] of indexMap.entries()) {
-    if (!discoveredIds.has(id)) continue;
     for (const [day, d] of Object.entries(s.daily)) {
       let bucket = dayAgg.get(day);
       if (!bucket) {
@@ -4919,6 +5047,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   let compactions = 0;
   let activeSessions = 0;
   let archivedSessions = 0;
+  let deletedSessions = 0;
   const sliceTotals = {
     system: 0,
     checkpoint: 0,
@@ -4956,13 +5085,24 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     }
   };
   for (const s of inRange) {
-    const meta = convMetaMap.get(s.id);
-    const running = meta?.runState === "RUN_STATE_RUNNING";
-    const archived = meta?.archived === true;
-    const proj = resolveProjectDisplay(meta?.projectId, s.workspaceRoot);
+    const isDeleted = Boolean(s.deletedAt) || hasReadableBrain && !allDiskIds.has(s.id);
+    const meta = isDeleted ? void 0 : convMetaMap.get(s.id);
+    const running = !isDeleted && meta?.runState === "RUN_STATE_RUNNING";
+    const archived = !isDeleted && meta?.archived === true;
+    const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.workspaceRoot);
+    const proj = rawProj.id !== "__unlinked__" ? rawProj : s.projectName ? { id: s.projectId || s.projectPath || s.projectName, name: s.projectName, path: s.projectPath } : rawProj;
     const project = proj.name;
     const title = meta?.title || s.firstSnippet.slice(0, 80) || s.id.slice(0, 8);
-    if (archived) archivedSessions++;
+    if (!isDeleted && rawProj.id !== "__unlinked__") {
+      if (s.projectName !== rawProj.name || rawProj.path && s.projectPath !== rawProj.path || meta?.projectId && s.projectId !== meta.projectId) {
+        s.projectName = rawProj.name;
+        if (rawProj.path) s.projectPath = rawProj.path;
+        if (meta?.projectId) s.projectId = meta.projectId;
+        cacheDirty = true;
+      }
+    }
+    if (isDeleted) deletedSessions++;
+    else if (archived) archivedSessions++;
     else activeSessions++;
     let sessBilled = 0;
     const sessSlices = emptyBilledSlices();
@@ -5077,6 +5217,13 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         sessCmdNames.add(name);
       }
     }
+    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
+    pEntry.count += 1;
+    pEntry.sessions += 1;
+    pEntry.tokens += sessBilled;
+    if (!pEntry.path && proj.path) pEntry.path = proj.path;
+    projMap.set(project, pEntry);
+    if (isDeleted) continue;
     for (const key of RING_ORDER) {
       const sliceVal = sessSlices[key] || 0;
       if (sliceVal > 0) {
@@ -5085,12 +5232,6 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         catSessionsMap.set(key, list);
       }
     }
-    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
-    pEntry.count += 1;
-    pEntry.sessions += 1;
-    pEntry.tokens += sessBilled;
-    if (!pEntry.path && proj.path) pEntry.path = proj.path;
-    projMap.set(project, pEntry);
     sessions.push({
       id: s.id,
       title,
@@ -5154,6 +5295,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   for (const [key, list] of catSessionsMap.entries()) {
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
   }
+  if (cacheDirty) saveDiskCache();
   const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
   backfillState.indexed = indexedCount;
   return {
@@ -5165,9 +5307,10 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       lastUpdated: backfillState.lastUpdated
     },
     kpis: {
-      sessions: sessions.length,
+      sessions: activeSessions + archivedSessions + deletedSessions,
       activeSessions,
       archivedSessions,
+      deletedSessions,
       billedTokens,
       inputTokens: totalInput,
       cacheReadTokens: totalCacheRead,
@@ -5211,8 +5354,411 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   };
 }
 
+// src/server/usage.ts
+import { execFile } from "node:child_process";
+import { accessSync as accessSync2, constants as constants2, existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5, statSync as statSync6 } from "node:fs";
+import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import { homedir as homedir5 } from "node:os";
+import { dirname as dirname4, join as join7 } from "node:path";
+var USAGE_TTL_MS = 5 * 6e4;
+var USAGE_FAIL_BACKOFF_MS = 6e4;
+var USAGE_CLI_MISS_BACKOFF_MS = 5 * 6e4;
+var USAGE_EXEC_TIMEOUT_MS = 15e3;
+var cachedUsage = null;
+var loadedDisk = false;
+var lastFailure = null;
+var inFlight = null;
+var diskWriteSeq2 = 0;
+var diskWriteInFlight2 = false;
+var diskWritePending = null;
+var diskWritePromise2 = null;
+function defaultExec(bin, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      [...args],
+      {
+        timeout: timeoutMs,
+        maxBuffer: 1024 * 1024,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          NO_COLOR: "1"
+        }
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+      }
+    );
+  });
+}
+var execFn = defaultExec;
+function usageCachePath() {
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join7(homedir5(), ".cache", "agy-context");
+  return join7(dir, "usage-cache.v1.json");
+}
+function isExecutableFile(p) {
+  try {
+    if (!statSync6(p).isFile()) return false;
+    accessSync2(p, constants2.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveAgyBinary() {
+  const envBin = process.env.AGY_BIN?.trim();
+  if (envBin) {
+    return isExecutableFile(envBin) ? envBin : null;
+  }
+  const home = homedir5();
+  const candidates = [
+    join7(home, ".local", "bin", "agy"),
+    "/opt/homebrew/bin/agy",
+    "/usr/local/bin/agy",
+    "/usr/bin/agy"
+  ];
+  for (const cand of candidates) {
+    if (isExecutableFile(cand)) return cand;
+  }
+  const pathEnv = process.env.PATH || "";
+  for (const dir of pathEnv.split(":")) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const full = join7(trimmed, "agy");
+    if (isExecutableFile(full)) return full;
+  }
+  return null;
+}
+function normalizeResetTime(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return trimmed;
+}
+function normalizeWindow(raw, id, name) {
+  if (raw === "5h" || raw === "weekly") return raw;
+  const hay = `${id} ${name}`.toLowerCase();
+  if (hay.includes("5h") || hay.includes("five hour") || hay.includes("5-hour")) return "5h";
+  if (hay.includes("week")) return "weekly";
+  return "other";
+}
+function clampFraction(v, allowNumericString = false) {
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return null;
+    return Math.max(0, Math.min(1, v));
+  }
+  if (allowNumericString && typeof v === "string") {
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.min(1, n));
+  }
+  return null;
+}
+function extractJsonObject(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+  }
+  const lines = trimmed.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const s = line.trim();
+    if (!s.startsWith("{") || !s.endsWith("}")) continue;
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  const first = trimmed.indexOf("{");
+  const last = trimmed.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(first, last + 1));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+function parseAgyUsageJson(stdout, fetchedAt = Date.now()) {
+  const obj = extractJsonObject(stdout);
+  if (!obj) return null;
+  const cmd = obj.command && typeof obj.command === "object" ? obj.command : null;
+  const data = cmd?.data && typeof cmd.data === "object" ? cmd.data : null;
+  const rawGroups = Array.isArray(data?.groups) ? data.groups : [];
+  const description = typeof data?.description === "string" ? data.description.trim() : void 0;
+  const groups = [];
+  for (const rg of rawGroups) {
+    if (!rg || typeof rg !== "object") continue;
+    const gObj = rg;
+    const gName = typeof gObj.name === "string" ? gObj.name.trim() : "";
+    if (!gName) continue;
+    const gDesc = typeof gObj.description === "string" ? gObj.description.trim() : void 0;
+    const rawBuckets = Array.isArray(gObj.buckets) ? gObj.buckets : [];
+    const buckets = [];
+    for (const rb of rawBuckets) {
+      if (!rb || typeof rb !== "object") continue;
+      const bObj = rb;
+      const frac = clampFraction(bObj.remaining_fraction ?? bObj.remainingFraction, true);
+      if (frac === null) continue;
+      const id = typeof bObj.id === "string" ? bObj.id.trim() : "";
+      const name = typeof bObj.name === "string" ? bObj.name.trim() : id;
+      if (!name) continue;
+      buckets.push({
+        id: id || `${gName}:${name}`,
+        name,
+        window: normalizeWindow(bObj.window, id, name),
+        remainingFraction: frac,
+        resetTime: normalizeResetTime(bObj.reset_time ?? bObj.resetTime),
+        ...typeof bObj.description === "string" && bObj.description.trim() ? { description: bObj.description.trim() } : {}
+      });
+    }
+    if (buckets.length > 0) {
+      groups.push({
+        name: gName,
+        ...gDesc ? { description: gDesc } : {},
+        buckets
+      });
+    }
+  }
+  if (groups.length === 0 && typeof obj.response === "string" && obj.response.trim()) {
+    const byGroup = /* @__PURE__ */ new Map();
+    for (const line of obj.response.split(/\r?\n/)) {
+      const parts = line.split("	").map((s) => s.trim());
+      if (parts.length < 3) continue;
+      const [gName, bName, pctStr, resetStr = ""] = parts;
+      if (!gName || !bName) continue;
+      const m = pctStr.match(/^(\d+(?:\.\d+)?)%$/);
+      if (!m) continue;
+      const frac = clampFraction(Number(m[1]) / 100);
+      if (frac === null) continue;
+      const list = byGroup.get(gName) || [];
+      list.push({
+        id: `${gName}:${bName}`,
+        name: bName,
+        window: normalizeWindow(void 0, "", bName),
+        remainingFraction: frac,
+        resetTime: normalizeResetTime(resetStr)
+      });
+      byGroup.set(gName, list);
+    }
+    for (const [gName, buckets] of byGroup.entries()) {
+      if (buckets.length > 0) groups.push({ name: gName, buckets });
+    }
+  }
+  if (groups.length === 0) return null;
+  return {
+    available: true,
+    fetchedAt,
+    ...description ? { description } : {},
+    groups
+  };
+}
+function sanitizeCachedUsage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw;
+  if (obj.available !== true || typeof obj.fetchedAt !== "number" || !Number.isFinite(obj.fetchedAt) || obj.fetchedAt <= 0) {
+    return null;
+  }
+  if (!Array.isArray(obj.groups) || obj.groups.length === 0) return null;
+  const groups = [];
+  for (const rg of obj.groups) {
+    if (!rg || typeof rg !== "object") return null;
+    const g = rg;
+    if (typeof g.name !== "string" || !g.name.trim() || !Array.isArray(g.buckets)) return null;
+    const buckets = [];
+    for (const rb of g.buckets) {
+      if (!rb || typeof rb !== "object") return null;
+      const b = rb;
+      const frac = clampFraction(b.remainingFraction);
+      if (typeof b.id !== "string" || typeof b.name !== "string" || frac === null) return null;
+      const win = b.window === "5h" || b.window === "weekly" || b.window === "other" ? b.window : "other";
+      buckets.push({
+        id: b.id,
+        name: b.name,
+        window: win,
+        remainingFraction: frac,
+        resetTime: normalizeResetTime(b.resetTime),
+        ...typeof b.description === "string" && b.description ? { description: b.description } : {}
+      });
+    }
+    if (buckets.length === 0) return null;
+    groups.push({
+      name: g.name,
+      ...typeof g.description === "string" && g.description ? { description: g.description } : {},
+      buckets
+    });
+  }
+  return {
+    available: true,
+    fetchedAt: obj.fetchedAt,
+    ...typeof obj.description === "string" && obj.description ? { description: obj.description } : {},
+    groups
+  };
+}
+function loadUsageCacheOnce() {
+  if (loadedDisk) return;
+  loadedDisk = true;
+  const p = usageCachePath();
+  try {
+    if (!existsSync5(p)) return;
+    const parsed = JSON.parse(readFileSync5(p, "utf-8"));
+    if (parsed?.version === 1) {
+      const clean = sanitizeCachedUsage(parsed.snapshot);
+      if (clean) cachedUsage = clean;
+    }
+  } catch {
+  }
+}
+function flushUsageCache(p, snap) {
+  if (diskWriteInFlight2) {
+    diskWritePending = { path: p, snapshot: snap };
+    return;
+  }
+  diskWriteInFlight2 = true;
+  diskWritePending = null;
+  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq2}.tmp`;
+  try {
+    mkdirSync2(dirname4(p), { recursive: true, mode: 448 });
+    const payload = JSON.stringify({ version: 1, snapshot: snap });
+    const run = writeFile2(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename2(tmp, p)).catch(() => unlink2(tmp).catch(() => {
+    })).finally(() => {
+      diskWriteInFlight2 = false;
+      if (diskWritePromise2 === run) diskWritePromise2 = null;
+      const next = diskWritePending;
+      diskWritePending = null;
+      if (next) flushUsageCache(next.path, next.snapshot);
+    });
+    diskWritePromise2 = run;
+  } catch {
+    diskWriteInFlight2 = false;
+  }
+}
+function saveUsageCache(snap) {
+  flushUsageCache(usageCachePath(), snap);
+}
+async function fetchUsageFromCli() {
+  const bin = resolveAgyBinary();
+  if (!bin) {
+    lastFailure = { at: Date.now(), reason: "cli_not_found" };
+    if (cachedUsage) {
+      return { ...cachedUsage, stale: true, reason: "cli_not_found" };
+    }
+    return {
+      available: false,
+      reason: "cli_not_found",
+      fetchedAt: Date.now(),
+      groups: []
+    };
+  }
+  try {
+    const { stdout } = await execFn(bin, ["usage", "--json"], USAGE_EXEC_TIMEOUT_MS);
+    const parsed = parseAgyUsageJson(stdout, Date.now());
+    if (!parsed) {
+      lastFailure = { at: Date.now(), reason: "parse_error", error: "Unexpected agy usage output" };
+      if (cachedUsage) {
+        return { ...cachedUsage, stale: true, reason: "parse_error", error: lastFailure.error };
+      }
+      return {
+        available: false,
+        reason: "parse_error",
+        error: lastFailure.error,
+        fetchedAt: Date.now(),
+        groups: []
+      };
+    }
+    cachedUsage = parsed;
+    lastFailure = null;
+    saveUsageCache(parsed);
+    return parsed;
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? String(err.code || "") : "";
+    const reason = code === "ENOENT" ? "cli_not_found" : "exec_error";
+    const message = err instanceof Error ? err.message : String(err);
+    lastFailure = { at: Date.now(), reason, error: message };
+    if (cachedUsage) {
+      return { ...cachedUsage, stale: true, reason, error: message };
+    }
+    return {
+      available: false,
+      reason,
+      error: message,
+      fetchedAt: Date.now(),
+      groups: []
+    };
+  }
+}
+function triggerUsageRefresh() {
+  if (inFlight) return inFlight;
+  const req = fetchUsageFromCli().finally(() => {
+    if (inFlight === req) inFlight = null;
+  });
+  inFlight = req;
+  return req;
+}
+async function getUsageSnapshot(force = false) {
+  loadUsageCacheOnce();
+  const now = Date.now();
+  if (!force) {
+    if (cachedUsage && now - cachedUsage.fetchedAt < USAGE_TTL_MS) {
+      return cachedUsage;
+    }
+    if (lastFailure) {
+      const backoff = lastFailure.reason === "cli_not_found" ? USAGE_CLI_MISS_BACKOFF_MS : USAGE_FAIL_BACKOFF_MS;
+      if (now - lastFailure.at < backoff) {
+        if (cachedUsage) {
+          return { ...cachedUsage, stale: true, reason: lastFailure.reason, error: lastFailure.error };
+        }
+        return {
+          available: false,
+          reason: lastFailure.reason,
+          ...lastFailure.error ? { error: lastFailure.error } : {},
+          fetchedAt: lastFailure.at,
+          groups: []
+        };
+      }
+    }
+    if (cachedUsage) {
+      void triggerUsageRefresh().catch(() => {
+      });
+      return { ...cachedUsage, stale: true };
+    }
+  }
+  return triggerUsageRefresh();
+}
+function warmUsageCache() {
+  loadUsageCacheOnce();
+  const now = Date.now();
+  if (cachedUsage && now - cachedUsage.fetchedAt < USAGE_TTL_MS) return;
+  if (lastFailure) {
+    const backoff = lastFailure.reason === "cli_not_found" ? USAGE_CLI_MISS_BACKOFF_MS : USAGE_FAIL_BACKOFF_MS;
+    if (now - lastFailure.at < backoff) return;
+  }
+  void triggerUsageRefresh().catch(() => {
+  });
+}
+
 // src/server/main.ts
-var __dirname = dirname4(fileURLToPath(import.meta.url));
+var __dirname = dirname5(fileURLToPath(import.meta.url));
 var STATIC_ROUTES = {
   "/styles.css": ["styles.css", "text/css"],
   "/app.js": ["app.js", "application/javascript"]
@@ -5221,7 +5767,7 @@ var staticAssetCache = /* @__PURE__ */ new Map();
 function readStaticAsset(file) {
   const hit = staticAssetCache.get(file);
   if (hit !== void 0) return hit;
-  const content = readFileSync5(join7(__dirname, file), "utf-8");
+  const content = readFileSync6(join8(__dirname, file), "utf-8");
   staticAssetCache.set(file, content);
   return content;
 }
@@ -5353,6 +5899,13 @@ app.api(
         found: false,
         title: resolveDisplayTitle(appData, conv)
       };
+    }
+    const transcriptMeta = resolveTranscriptPath(appData, conv);
+    if (transcriptMeta) {
+      try {
+        syncSessionIntoInsights(appData, conv, snap, transcriptMeta.stat.mtime, transcriptMeta.stat.size);
+      } catch {
+      }
     }
     let parentConversationId = meta?.parentConversationId || "";
     let parentTitle = "";
@@ -5517,6 +6070,14 @@ app.api(
   },
   "GET"
 );
+app.api(
+  "/api/usage",
+  async (data) => {
+    const force = data.refresh === "1" || data.refresh === "true";
+    return getUsageSnapshot(force);
+  },
+  "GET"
+);
 var bootDirs = findAppDataDirs();
 console.log(`[context_panel] starting; appDataDirs=${bootDirs.join(", ") || "(none)"}`);
 refreshConversationList();
@@ -5532,4 +6093,25 @@ var insightsWarmup = setTimeout(() => {
   }
 }, 1500);
 insightsWarmup.unref?.();
+var usageWarmup = setTimeout(() => {
+  try {
+    warmUsageCache();
+  } catch {
+  }
+}, 2500);
+usageWarmup.unref?.();
+var insightsPeriodic = setInterval(() => {
+  try {
+    const dirs = findAppDataDirs();
+    invalidateConversationDirCache();
+    void ensureConversationList(false).finally(() => {
+      try {
+        triggerInsightsBackfill(dirs, false);
+      } catch {
+      }
+    });
+  } catch {
+  }
+}, 12e4);
+insightsPeriodic.unref?.();
 app.run();

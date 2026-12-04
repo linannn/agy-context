@@ -35,21 +35,6 @@ button { cursor: pointer; }
   flex: none;
 }
 
-.lc-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  border: var(--lc-line-fine);
-  background: var(--lc-layer-2);
-  color: var(--lc-fg-2);
-  padding: 0;
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-}
-.lc-icon-btn:hover { background: var(--lc-hover); color: var(--lc-fg); border-color: var(--lc-border-4); }
-
 /* Shared Cards (unified geometry with .ci-card, preserving DSH elevation) */
 .lc-card {
   background: var(--lc-layer-1);

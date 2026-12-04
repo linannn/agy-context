@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -15,7 +15,7 @@ import type {
 } from '../shared/types.ts';
 import { distributeInteger, RING_ORDER } from '../shared/categories.ts';
 import { toLocalDateKey } from '../shared/format.ts';
-import { getAllCachedConvMeta } from './conversationService.ts';
+import { getAllCachedConvMeta, peekCachedConvMeta } from './conversationService.ts';
 import {
   analyzeConversation,
   getLocalSkillCatalog,
@@ -25,6 +25,7 @@ import {
   peekConversationWorkspaceRoot,
   registerProjectName,
   resolveProjectDisplay,
+  resolveTranscriptPath,
 } from './transcript.ts';
 import { isUnsafeObjectKey } from './transcriptIO.ts';
 
@@ -99,6 +100,10 @@ interface IndexedSessionSummary {
   lastUser: string;
   firstSnippet: string;
   workspaceRoot?: string;
+  projectId?: string;
+  projectName?: string;
+  projectPath?: string;
+  deletedAt?: number;
   daily: Record<string, IndexedDayData>;
   hourly?: Record<string, IndexedHourData>;
   skills: Record<string, number>;
@@ -111,12 +116,13 @@ interface IndexedSessionSummary {
 }
 
 interface DiskCachePayload {
-  version: 5;
+  version: 6;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
 const MAX_CORPUS_SESSIONS = 250;
-const INDEX_MAP_MAX = MAX_CORPUS_SESSIONS * 2;
+const MAX_DELETED_SESSIONS = 500;
+const INDEX_MAP_MAX = MAX_CORPUS_SESSIONS + MAX_DELETED_SESSIONS;
 const SLICE_BATCH = 2;
 
 const indexMap = new Map<string, IndexedSessionSummary>();
@@ -290,6 +296,10 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
     return null;
   }
   if (raw.workspaceRoot !== undefined && typeof raw.workspaceRoot !== 'string') return null;
+  if (raw.projectId !== undefined && typeof raw.projectId !== 'string') return null;
+  if (raw.projectName !== undefined && typeof raw.projectName !== 'string') return null;
+  if (raw.projectPath !== undefined && typeof raw.projectPath !== 'string') return null;
+  if (raw.deletedAt !== undefined && (!isFiniteNum(raw.deletedAt) || raw.deletedAt < 0)) return null;
 
   const breakdown = sanitizeBreakdown(raw.breakdown);
   const billedSlices = sanitizeBilledSlices(raw.billedSlices);
@@ -375,6 +385,8 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
   const models = sanitizeModelsMap(raw.models);
   if (!models) return null;
 
+  const deletedAt = typeof raw.deletedAt === 'number' && raw.deletedAt > 0 ? raw.deletedAt : undefined;
+
   return {
     id: raw.id,
     mtime: raw.mtime,
@@ -403,9 +415,13 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
     toolCalls: raw.toolCalls,
     breakdown,
     billedSlices,
-    lastUser: raw.lastUser,
-    firstSnippet: raw.firstSnippet,
+    lastUser: deletedAt ? '' : raw.lastUser,
+    firstSnippet: deletedAt ? '' : raw.firstSnippet,
     workspaceRoot: raw.workspaceRoot,
+    ...(raw.projectId ? { projectId: raw.projectId } : {}),
+    ...(raw.projectName ? { projectName: raw.projectName } : {}),
+    ...(raw.projectPath ? { projectPath: raw.projectPath } : {}),
+    ...(deletedAt ? { deletedAt } : {}),
     daily,
     hourly,
     skills,
@@ -420,7 +436,7 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
 
 function cacheFilePath(): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
-  return join(dir, 'insights-cache.v5.json');
+  return join(dir, 'insights-cache.v6.json');
 }
 
 function toLocalHourKey(ts: number): string {
@@ -446,7 +462,7 @@ function loadDiskCacheOnce(): void {
   try {
     if (!existsSync(p)) return;
     const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 5 && isPlainObj(parsed.sessions)) {
+    if (parsed?.version === 6 && isPlainObj(parsed.sessions)) {
       for (const [id, entry] of Object.entries(parsed.sessions)) {
         if (isUnsafeObjectKey(id)) continue;
         const clean = sanitizeLoadedSession(id, entry);
@@ -459,6 +475,7 @@ function loadDiskCacheOnce(): void {
 }
 
 let diskSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let diskSaveDueAt = 0;
 let pendingSavePath: string | null = null;
 let diskWriteInFlight = false;
 let diskWritePendingPath: string | null = null;
@@ -495,13 +512,21 @@ function flushDiskCache(targetPath?: string): void {
   try {
     mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
     const sessions = Object.create(null) as Record<string, IndexedSessionSummary>;
-    const entries = [...indexMap.entries()]
-      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-      .slice(0, MAX_CORPUS_SESSIONS);
-    for (const [k, v] of entries) {
+    const liveEntries: Array<[string, IndexedSessionSummary]> = [];
+    const deletedEntries: Array<[string, IndexedSessionSummary]> = [];
+    for (const entry of indexMap.entries()) {
+      if (entry[1].deletedAt) deletedEntries.push(entry);
+      else liveEntries.push(entry);
+    }
+    liveEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    deletedEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    for (const [k, v] of liveEntries.slice(0, MAX_CORPUS_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 5, sessions });
+    for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
+      if (!isUnsafeObjectKey(k)) sessions[k] = v;
+    }
+    const payload = JSON.stringify({ version: 6, sessions });
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -523,6 +548,7 @@ export async function flushInsightsDiskCacheForTests(): Promise<void> {
     const p = pendingSavePath || cacheFilePath();
     clearTimeout(diskSaveTimer);
     diskSaveTimer = null;
+    diskSaveDueAt = 0;
     pendingSavePath = null;
     flushDiskCache(p);
   }
@@ -531,16 +557,23 @@ export async function flushInsightsDiskCacheForTests(): Promise<void> {
   }
 }
 
-function saveDiskCache(): void {
+function saveDiskCache(delayMs = 50): void {
   // Capture target cache path synchronously so tests restoring env vars cannot redirect a delayed write onto host cache
   pendingSavePath = cacheFilePath();
-  if (diskSaveTimer) return;
+  const nextDue = Date.now() + delayMs;
+  if (diskSaveTimer) {
+    if (nextDue >= diskSaveDueAt) return;
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  diskSaveDueAt = nextDue;
   diskSaveTimer = setTimeout(() => {
     const p = pendingSavePath || cacheFilePath();
     diskSaveTimer = null;
+    diskSaveDueAt = 0;
     pendingSavePath = null;
     flushDiskCache(p);
-  }, 50);
+  }, delayMs);
   diskSaveTimer.unref?.();
 }
 
@@ -555,6 +588,7 @@ export function resetInsightsStateForTests(): void {
     clearTimeout(diskSaveTimer);
     diskSaveTimer = null;
   }
+  diskSaveDueAt = 0;
   pendingSavePath = null;
   diskWritePendingPath = null;
   indexMap.clear();
@@ -570,32 +604,35 @@ function setIndexMapEntry(id: string, summary: IndexedSessionSummary): void {
   indexMap.delete(id);
   indexMap.set(id, summary);
   if (indexMap.size > INDEX_MAP_MAX) {
+    // Prefer evicting oldest deleted archive entry before live sessions
+    let oldestDelKey: string | undefined;
+    let oldestDelTs = Infinity;
     let oldestKey: string | undefined;
     let oldestTs = Infinity;
     for (const [k, v] of indexMap.entries()) {
+      if (v.deletedAt && v.updatedAt < oldestDelTs) {
+        oldestDelTs = v.updatedAt;
+        oldestDelKey = k;
+      }
       if (v.updatedAt < oldestTs) {
         oldestTs = v.updatedAt;
         oldestKey = k;
       }
     }
-    if (oldestKey !== undefined) indexMap.delete(oldestKey);
+    const victim = oldestDelKey ?? oldestKey;
+    if (victim !== undefined) indexMap.delete(victim);
   }
 }
 
-function indexSingleSession(
+type IndexableSessionSnapshot = NonNullable<ReturnType<typeof analyzeConversation>>;
+
+function buildIndexedSummaryFromSnap(
   appData: string,
   id: string,
+  snap: IndexableSessionSnapshot,
   mtime: number,
   size: number,
-  force = false,
-): IndexedSessionSummary | null {
-  const existing = indexMap.get(id);
-  if (!force && existing && existing.mtime === mtime && existing.size === size) {
-    return existing;
-  }
-
-  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
-  if (!snap) return null;
+): IndexedSessionSummary {
 
   const daily = Object.create(null) as Record<string, IndexedDayData>;
   const hourly = Object.create(null) as Record<string, IndexedHourData>;
@@ -823,7 +860,17 @@ function indexSingleSession(
   const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
   const updatedMs = snap.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : mtime;
 
-  const summary: IndexedSessionSummary = {
+  const meta = peekCachedConvMeta(id);
+  const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || undefined;
+  if (meta?.projectId && wsRoot) {
+    registerProjectName(meta.projectId, wsRoot, false);
+  }
+  const proj = resolveProjectDisplay(meta?.projectId, wsRoot, false);
+  const projectId = meta?.projectId || undefined;
+  const projectName = proj.id !== '__unlinked__' ? proj.name : undefined;
+  const projectPath = proj.path || wsRoot || undefined;
+
+  return {
     id,
     mtime,
     size,
@@ -853,7 +900,10 @@ function indexSingleSession(
     billedSlices,
     lastUser: lastUserNode?.preview || '',
     firstSnippet: peekConversationPromptSnippet(appData, id),
-    workspaceRoot: snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || undefined,
+    workspaceRoot: wsRoot,
+    ...(projectId ? { projectId } : {}),
+    ...(projectName ? { projectName } : {}),
+    ...(projectPath ? { projectPath } : {}),
     daily,
     hourly,
     skills,
@@ -864,9 +914,118 @@ function indexSingleSession(
     cmdDurationMs,
     models,
   };
+}
+
+function indexSingleSession(
+  appData: string,
+  id: string,
+  mtime: number,
+  size: number,
+  force = false,
+): IndexedSessionSummary | null {
+  const existing = indexMap.get(id);
+  if (!force && existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+    return existing;
+  }
+
+  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
+  if (!snap) return null;
+
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
   failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   return summary;
+}
+
+const SYNC_DISK_DEBOUNCE_MS = 6_000;
+
+/**
+ * Sync an already-analyzed session snapshot into the insights ledger so viewed sessions
+ * are captured immediately without extra transcript parsing.
+ */
+export function syncSessionIntoInsights(
+  appData: string,
+  id: string,
+  snap: IndexableSessionSnapshot,
+  mtime: number,
+  size: number,
+): void {
+  if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
+  loadDiskCacheOnce();
+  const existing = indexMap.get(id);
+  if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+    const meta = peekCachedConvMeta(id);
+    const wsRoot = existing.workspaceRoot || snap.summary.workspaceRoot || undefined;
+    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
+    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    if (proj.id !== '__unlinked__' && (!existing.projectName || existing.projectName !== proj.name || (!existing.projectId && meta?.projectId))) {
+      existing.projectName = proj.name;
+      if (proj.path) existing.projectPath = proj.path;
+      if (meta?.projectId) existing.projectId = meta.projectId;
+      saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+    }
+    return;
+  }
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
+  failedIndexMap.delete(id);
+  setIndexMapEntry(id, summary);
+  if (!existing || existing.deletedAt) {
+    invalidateConversationDirCache();
+  }
+  saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+}
+
+function areBrainsReadable(appDataDirs: readonly string[]): boolean {
+  let foundAny = false;
+  for (const d of appDataDirs) {
+    const brainDir = join(d, 'brain');
+    if (!existsSync(brainDir)) continue;
+    try {
+      if (!statSync(brainDir).isDirectory()) return false;
+      accessSync(brainDir, constants.R_OK);
+      foundAny = true;
+    } catch {
+      return false;
+    }
+  }
+  return foundAny;
+}
+
+function reconcileDeletedSessions(
+  appDataDirs: readonly string[],
+  allDiskIds: Set<string>,
+  nowMs = Date.now(),
+): boolean {
+  if (!areBrainsReadable(appDataDirs)) return false;
+  let changed = false;
+  for (const [id, s] of indexMap.entries()) {
+    if (!allDiskIds.has(id)) {
+      // Double-check live transcript on disk in case recentDirCache is momentarily stale
+      if (appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) {
+        allDiskIds.add(id);
+        if (s.deletedAt) {
+          delete s.deletedAt;
+          s.mtime = 0;
+          s.size = 0;
+          changed = true;
+        }
+        continue;
+      }
+      if (!s.deletedAt || s.lastUser || s.firstSnippet) {
+        s.deletedAt = s.deletedAt || nowMs;
+        s.lastUser = '';
+        s.firstSnippet = '';
+        changed = true;
+      }
+    } else if (s.deletedAt) {
+      // Zero mtime/size on revival so subsequent stale checks re-index prompt snippets even if stat matches
+      delete s.deletedAt;
+      s.mtime = 0;
+      s.size = 0;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 export function triggerInsightsBackfill(
@@ -899,20 +1058,25 @@ export function triggerInsightsBackfill(
       return;
     }
   }
-  const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
+  const allDiscovered = listRecentConversations(appDataDirs, 0);
+  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
+  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
+
+  const deletedChanged = reconcileDeletedSessions(appDataDirs, allDiskIds);
 
   const stale = discovered.filter((d) => {
     if (skipIds?.has(d.id)) return false;
     if (force) return true;
     if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
     const hit = indexMap.get(d.id);
-    return !hit || hit.mtime !== d.mtime || hit.size !== d.size;
+    return !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
   });
 
   if (stale.length === 0) {
     backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
     backfillState.lastUpdated = Date.now();
+    if (deletedChanged) saveDiskCache();
     return;
   }
 
@@ -1013,7 +1177,9 @@ export function buildInsightsSnapshot(
     invalidateConversationDirCache();
     failedIndexMap.clear();
   }
-  const discovered = listRecentConversations(appDataDirs, MAX_CORPUS_SESSIONS);
+  const allDiscovered = listRecentConversations(appDataDirs, 0);
+  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
+  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
 
   // Synchronously index only up to 4 newest stale sessions so first render stays snappy;
@@ -1024,7 +1190,7 @@ export function buildInsightsSnapshot(
   for (const item of discovered) {
     if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
     const hit = indexMap.get(item.id);
-    if (force || !hit || hit.mtime !== item.mtime || hit.size !== item.size) {
+    if (force || !hit || Boolean(hit.deletedAt) || hit.mtime !== item.mtime || hit.size !== item.size) {
       if (quickIndexed < 4) {
         try {
           const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
@@ -1038,7 +1204,11 @@ export function buildInsightsSnapshot(
       }
     }
   }
-  if (quickSucceeded > 0) saveDiskCache();
+  let cacheDirty = quickSucceeded > 0;
+  const hasReadableBrain = areBrainsReadable(appDataDirs);
+  if (reconcileDeletedSessions(appDataDirs, allDiskIds, now.getTime())) {
+    cacheDirty = true;
+  }
   triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
 
   const preset: InsightsPreset = opts.preset || '7d';
@@ -1046,11 +1216,9 @@ export function buildInsightsSnapshot(
   const convMetaMap = getAllCachedConvMeta();
   const skillCatalog = getLocalSkillCatalog();
 
-  const discoveredIds = new Set(discovered.map((d) => d.id));
   const inRange: IndexedSessionSummary[] = [];
 
-  for (const [id, s] of indexMap.entries()) {
-    if (!discoveredIds.has(id)) continue;
+  for (const s of indexMap.values()) {
     const days = Object.keys(s.daily);
     const hasOverlap = !sliceByDay
       ? true
@@ -1062,10 +1230,10 @@ export function buildInsightsSnapshot(
 
   // Pre-register workspace roots for every indexed session so siblings sharing a projectId resolve cleanly
   for (const [id, s] of indexMap.entries()) {
-    if (!discoveredIds.has(id)) continue;
     const meta = convMetaMap.get(id);
-    if (meta?.projectId && s.workspaceRoot) {
-      registerProjectName(meta.projectId, s.workspaceRoot, false);
+    const pid = meta?.projectId || s.projectId;
+    if (pid && s.workspaceRoot) {
+      registerProjectName(pid, s.workspaceRoot, false);
     }
   }
 
@@ -1073,7 +1241,6 @@ export function buildInsightsSnapshot(
   const dayAgg = new Map<string, { billedTokens: number; turns: number; sessions: Set<string>; toolCalls: number }>();
   const hourAgg = new Map<string, { billedTokens: number; turns: number; sessions: Set<string>; toolCalls: number }>();
   for (const [id, s] of indexMap.entries()) {
-    if (!discoveredIds.has(id)) continue;
     for (const [day, d] of Object.entries(s.daily)) {
       let bucket = dayAgg.get(day);
       if (!bucket) {
@@ -1278,6 +1445,7 @@ export function buildInsightsSnapshot(
   let compactions = 0;
   let activeSessions = 0;
   let archivedSessions = 0;
+  let deletedSessions = 0;
 
   const sliceTotals: Record<BilledCategory, number> = {
     system: 0,
@@ -1320,14 +1488,31 @@ export function buildInsightsSnapshot(
   };
 
   for (const s of inRange) {
-    const meta = convMetaMap.get(s.id);
-    const running = meta?.runState === 'RUN_STATE_RUNNING';
-    const archived = meta?.archived === true;
-    const proj = resolveProjectDisplay(meta?.projectId, s.workspaceRoot);
+    const isDeleted = Boolean(s.deletedAt) || (hasReadableBrain && !allDiskIds.has(s.id));
+    const meta = isDeleted ? undefined : convMetaMap.get(s.id);
+    const running = !isDeleted && meta?.runState === 'RUN_STATE_RUNNING';
+    const archived = !isDeleted && meta?.archived === true;
+    const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.workspaceRoot);
+    const proj =
+      rawProj.id !== '__unlinked__'
+        ? rawProj
+        : s.projectName
+          ? { id: s.projectId || s.projectPath || s.projectName, name: s.projectName, path: s.projectPath }
+          : rawProj;
     const project = proj.name;
     const title = meta?.title || s.firstSnippet.slice(0, 80) || s.id.slice(0, 8);
 
-    if (archived) archivedSessions++;
+    if (!isDeleted && rawProj.id !== '__unlinked__') {
+      if (s.projectName !== rawProj.name || (rawProj.path && s.projectPath !== rawProj.path) || (meta?.projectId && s.projectId !== meta.projectId)) {
+        s.projectName = rawProj.name;
+        if (rawProj.path) s.projectPath = rawProj.path;
+        if (meta?.projectId) s.projectId = meta.projectId;
+        cacheDirty = true;
+      }
+    }
+
+    if (isDeleted) deletedSessions++;
+    else if (archived) archivedSessions++;
     else activeSessions++;
 
     let sessBilled = 0;
@@ -1444,6 +1629,15 @@ export function buildInsightsSnapshot(
       }
     }
 
+    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
+    pEntry.count += 1;
+    pEntry.sessions += 1;
+    pEntry.tokens += sessBilled;
+    if (!pEntry.path && proj.path) pEntry.path = proj.path;
+    projMap.set(project, pEntry);
+
+    if (isDeleted) continue;
+
     for (const key of RING_ORDER) {
       const sliceVal = sessSlices[key] || 0;
       if (sliceVal > 0) {
@@ -1452,13 +1646,6 @@ export function buildInsightsSnapshot(
         catSessionsMap.set(key, list);
       }
     }
-
-    const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
-    pEntry.count += 1;
-    pEntry.sessions += 1;
-    pEntry.tokens += sessBilled;
-    if (!pEntry.path && proj.path) pEntry.path = proj.path;
-    projMap.set(project, pEntry);
 
     sessions.push({
       id: s.id,
@@ -1556,6 +1743,8 @@ export function buildInsightsSnapshot(
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
   }
 
+  if (cacheDirty) saveDiskCache();
+
   const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
   backfillState.indexed = indexedCount;
 
@@ -1568,9 +1757,10 @@ export function buildInsightsSnapshot(
       lastUpdated: backfillState.lastUpdated,
     },
     kpis: {
-      sessions: sessions.length,
+      sessions: activeSessions + archivedSessions + deletedSessions,
       activeSessions,
       archivedSessions,
+      deletedSessions,
       billedTokens,
       inputTokens: totalInput,
       cacheReadTokens: totalCacheRead,

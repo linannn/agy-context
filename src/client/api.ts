@@ -6,6 +6,7 @@ import type {
   RuleDetailResponse,
   SessionSnapshot,
   StepDetailResponse,
+  UsageSnapshot,
 } from '../shared/types.ts';
 
 declare global {
@@ -136,4 +137,8 @@ export function fetchInsights(
   if (opts.conversationId) q.set('conversationId', opts.conversationId);
   if (opts.refresh) q.set('refresh', '1');
   return apiGet<InsightsSnapshot>(`/api/insights?${q.toString()}`, signal);
+}
+
+export function fetchUsage(refresh = false, signal?: AbortSignal): Promise<UsageSnapshot> {
+  return apiGet<UsageSnapshot>(refresh ? '/api/usage?refresh=1' : '/api/usage', signal);
 }

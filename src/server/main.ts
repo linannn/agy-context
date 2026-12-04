@@ -22,7 +22,8 @@ import {
   refreshConversationList,
 } from './conversationService.ts';
 import { buildFleetSnapshot } from './fleet.ts';
-import { buildInsightsSnapshot, triggerInsightsBackfill } from './insights.ts';
+import { buildInsightsSnapshot, syncSessionIntoInsights, triggerInsightsBackfill } from './insights.ts';
+import { getUsageSnapshot, warmUsageCache } from './usage.ts';
 import {
   analyzeConversation,
   invalidateConversationDirCache,
@@ -220,6 +221,15 @@ app.api(
       };
     }
 
+    const transcriptMeta = resolveTranscriptPath(appData, conv);
+    if (transcriptMeta) {
+      try {
+        syncSessionIntoInsights(appData, conv, snap, transcriptMeta.stat.mtime, transcriptMeta.stat.size);
+      } catch {
+        // never block /api/session on insights ledger sync
+      }
+    }
+
     let parentConversationId = meta?.parentConversationId || '';
     let parentTitle = '';
     let subagentRole = '';
@@ -400,6 +410,15 @@ app.api(
   'GET',
 );
 
+app.api(
+  '/api/usage',
+  async (data: Record<string, unknown>) => {
+    const force = data.refresh === '1' || data.refresh === 'true';
+    return getUsageSnapshot(force);
+  },
+  'GET',
+);
+
 const bootDirs = findAppDataDirs();
 console.log(`[context_panel] starting; appDataDirs=${bootDirs.join(', ') || '(none)'}`);
 refreshConversationList();
@@ -416,4 +435,29 @@ const insightsWarmup = setTimeout(() => {
   }
 }, 1500);
 insightsWarmup.unref?.();
+const usageWarmup = setTimeout(() => {
+  try {
+    warmUsageCache();
+  } catch {
+    // ignore usage warmup error
+  }
+}, 2500);
+usageWarmup.unref?.();
+// Low-frequency background ledger scan (every 2m) captures active sessions even when the panel is closed
+const insightsPeriodic = setInterval(() => {
+  try {
+    const dirs = findAppDataDirs();
+    invalidateConversationDirCache();
+    void ensureConversationList(false).finally(() => {
+      try {
+        triggerInsightsBackfill(dirs, false);
+      } catch {
+        // ignore periodic scan error
+      }
+    });
+  } catch {
+    // ignore periodic scan error
+  }
+}, 120_000);
+insightsPeriodic.unref?.();
 app.run();

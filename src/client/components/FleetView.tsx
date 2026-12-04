@@ -11,9 +11,7 @@ import {
 } from './FleetNetworkGraph.tsx';
 import { Card, IconList, IconNetwork } from './Primitives.tsx';
 
-const INACTIVE_FOLD_MS = 2 * 60 * 60 * 1000; // 2 hours
-const FOLD_MIN_TOTAL_SUBS = 4; // Only fold when total non-root subagents > 3
-const KEEP_MIN_VISIBLE_SUBS = 2; // Always keep at least the 2 most recently active subagents visible
+const MAX_VISIBLE_FINISHED_SUBS = 2; // Default visible cap for non-running subagents
 const MIN_FOLD_GROUP = 2; // Collapse into a summary node only when >= 2 agents fold
 
 const TASK_STATUS_LABEL: Record<'in_progress' | 'pending' | 'done' | 'failed', string> = {
@@ -51,26 +49,16 @@ export function FleetView(props: {
   const t = useMemo(() => makeT(locale), [locale]);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [showInactive, setShowInactive] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     setSelectedAgentId(null);
-    setShowInactive(false);
+    setShowAllHistory(false);
     setExpandedTaskId(null);
     setExpandedEventId(null);
   }, [fleet?.rootId, fleet?.currentId]);
-
-  useEffect(() => {
-    setNowMs(Date.now());
-  }, [fleet]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   const agents = fleet?.agents || [];
   const events = fleet?.events || [];
@@ -89,31 +77,21 @@ export function FleetView(props: {
     [agents],
   );
 
-  // Identify stale (>2h inactive) one-off subagents and fold when total subagents > 3
+  // Keep root, running, self, selected node, and at most the 2 most recent non-running subagents by default
   const foldState = useMemo(() => {
-    const staleIds = new Set<string>();
-    const isStale = (a: FleetAgent): boolean => {
-      const ts = activityTsOf(a);
-      return !a.isRoot && !a.isSelf && a.status !== 'running' && ts > 0 && nowMs - ts > INACTIVE_FOLD_MS;
-    };
-    for (const a of agents) {
-      if (isStale(a)) staleIds.add(a.id);
-    }
-
     const computeVisible = (protectSelectedId: string | null): { visible: FleetAgent[]; hidden: FleetAgent[] } => {
-      const nonRoot = agents.filter((a) => !a.isRoot);
-      if (nonRoot.length < FOLD_MIN_TOTAL_SUBS) {
-        return { visible: agents, hidden: [] };
-      }
       const protectedIds = new Set<string>();
-      const sortedSubs = [...nonRoot].sort(compareAgents);
-      for (const recentSub of sortedSubs.slice(0, KEEP_MIN_VISIBLE_SUBS)) {
-        protectedIds.add(recentSub.id);
-      }
+      const nonRunningSubs: FleetAgent[] = [];
       for (const a of agents) {
-        if (a.isRoot || a.isSelf || a.status === 'running' || !staleIds.has(a.id) || a.id === protectSelectedId) {
+        if (a.isRoot || a.isSelf || a.status === 'running' || a.id === protectSelectedId) {
           protectedIds.add(a.id);
+        } else {
+          nonRunningSubs.push(a);
         }
+      }
+      const sortedRest = [...nonRunningSubs].sort(compareAgents);
+      for (const recentSub of sortedRest.slice(0, MAX_VISIBLE_FINISHED_SUBS)) {
+        protectedIds.add(recentSub.id);
       }
       // Protect ancestors of every visible node so the tree never disconnects
       for (const id of [...protectedIds]) {
@@ -132,19 +110,26 @@ export function FleetView(props: {
 
     const currentSplit = computeVisible(selectedAgentId);
     const collapseSplit = computeVisible(null);
-    const shouldFold = !showInactive && currentSplit.hidden.length >= MIN_FOLD_GROUP;
-    const canCollapse = showInactive && collapseSplit.hidden.length >= MIN_FOLD_GROUP;
+    const shouldFold = !showAllHistory && currentSplit.hidden.length >= MIN_FOLD_GROUP;
+    const canCollapse = showAllHistory && collapseSplit.hidden.length >= MIN_FOLD_GROUP;
     const collapsibleIds = new Set(collapseSplit.hidden.map((a) => a.id));
+    const dimmedIds = collapseSplit.hidden.length >= MIN_FOLD_GROUP ? collapsibleIds : new Set<string>();
+    const foldedCandidates = shouldFold ? currentSplit.hidden : collapseSplit.hidden;
+    const allFoldedEnded =
+      foldedCandidates.length > 0 &&
+      foldedCandidates.every((a) => a.status === 'done' || a.status === 'failed' || a.status === 'killed');
+    const foldedLabel = allFoldedEnded ? '已结束' : '历史';
 
     if (!shouldFold) {
       return {
-        staleIds,
+        dimmedIds,
         collapsibleIds,
         hiddenIds: new Set<string>(),
         visibleAgents: agents,
         foldedGroup: null as FoldedGroupInfo | null,
         hiddenCount: 0,
         collapsibleCount: canCollapse ? collapseSplit.hidden.length : 0,
+        foldedLabel,
       };
     }
 
@@ -167,19 +152,22 @@ export function FleetView(props: {
           count: currentSplit.hidden.length,
           latestTs: Math.max(...currentSplit.hidden.map(activityTsOf)),
           totalBilled: currentSplit.hidden.reduce((sum, a) => sum + (a.totalBilledTokens || 0), 0),
+          label: foldedLabel,
+          allEnded: allFoldedEnded,
         }
       : null;
 
     return {
-      staleIds,
+      dimmedIds,
       collapsibleIds,
       hiddenIds,
       visibleAgents: currentSplit.visible,
       foldedGroup,
       hiddenCount: currentSplit.hidden.length,
       collapsibleCount: 0,
+      foldedLabel,
     };
-  }, [agents, agentById, selectedAgentId, showInactive, nowMs, fleet?.rootId]);
+  }, [agents, agentById, selectedAgentId, showAllHistory, fleet?.rootId]);
 
   // Direct linkage: Root shows delegated tasks (linked with folded inactive subagents); clicking a subagent filters to it
   const { visibleTasks, foldedTasksCount } = useMemo(() => {
@@ -314,15 +302,16 @@ export function FleetView(props: {
         totalAgentCount={agents.length}
         visibleAgents={foldState.visibleAgents}
         foldedGroup={foldState.foldedGroup}
-        staleIds={foldState.staleIds}
+        dimmedIds={foldState.dimmedIds}
         hiddenCount={foldState.hiddenCount}
         collapsibleCount={foldState.collapsibleCount}
+        foldedLabel={foldState.foldedLabel}
         activeAgent={activeAgent}
         locale={locale}
         onSelectAgent={setSelectedAgentId}
-        onExpandInactive={() => setShowInactive(true)}
-        onCollapseInactive={() => {
-          setShowInactive(false);
+        onExpandHistory={() => setShowAllHistory(true)}
+        onCollapseHistory={() => {
+          setShowAllHistory(false);
           if (selectedAgentId && foldState.collapsibleIds.has(selectedAgentId)) {
             setSelectedAgentId(null);
           }
@@ -426,9 +415,9 @@ export function FleetView(props: {
               <button
                 type="button"
                 className="lc-fleet-fold-bar"
-                onClick={() => setShowInactive(true)}
+                onClick={() => setShowAllHistory(true)}
               >
-                <span>已随网络图折叠 {foldedTasksCount} 项不活跃子代理任务</span>
+                <span>已随网络图折叠 {foldedTasksCount} 项{foldState.foldedLabel}子代理任务</span>
                 <span className="lc-fleet-fold-cta">展开全部 ▾</span>
               </button>
             ) : null}
@@ -553,9 +542,9 @@ export function FleetView(props: {
               type="button"
               className="lc-fleet-fold-bar"
               style={{ marginTop: timelineEvents.length > 0 ? 8 : 0 }}
-              onClick={() => setShowInactive(true)}
+              onClick={() => setShowAllHistory(true)}
             >
-              <span>已随网络图折叠 {foldedEventsCount} 条不活跃子代理交互</span>
+              <span>已随网络图折叠 {foldedEventsCount} 条{foldState.foldedLabel}子代理交互</span>
               <span className="lc-fleet-fold-cta">展开全部 ▾</span>
             </button>
           ) : null}
