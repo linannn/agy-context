@@ -46,6 +46,13 @@ var CACHE_SURVIVAL_BUCKETS = [
   { key: ">60m", label: ">60m", minMin: 60, maxMin: null }
 ];
 var CACHE_SURVIVAL_BUCKET_KEY_SET = new Set(CACHE_SURVIVAL_BUCKETS.map((b) => b.key));
+function inferCacheSurvivalFamily(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("claude")) return "claude";
+  if (m.includes("gpt") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) return "gpt";
+  return "other";
+}
 
 // src/server/cacheGuardConfig.ts
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -901,64 +908,64 @@ function buildColdBlockMessage(opts) {
     if (isVeryHigh) {
       return [
         `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE\u7528\u4EA4\u63A5\u7A3F\u5F00\u65B0\u4F1A\u8BDD\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
-        "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF0C\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\u3002",
+        "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF1A\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\uFF0C\u76F4\u63A5\u7EE7\u7EED\u4F1A\u5168\u91CF\u91CD\u8BFB\u4E0A\u4E0B\u6587\u3002",
         "",
         "[\u63A8\u8350] \u5F00\u65B0\u4F1A\u8BDD\u76F4\u63A5\u590D\u5236\uFF1A",
         copyPrompt,
         "",
         "\u5176\u4ED6\u64CD\u4F5C\uFF1A",
         `- \u7EE7\u7EED\u5F53\u524D\u4F1A\u8BDD\uFF1A${passMin} \u5206\u949F\u5185\u91CD\u53D1\u672C\u6D88\u606F\u5373\u53EF`,
-        "- \u4EFB\u52A1\u5DF2\u7ED3\u675F\uFF1A\u76F4\u63A5\u5F00\u7A7A\u767D\u65B0\u4F1A\u8BDD"
+        "- \u4EFB\u52A1\u5DF2\u7ED3\u675F\uFF1A\u76F4\u63A5\u65B0\u5F00\u7A7A\u767D\u4F1A\u8BDD"
       ].join("\n");
     }
     return [
-      `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE\u91CD\u53D1\u7EE7\u7EED\uFF0C\u6216\u7528\u4EA4\u63A5\u7A3F\u5F00\u65B0\u4F1A\u8BDD\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
-      "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF0C\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\u3002",
+      `${CACHE_GUARD_PREFIX} \u7A7A\u95F2\u5DF2\u4E45\uFF0C\u8BF7\u786E\u8BA4\u7EE7\u7EED\u6216\u7528\u4EA4\u63A5\u7A3F\u5F00\u65B0\u4F1A\u8BDD\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
+      "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF1A\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\uFF0C\u76F4\u63A5\u7EE7\u7EED\u4F1A\u5168\u91CF\u91CD\u8BFB\u4E0A\u4E0B\u6587\u3002",
       "",
       `- [\u63A8\u8350] \u7EE7\u7EED\u5F53\u524D\u4F1A\u8BDD\uFF1A${passMin} \u5206\u949F\u5185\u91CD\u53D1\u672C\u6D88\u606F\u5373\u53EF`,
-      "- \u4EFB\u52A1\u5DF2\u7ED3\u675F\uFF1A\u76F4\u63A5\u5F00\u7A7A\u767D\u65B0\u4F1A\u8BDD",
+      "- \u4EFB\u52A1\u5DF2\u7ED3\u675F\uFF1A\u76F4\u63A5\u65B0\u5F00\u7A7A\u767D\u4F1A\u8BDD",
       "- \u5F00\u65B0\u4F1A\u8BDD\u4EA4\u63A5\uFF0C\u76F4\u63A5\u590D\u5236\uFF1A",
       copyPrompt
     ].join("\n");
   }
   if (isVeryHigh) {
     return [
-      `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE\u5F00\u65B0\u4F1A\u8BDD\u6216\u5148 /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
-      "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF0C\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\u3002",
+      `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE\u65B0\u5F00\u4F1A\u8BDD\u6216\u5148 /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
+      "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF1A\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\uFF0C\u76F4\u63A5\u7EE7\u7EED\u4F1A\u5168\u91CF\u91CD\u8BFB\u4E0A\u4E0B\u6587\u3002",
       "",
-      "- [\u63A8\u8350] \u4EFB\u52A1\u5DF2\u7ED3\u675F\u76F4\u63A5\u5F00\u7A7A\u767D\u65B0\u4F1A\u8BDD\uFF1B\u9700\u4FDD\u7559\u80CC\u666F\u957F\u7EED\u804A\u5148\u6267\u884C /compact",
+      "- [\u63A8\u8350] \u4EFB\u52A1\u5DF2\u7ED3\u675F\u76F4\u63A5\u65B0\u5F00\u7A7A\u767D\u4F1A\u8BDD\uFF1B\u4ECD\u9700\u4FDD\u7559\u80CC\u666F\u7EE7\u7EED\uFF0C\u53EF\u5148\u6267\u884C /compact",
       `- \u7EE7\u7EED\u5F53\u524D\u4F1A\u8BDD\uFF1A${passMin} \u5206\u949F\u5185\u91CD\u53D1\u672C\u6D88\u606F\u5373\u53EF`
     ].join("\n");
   }
   return [
-    `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE\u91CD\u53D1\u7EE7\u7EED\uFF0C\u6216\u5F00\u65B0\u4F1A\u8BDD\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
-    "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF0C\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\u3002",
+    `${CACHE_GUARD_PREFIX} \u7A7A\u95F2\u5DF2\u4E45\uFF0C\u8BF7\u786E\u8BA4\u7EE7\u7EED\u6216\u65B0\u5F00\u4F1A\u8BDD\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u7A7A\u95F2 ${idleText}\uFF09`,
+    "\u5DF2\u62E6\u622A\u672A\u53D1\u9001\uFF1A\u7F13\u5B58\u53EF\u80FD\u5DF2\u5931\u6548\uFF0C\u76F4\u63A5\u7EE7\u7EED\u4F1A\u5168\u91CF\u91CD\u8BFB\u4E0A\u4E0B\u6587\u3002",
     "",
     `- [\u63A8\u8350] \u7EE7\u7EED\u5F53\u524D\u4F1A\u8BDD\uFF1A${passMin} \u5206\u949F\u5185\u91CD\u53D1\u672C\u6D88\u606F\u5373\u53EF`,
-    "- \u4EFB\u52A1\u5DF2\u7ED3\u675F\uFF1A\u76F4\u63A5\u5F00\u7A7A\u767D\u65B0\u4F1A\u8BDD",
-    "- \u9700\u538B\u7F29\u540E\u7EED\u804A\uFF1A\u5148\u6267\u884C /compact"
+    "- \u4EFB\u52A1\u5DF2\u7ED3\u675F\uFF1A\u76F4\u63A5\u65B0\u5F00\u7A7A\u767D\u4F1A\u8BDD",
+    "- \u5148\u538B\u7F29\u518D\u7EE7\u7EED\uFF1A\u6267\u884C /compact"
   ].join("\n");
 }
 function buildSoftReminderText(opts) {
   const { triggeredHot, currentMediaCount, triggeredPriorMedia, ctxTokens, budgetTokens, mediaCtxThreshold } = opts;
   const ctxUsage = formatCtxUsage(ctxTokens, budgetTokens);
   if (triggeredHot && currentMediaCount > 0) {
-    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u542B ${currentMediaCount} \u5F20\u56FE\u6613\u5931\u7F13\u5B58\uFF09`;
+    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4`;
   }
   if (triggeredHot && triggeredPriorMedia) {
-    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u542B\u5386\u53F2\u56FE\u7247\u6613\u5931\u7F13\u5B58\uFF09`;
+    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u5386\u53F2\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4`;
   }
   if (triggeredHot) {
-    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u4EFB\u52A1\u6536\u5C3E\u6216\u6682\u4E0D\u7528\u53EF\u843D\u6587\u6863\u6216\u65B0\u5F00\u4F1A\u8BDD\uFF09`;
+    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF09\uFF1B\u5982\u4EFB\u52A1\u5DF2\u6536\u5C3E\uFF0C\u53EF\u76F4\u63A5\u65B0\u5F00\u4F1A\u8BDD`;
   }
   if (currentMediaCount > 0) {
     if (ctxTokens >= mediaCtxThreshold) {
-      return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u542B ${currentMediaCount} \u5F20\u56FE\u6613\u5931\u7F13\u5B58\uFF09`;
+      return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4\uFF08\u672C\u8F6E ${currentMediaCount} \u5F20\uFF0C\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF09`;
     }
-    return `${CACHE_GUARD_PREFIX} \u542B ${currentMediaCount} \u5F20\u56FE\u6613\u5931\u7F13\u5B58\uFF08\u5F53\u524D ${ctxUsage}\uFF09\uFF0C\u540E\u7EED\u8D70\u9AD8\u5EFA\u8BAE /compact`;
+    return `${CACHE_GUARD_PREFIX} \u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4\uFF0C\u56FE\u7247\u7528\u5B8C\u5EFA\u8BAE /compact\uFF08\u672C\u8F6E ${currentMediaCount} \u5F20\uFF0C\u5F53\u524D ${ctxUsage}\uFF09`;
   }
   if (triggeredPriorMedia) {
-    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF0C\u542B\u5386\u53F2\u56FE\u7247\u6613\u5931\u7F13\u5B58\uFF09`;
+    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u5386\u53F2\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4\uFF08\u4E0A\u4E0B\u6587 ${ctxUsage}\uFF09`;
   }
   return "";
 }
@@ -1018,12 +1025,13 @@ async function evaluatePostInvocation(payload, deps = {}) {
     stateDirty = true;
     triggeredHot = true;
   }
+  const isGeminiModel = inferCacheSurvivalFamily(model) === "gemini";
   if (tail.currentUserMediaCount > 0) {
     if (state.mediaEpoch !== tail.epochId) {
       state.mediaEpoch = tail.epochId;
       stateDirty = true;
     }
-    if (state.imageNotifiedUserStep !== tail.currentUserStepIndex) {
+    if (isGeminiModel && state.imageNotifiedUserStep !== tail.currentUserStepIndex) {
       state.imageNotifiedUserStep = tail.currentUserStepIndex;
       currentMediaCount = tail.currentUserMediaCount;
       stateDirty = true;
@@ -1031,7 +1039,7 @@ async function evaluatePostInvocation(payload, deps = {}) {
         state.mediaCtxNotifiedEpoch = tail.epochId;
       }
     }
-  } else {
+  } else if (isGeminiModel) {
     const hadPriorMedia = tail.priorMediaInWindow || state.mediaEpoch === tail.epochId;
     if (hadPriorMedia && tail.currentCtxTokens >= effectiveMediaThreshold && state.mediaCtxNotifiedEpoch !== tail.epochId) {
       state.mediaCtxNotifiedEpoch = tail.epochId;

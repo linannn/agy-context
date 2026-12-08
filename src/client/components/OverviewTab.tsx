@@ -196,7 +196,7 @@ export function OverviewTab(props: {
           tone: 'cold' as const,
           label: `缓存已冷 ${idleLabel}`,
           tipHead: `缓存可能已失效（空闲 ${idleLabel} / 拦截线 ${thresholdMin}m）`,
-          tipBody: `当前上下文 ${fmtCompact(used)} ≥ ${coldMinLabel}，下次发送将先暂缓并生成交接稿`,
+          tipBody: `当前上下文 ${fmtCompact(used)} ≥ ${coldMinLabel}，下次发送将先暂缓并提示开新会话`,
           tipFoot: '点击前往「洞察」调整拦截线或查看统计 →',
         };
       }
@@ -204,7 +204,7 @@ export function OverviewTab(props: {
         tone: 'idle' as const,
         label: `低占用 · 空闲 ${idleLabel}`,
         tipHead: `空闲已超拦截线（${idleLabel} / ${thresholdMin}m）`,
-        tipBody: `当前上下文 ${fmtCompact(used)} < ${coldMinLabel}，冷读代价低，可直接续聊不拦截`,
+        tipBody: `当前上下文 ${fmtCompact(used)} < ${coldMinLabel}，重读开销低，可直接继续不拦截`,
         tipFoot: '点击前往「洞察」查看各时长有效存活 →',
       };
     }

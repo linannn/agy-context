@@ -10,6 +10,7 @@ import {
   isSlashCommand,
   loadCacheGuardConfig,
 } from './config.ts';
+import { inferCacheSurvivalFamily } from '../shared/cacheSurvival.ts';
 import { defaultCompactionThreshold } from '../shared/categories.ts';
 import { inferContextWindow } from '../server/transcriptIO.ts';
 import { buildAndWriteHandoff, type HandoffBuildResult } from './handoff.ts';
@@ -85,22 +86,22 @@ function buildColdBlockMessage(opts: {
     if (isVeryHigh) {
       return [
         `${CACHE_GUARD_PREFIX} 建议用交接稿开新会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-        '已拦截未发送，缓存可能已失效。',
+        '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
         '',
         '[推荐] 开新会话直接复制：',
         copyPrompt,
         '',
         '其他操作：',
         `- 继续当前会话：${passMin} 分钟内重发本消息即可`,
-        '- 任务已结束：直接开空白新会话',
+        '- 任务已结束：直接新开空白会话',
       ].join('\n');
     }
     return [
-      `${CACHE_GUARD_PREFIX} 建议重发继续，或用交接稿开新会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-      '已拦截未发送，缓存可能已失效。',
+      `${CACHE_GUARD_PREFIX} 空闲已久，请确认继续或用交接稿开新会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
+      '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
       '',
       `- [推荐] 继续当前会话：${passMin} 分钟内重发本消息即可`,
-      '- 任务已结束：直接开空白新会话',
+      '- 任务已结束：直接新开空白会话',
       '- 开新会话交接，直接复制：',
       copyPrompt,
     ].join('\n');
@@ -108,21 +109,21 @@ function buildColdBlockMessage(opts: {
 
   if (isVeryHigh) {
     return [
-      `${CACHE_GUARD_PREFIX} 建议开新会话或先 /compact（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-      '已拦截未发送，缓存可能已失效。',
+      `${CACHE_GUARD_PREFIX} 建议新开会话或先 /compact（上下文 ${ctxUsage}，空闲 ${idleText}）`,
+      '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
       '',
-      '- [推荐] 任务已结束直接开空白新会话；需保留背景长续聊先执行 /compact',
+      '- [推荐] 任务已结束直接新开空白会话；仍需保留背景继续，可先执行 /compact',
       `- 继续当前会话：${passMin} 分钟内重发本消息即可`,
     ].join('\n');
   }
 
   return [
-    `${CACHE_GUARD_PREFIX} 建议重发继续，或开新会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-    '已拦截未发送，缓存可能已失效。',
+    `${CACHE_GUARD_PREFIX} 空闲已久，请确认继续或新开会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
+    '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
     '',
     `- [推荐] 继续当前会话：${passMin} 分钟内重发本消息即可`,
-    '- 任务已结束：直接开空白新会话',
-    '- 需压缩后续聊：先执行 /compact',
+    '- 任务已结束：直接新开空白会话',
+    '- 先压缩再继续：执行 /compact',
   ].join('\n');
 }
 
@@ -138,22 +139,22 @@ function buildSoftReminderText(opts: {
   const ctxUsage = formatCtxUsage(ctxTokens, budgetTokens);
 
   if (triggeredHot && currentMediaCount > 0) {
-    return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文 ${ctxUsage}，含 ${currentMediaCount} 张图易失缓存）`;
+    return `${CACHE_GUARD_PREFIX} 建议 /compact：上下文已达 ${ctxUsage}，且含图会大幅缩减 Gemini 缓存保存时间`;
   }
   if (triggeredHot && triggeredPriorMedia) {
-    return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文 ${ctxUsage}，含历史图片易失缓存）`;
+    return `${CACHE_GUARD_PREFIX} 建议 /compact：上下文已达 ${ctxUsage}，且历史含图会大幅缩减 Gemini 缓存保存时间`;
   }
   if (triggeredHot) {
-    return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文 ${ctxUsage}，任务收尾或暂不用可落文档或新开会话）`;
+    return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文已达 ${ctxUsage}）；如任务已收尾，可直接新开会话`;
   }
   if (currentMediaCount > 0) {
     if (ctxTokens >= mediaCtxThreshold) {
-      return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文 ${ctxUsage}，含 ${currentMediaCount} 张图易失缓存）`;
+      return `${CACHE_GUARD_PREFIX} 建议 /compact：含图会大幅缩减 Gemini 缓存保存时间（本轮 ${currentMediaCount} 张，上下文 ${ctxUsage}）`;
     }
-    return `${CACHE_GUARD_PREFIX} 含 ${currentMediaCount} 张图易失缓存（当前 ${ctxUsage}），后续走高建议 /compact`;
+    return `${CACHE_GUARD_PREFIX} 含图会大幅缩减 Gemini 缓存保存时间，图片用完建议 /compact（本轮 ${currentMediaCount} 张，当前 ${ctxUsage}）`;
   }
   if (triggeredPriorMedia) {
-    return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文 ${ctxUsage}，含历史图片易失缓存）`;
+    return `${CACHE_GUARD_PREFIX} 建议 /compact：历史含图会大幅缩减 Gemini 缓存保存时间（上下文 ${ctxUsage}）`;
   }
   return '';
 }
@@ -235,13 +236,15 @@ export async function evaluatePostInvocation(
     triggeredHot = true;
   }
 
-  // Scenario 3: Image upload lightweight reminder (deduplicated per user step)
+  const isGeminiModel = inferCacheSurvivalFamily(model) === 'gemini';
+
+  // Scenario 3: Image upload lightweight reminder (Gemini only: images sharply shorten KV cache TTL)
   if (tail.currentUserMediaCount > 0) {
     if (state.mediaEpoch !== tail.epochId) {
       state.mediaEpoch = tail.epochId;
       stateDirty = true;
     }
-    if (state.imageNotifiedUserStep !== tail.currentUserStepIndex) {
+    if (isGeminiModel && state.imageNotifiedUserStep !== tail.currentUserStepIndex) {
       state.imageNotifiedUserStep = tail.currentUserStepIndex;
       currentMediaCount = tail.currentUserMediaCount;
       stateDirty = true;
@@ -249,7 +252,7 @@ export async function evaluatePostInvocation(
         state.mediaCtxNotifiedEpoch = tail.epochId;
       }
     }
-  } else {
+  } else if (isGeminiModel) {
     const hadPriorMedia = tail.priorMediaInWindow || state.mediaEpoch === tail.epochId;
     if (
       hadPriorMedia &&

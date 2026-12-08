@@ -375,7 +375,8 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
     assert.equal(fetchCalled, 0, 'must not probe localhost when claude-mem settings.json does not exist');
     assert.equal(midRes.terminationBehavior, 'terminate');
     const midMsg = midRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
-    assert.ok(midMsg.startsWith('[Cache Guard] 建议重发继续，或开新会话（上下文 180K/500K · 36%，空闲 45 分钟）'), `got: ${midMsg}`);
+    assert.ok(midMsg.startsWith('[Cache Guard] 空闲已久，请确认继续或新开会话（上下文 180K/500K · 36%，空闲 45 分钟）'), `got: ${midMsg}`);
+    assert.ok(midMsg.includes('已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。'));
     assert.ok(midMsg.includes('- [推荐] 继续当前会话：10 分钟内重发本消息即可'));
     assert.ok(!midMsg.includes('claude-mem'), 'must not mention claude-mem when not installed');
     assert.equal(existsSync(join(handoffsDir, '55555555.md')), false, 'must not write fallback handoff file');
@@ -409,7 +410,7 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
       },
     );
     const highNoMemMsg = highNoMemRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
-    assert.ok(highNoMemMsg.startsWith('[Cache Guard] 建议开新会话或先 /compact（上下文 280K/500K · 56%，空闲 45 分钟）'), `got: ${highNoMemMsg}`);
+    assert.ok(highNoMemMsg.startsWith('[Cache Guard] 建议新开会话或先 /compact（上下文 280K/500K · 56%，空闲 45 分钟）'), `got: ${highNoMemMsg}`);
     assert.ok(highNoMemMsg.includes('[推荐]'));
     assert.equal(existsSync(join(handoffsDir, '55555556.md')), false);
   } finally {
@@ -470,7 +471,7 @@ test('Scenarios 2 & 3 (PostInvocation): skips intermediate tool loops, fires act
     const m1 = r1.injectSteps?.[0]?.errorMessage?.userMessage || '';
     assert.ok(m1.startsWith('[Cache Guard] 建议 /compact'), `expected concise action-first notice, got: ${m1}`);
     assert.ok(m1.includes('260K/500K · 52%'), `expected budget ratio in notice, got: ${m1}`);
-    assert.ok(m1.includes('落文档或新开会话'));
+    assert.ok(m1.includes('可直接新开会话'));
 
     // Same epoch still below 75% (300K / 500K = 60%) on next turn -> must NOT remind again
     makeConversationFixture(root, convId, [
@@ -510,7 +511,7 @@ test('Scenarios 2 & 3 (PostInvocation): skips intermediate tool loops, fires act
     const m3 = r3.injectSteps?.[0]?.errorMessage?.userMessage || '';
     assert.ok(m3.startsWith('[Cache Guard] 建议 /compact'));
     assert.ok(m3.includes('380K/500K · 76%'));
-    assert.ok(m3.includes('含 1 张图'));
+    assert.ok(m3.includes('大幅缩减 Gemini 缓存保存时间'));
 
     // Re-evaluating same user step does not repeat image notice
     assert.deepEqual(
@@ -596,7 +597,7 @@ test('Scenarios 2 & 3 (PostInvocation): skips intermediate tool loops, fires act
     const imgMsg = rImg1.injectSteps?.[0]?.errorMessage?.userMessage || '';
     assert.ok(imgMsg.startsWith('[Cache Guard] 建议 /compact'));
     assert.ok(imgMsg.includes('130K/500K · 26%'));
-    assert.ok(imgMsg.includes('含历史图片易失缓存'));
+    assert.ok(imgMsg.includes('历史含图会大幅缩减 Gemini 缓存保存时间'));
     // Second turn in same epoch does not repeat
     assert.deepEqual(
       await evaluatePostInvocation(
@@ -605,6 +606,56 @@ test('Scenarios 2 & 3 (PostInvocation): skips intermediate tool loops, fires act
       ),
       {},
     );
+
+    // Low-context Gemini image upload emits plain-language Gemini cache TTL reminder
+    const lowImgConv = '88888888-8888-4888-8888-888888888881';
+    const lowImgTranscript = makeConversationFixture(root, lowImgConv, [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: warmAt,
+        media: [{ mime_type: 'image/png' }, { mime_type: 'image/png' }],
+        content: '<USER_REQUEST>\nlook\n</USER_REQUEST>',
+      },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 4_000, cache_read_tokens: 60_000, output_tokens: 200, content: 'ok' },
+    ]);
+    const rLowImg = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: lowImgConv, rootConversationId: lowImgConv, transcriptPath: lowImgTranscript, lastUserInput: 'look', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    const lowImgMsg = rLowImg.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.equal(
+      lowImgMsg,
+      '[Cache Guard] 含图会大幅缩减 Gemini 缓存保存时间，图片用完建议 /compact（本轮 2 张，当前 64K/500K · 13%）',
+    );
+
+    // Non-Gemini model (Claude) uploading images must NOT fire Gemini image reminder; switching to Gemini later still catches prior image at >=120K
+    const claudeImgConv = '88888888-8888-4888-8888-888888888882';
+    const claudeImgTranscript = makeConversationFixture(root, claudeImgConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, media: [{ mime_type: 'image/png' }], content: '<USER_REQUEST>\nimg\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'claude-sonnet-4-5', input_tokens: 4_000, cache_read_tokens: 60_000, output_tokens: 200, content: 'ok' },
+    ]);
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: claudeImgConv, rootConversationId: claudeImgConv, transcriptPath: claudeImgTranscript, lastUserInput: 'img', invocationNum: 0 },
+        { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+    // Later turn switched to Gemini at 130K -> catches prior image from same epoch
+    makeConversationFixture(root, claudeImgConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, media: [{ mime_type: 'image/png' }], content: '<USER_REQUEST>\nimg\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: warmAt, model: 'claude-sonnet-4-5', input_tokens: 4_000, cache_read_tokens: 60_000, output_tokens: 200, content: 'ok' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nswitch\n</USER_REQUEST>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 125_000, output_tokens: 200, content: 'done' },
+    ]);
+    const rSwitch = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: claudeImgConv, rootConversationId: claudeImgConv, transcriptPath: claudeImgTranscript, lastUserInput: 'switch', invocationNum: 0 },
+      { now: now + 60_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.ok((rSwitch.injectSteps?.[0]?.errorMessage?.userMessage || '').includes('历史含图会大幅缩减 Gemini 缓存保存时间'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
