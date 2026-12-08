@@ -22,7 +22,7 @@ import {
   readStepDetail,
   resolveProjectDisplay,
 } from '../src/server/transcript.ts';
-import { extractUserPreview, normalizeArgs, unquote } from '../src/server/transcriptIO.ts';
+import { extractUserPreview, normalizeArgs, peekConversationIsSubagent, unquote } from '../src/server/transcriptIO.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
@@ -33,7 +33,9 @@ import {
   buildQuotaBadgeSummary,
   collectUsageBucketIds,
   effectiveSelectedQuotaIds,
+  fmtResetCountdown,
   pickUsageGroupForModel,
+  shortGroupLabel,
 } from '../src/shared/usageQuota.ts';
 import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet.ts';
 import {
@@ -1021,12 +1023,12 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v8 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
+    // Seed malformed v9 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v8.json'),
+      join(cacheDir, 'insights-cache.v9.json'),
       JSON.stringify({
-        version: 8,
+        version: 9,
         sessions: {
           bad: { id: 'bad', mtime: 1 },
           badDeletedAt: {
@@ -1075,6 +1077,18 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             daily: {},
             hourly: { '2026-12-04 12': null },
             skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+          },
+          badIsSubagent: {
+            id: 'badIsSubagent', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', isSubagent: 'yes',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           __proto__: { hacked: true },
         },
@@ -2179,10 +2193,10 @@ test('Insights v6 preserves core stats for deleted sessions while excluding them
       assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
     }
 
-    // Verify persisted v8 cache marks c1 deleted and redacts prompt text
+    // Verify persisted v9 cache marks c1 deleted and redacts prompt text
     await flushInsightsDiskCacheForTests();
-    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v8.json'), 'utf-8'));
-    assert.equal(rawCache.version, 8);
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v9.json'), 'utf-8'));
+    assert.equal(rawCache.version, 9);
     assert.ok(rawCache.sessions[c1].deletedAt > 0);
     assert.equal(rawCache.sessions[c1].lastUser, '');
     assert.equal(rawCache.sessions[c1].firstSnippet, '');
@@ -3053,7 +3067,7 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const afterRemove = await buildFleetSnapshot([root], workerId);
     assert.equal(afterRemove.source, 'none', 'removed worker must drop swarm on cache-invalidated rebuild');
 
-    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v8.json
+    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v9.json
     const cacheDir = join(root, 'cache');
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
     resetInsightsStateForTests();
@@ -3066,9 +3080,9 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const ins = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(ins.kpis.sessions >= 1);
     await flushInsightsDiskCacheForTests();
-    const v8Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v8.json'), 'utf-8'));
-    assert.equal(v8Raw.version, 8);
-    assert.ok(v8Raw.sessions[doneSubId], 'v8 cache should index live sessions freshly');
+    const v9Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v9.json'), 'utf-8'));
+    assert.equal(v9Raw.version, 9);
+    assert.ok(v9Raw.sessions[doneSubId], 'v9 cache should index live sessions freshly');
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -3409,8 +3423,9 @@ test('Cache Guard notices are excluded from session error counts and token attri
     assert.equal(cgEv?.kind, 'inject');
     assert.equal(snap.summary.lastActivityTime, Date.parse(t4));
 
-    // 2. Seed a v7 cache with one deleted session + one live stale session -> v8 should migrate ONLY deleted session and rebuild live session
+    // 2. Seed a corrupted v8 cache alongside a valid v7 cache -> v9 should fall back to v7 and migrate ONLY deleted session
     mkdirSync(cacheDir, { recursive: true });
+    writeFileSync(join(cacheDir, 'insights-cache.v8.json'), '{broken json');
     const dayKey = new Date(now).toISOString().slice(0, 10);
     writeFileSync(
       join(cacheDir, 'insights-cache.v7.json'),
@@ -3507,18 +3522,18 @@ test('Cache Guard notices are excluded from session error counts and token attri
     assert.equal(ins.cacheSurvival.byModel.length, 1);
     assert.equal(ins.cacheSurvival.byModel[0].family, 'gemini');
 
-    // Verify v8 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
+    // Verify v9 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
     await flushInsightsDiskCacheForTests();
-    const v8Path = join(cacheDir, 'insights-cache.v8.json');
-    const v8Disk = JSON.parse(readFileSync(v8Path, 'utf-8'));
-    assert.equal(v8Disk.version, 8);
-    assert.ok(v8Disk.sessions[deletedId]?.deletedAt > 0);
-    assert.ok(v8Disk.sessions[convId]?.cacheSurvival?.gemini);
+    const v9Path = join(cacheDir, 'insights-cache.v9.json');
+    const v9Disk = JSON.parse(readFileSync(v9Path, 'utf-8'));
+    assert.equal(v9Disk.version, 9);
+    assert.ok(v9Disk.sessions[deletedId]?.deletedAt > 0);
+    assert.ok(v9Disk.sessions[convId]?.cacheSurvival?.gemini);
 
     // Corrupt a cached tuple with alive + zero > total and negative value -> reload must reject & rebuild clean stats
-    v8Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
-    v8Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
-    writeFileSync(v8Path, JSON.stringify(v8Disk));
+    v9Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
+    v9Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
+    writeFileSync(v9Path, JSON.stringify(v9Disk));
     resetInsightsStateForTests();
     const rebuilt = buildInsightsSnapshot([root], { preset: 'all' });
     assert.equal(rebuilt.kpis.deletedSessions, 0, 'corrupted deleted session tuple must be rejected');
@@ -3588,4 +3603,172 @@ test('accumulateRequestBreakdown conserves totals across compaction epochs and c
   assert.equal(cum.rules + cum.systemRest, cum.breakdown.system);
   assert.ok(cum.breakdown.tool > snap.current.tool, 'cumulative view retains pre-compaction tool usage absent from active window');
   assert.ok(cum.breakdown.checkpoint > 0, 'cumulative view includes post-compaction checkpoint tokens');
+});
+
+test('Insights hides dispatched subagents from session list and counts while keeping their token/tool totals, and fmtResetCountdown formats compactly', async () => {
+  const baseNow = Date.parse('2026-12-08T12:00:00Z');
+  assert.equal(fmtResetCountdown(new Date(baseNow - 1_000).toISOString(), baseNow), '即将重置');
+  assert.equal(fmtResetCountdown(new Date(baseNow + 45 * 60_000).toISOString(), baseNow), '45分钟后重置');
+  assert.equal(fmtResetCountdown(new Date(baseNow + (4 * 60 + 15) * 60_000).toISOString(), baseNow), '4小时15分后重置');
+  assert.equal(fmtResetCountdown(new Date(baseNow + 3 * 3_600_000).toISOString(), baseNow), '3小时后重置');
+  assert.equal(fmtResetCountdown(new Date(baseNow + (3 * 24 + 14) * 3_600_000).toISOString(), baseNow), '3天14小时后重置');
+  assert.equal(fmtResetCountdown(new Date(baseNow + 2 * 24 * 3_600_000).toISOString(), baseNow), '2天后重置');
+  assert.equal(shortGroupLabel('Gemini Models'), 'Gemini');
+  assert.equal(shortGroupLabel('Claude and GPT models'), 'Claude/GPT');
+  assert.equal(shortGroupLabel('Claude Models'), 'Claude');
+  assert.equal(shortGroupLabel('GPT Models'), 'GPT');
+  assert.equal(shortGroupLabel('Gemini / Claude'), 'Gemini / Claude');
+  assert.equal(shortGroupLabel('Gemini / GPT'), 'Gemini / GPT');
+  assert.equal(shortGroupLabel('Other Group'), 'Other Group');
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-subagent-filter-'));
+  const cacheDir = join(root, 'cache');
+  const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+  resetInsightsStateForTests();
+  resetConversationServiceForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const mainId = '1111aaaa-1111-4111-8111-111111111111';
+    const subId = '2222bbbb-2222-4222-8222-222222222222';
+    const nowIso = new Date().toISOString();
+
+    const mainLogs = join(root, 'brain', mainId, '.system_generated', 'logs');
+    mkdirSync(mainLogs, { recursive: true });
+    writeFileSync(
+      join(mainLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: 'review release' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 500, content: 'done' }),
+      ].join('\n') + '\n',
+    );
+
+    const subLogs = join(root, 'brain', subId, '.system_generated', 'logs');
+    mkdirSync(subLogs, { recursive: true });
+    writeFileSync(
+      join(subLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          status: 'DONE',
+          created_at: nowIso,
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${nowIso} sender=${mainId} priority=MESSAGE_PRIORITY_HIGH content=Review diff\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: nowIso,
+          model: 'gemini-3-pro',
+          input_tokens: 15_000,
+          cache_read_tokens: 0,
+          output_tokens: 400,
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/foo.ts' } }],
+          content: '',
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: nowIso, content: 'file body' }),
+      ].join('\n') + '\n',
+    );
+
+    assert.equal(peekConversationIsSubagent(root, mainId), false);
+    assert.equal(peekConversationIsSubagent(root, subId), true);
+
+    const ins = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    assert.equal(ins.sessions.length, 1, 'subagent must be hidden from Insights session list');
+    assert.equal(ins.sessions[0].id, mainId);
+    assert.equal(ins.kpis.sessions, 1, 'KPI session count must match top-level sessions');
+    assert.equal(ins.kpis.activeSessions, 1);
+    assert.equal(ins.kpis.billedTokens, 20_500 + 15_400, 'KPI billedTokens must retain subagent consumption');
+    assert.ok(ins.tools.some((t) => t.name === 'read_file' && t.count === 1), 'tool tally must retain subagent tool calls');
+    for (const refs of Object.values(ins.categoryTopSessions || {})) {
+      assert.ok(!(refs || []).some((r) => r.id === subId), 'category drilldown must exclude subagent');
+    }
+    const todayPoint = ins.daily7[ins.daily7.length - 1];
+    assert.equal(todayPoint?.sessions, 1, 'daily7/heatmap session count must exclude subagent');
+    assert.equal(todayPoint?.billedTokens, 20_500 + 15_400, 'daily7 billedTokens must include subagent');
+    assert.ok(ins.projects.every((p) => p.sessions > 0), 'project tally must not emit 0-session subagent-only buckets');
+
+    // Persisted v9 cache retains isSubagent across disk deletion + restart so deleted subagent never inflates deletedSessions
+    await flushInsightsDiskCacheForTests();
+    rmSync(join(root, 'brain', subId), { recursive: true, force: true });
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    const afterSubDelete = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(afterSubDelete.kpis.deletedSessions, 0, 'deleted subagent must not be counted as deleted top-level session');
+    assert.equal(afterSubDelete.kpis.sessions, 1);
+    assert.equal(afterSubDelete.kpis.billedTokens, 20_500 + 15_400, 'deleted subagent historical tokens still preserved');
+
+    // Verify v8 -> v9 deleted-session migration preserves deleted top-level session ledger
+    const v8DeletedId = '3333cccc-3333-4333-8333-333333333333';
+    await flushInsightsDiskCacheForTests();
+    rmSync(join(cacheDir, 'insights-cache.v9.json'), { force: true });
+    writeFileSync(
+      join(cacheDir, 'insights-cache.v8.json'),
+      JSON.stringify({
+        version: 8,
+        sessions: {
+          [v8DeletedId]: {
+            id: v8DeletedId,
+            mtime: baseNow - 10_000,
+            size: 100,
+            createdAt: baseNow - 10_000,
+            updatedAt: baseNow - 10_000,
+            model: 'gemini-3-pro',
+            shortModel: 'Pro',
+            turns: 1,
+            steps: 1,
+            billedTokens: 3000,
+            inputTokens: 2500,
+            cacheReadTokens: 0,
+            outputTokens: 500,
+            currentPromptTokens: 2500,
+            contextWindow: 1_000_000,
+            cacheHitRate: 0,
+            compactions: 0,
+            activeMs: 1000,
+            llmMs: 1000,
+            toolBusyMs: 0,
+            overheadMs: 0,
+            idleCarvedMs: 0,
+            wallMs: 1000,
+            llmCalls: 1,
+            toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 2500, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 500 },
+            lastUser: 'old v8 deleted',
+            firstSnippet: 'old v8 deleted',
+            deletedAt: baseNow - 5_000,
+            daily: {},
+            hourly: {},
+            skills: {},
+            skillTokens: {},
+            tools: {},
+            toolTokens: {},
+            cmds: {},
+            cmdDurationMs: {},
+            models: {},
+            cacheSurvival: {},
+          },
+        },
+      }),
+    );
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    const afterV8Upgrade = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(afterV8Upgrade.kpis.deletedSessions, 1, 'v8 deleted session must migrate cleanly to v9');
+    assert.equal(afterV8Upgrade.kpis.activeSessions, 1);
+    assert.equal(afterV8Upgrade.kpis.billedTokens, 20_500 + 3_000);
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    invalidateConversationDirCache();
+    if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

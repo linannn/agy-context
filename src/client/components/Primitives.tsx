@@ -176,9 +176,14 @@ export function SliceList(props: {
   onHoverKey: (key: string | null) => void;
   activeKey?: string | null;
   onSelectKey?: (key: string) => void;
+  minRows?: number;
 }) {
+  const hasMinRows = Boolean(props.minRows && props.minRows > 0);
+  const listStyle: CSSProperties | undefined = hasMinRows
+    ? { minHeight: `${props.minRows! * 21 - 2}px` }
+    : undefined;
   return (
-    <div className="lc-sl" onMouseLeave={() => props.onHoverKey(null)}>
+    <div className={`lc-sl ${hasMinRows ? 'lc-sl-centered' : ''}`} style={listStyle} onMouseLeave={() => props.onHoverKey(null)}>
       {props.items.map((it) => {
         const pct = props.total > 0 ? (it.value / props.total) * 100 : 0;
         const on = props.hoverKey === it.key || props.activeKey === it.key;

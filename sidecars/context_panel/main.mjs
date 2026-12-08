@@ -1453,6 +1453,49 @@ function peekConversationPromptSnippet(appData, convId) {
     }
   }
 }
+var SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
+function peekConversationIsSubagent(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return false;
+  let fd;
+  try {
+    fd = openSync(resolved.path, "r");
+    const maxBytes = Math.min(resolved.stat.size, 131072);
+    if (maxBytes <= 0) return false;
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
+    const lines = text.split("\n");
+    let scanned = 0;
+    let sawSubagentDispatch = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      scanned++;
+      if (scanned > 32) break;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj?.type === "USER_INPUT") {
+          return false;
+        }
+        if (obj?.type === "SYSTEM_MESSAGE" && typeof obj.content === "string" && SUBAGENT_DISPATCH_MSG_RE.test(obj.content)) {
+          sawSubagentDispatch = true;
+        }
+      } catch {
+      }
+    }
+    return sawSubagentDispatch;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
 var RECENT_DIR_CACHE_TTL_MS = 6e3;
 var recentDirCache = null;
 function invalidateConversationDirCache() {
@@ -4384,6 +4427,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
   if (raw.projectName !== void 0 && typeof raw.projectName !== "string") return null;
   if (raw.projectPath !== void 0 && typeof raw.projectPath !== "string") return null;
   if (raw.deletedAt !== void 0 && (!isFiniteNum(raw.deletedAt) || raw.deletedAt < 0)) return null;
+  if (raw.isSubagent !== void 0 && typeof raw.isSubagent !== "boolean") return null;
   const breakdown = sanitizeBreakdown(raw.breakdown);
   const billedSlices = sanitizeBilledSlices(raw.billedSlices);
   if (!breakdown || !billedSlices) return null;
@@ -4487,6 +4531,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
     ...raw.projectName ? { projectName: raw.projectName } : {},
     ...raw.projectPath ? { projectPath: raw.projectPath } : {},
     ...deletedAt ? { deletedAt } : {},
+    ...raw.isSubagent ? { isSubagent: true } : {},
     daily,
     hourly,
     skills,
@@ -4499,7 +4544,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
     cacheSurvival
   };
 }
-function cacheFilePath(version = 8) {
+function cacheFilePath(version = 9) {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
   return join6(dir, `insights-cache.v${version}.json`);
 }
@@ -4520,11 +4565,11 @@ function weekStartOf(dayStr) {
 function loadDiskCacheOnce() {
   if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath(8);
+  const p = cacheFilePath(9);
   try {
     if (existsSync4(p)) {
       const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-      if (parsed?.version === 8 && isPlainObj(parsed.sessions)) {
+      if (parsed?.version === 9 && isPlainObj(parsed.sessions)) {
         for (const [id, entry] of Object.entries(parsed.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
           const clean = sanitizeLoadedSession(id, entry);
@@ -4533,20 +4578,25 @@ function loadDiskCacheOnce() {
       }
       return;
     }
-    const legacyPath = cacheFilePath(7);
-    if (!existsSync4(legacyPath)) return;
-    const legacy = JSON.parse(readFileSync4(legacyPath, "utf-8"));
-    if (legacy?.version === 7 && isPlainObj(legacy.sessions)) {
-      let migrated = 0;
-      for (const [id, entry] of Object.entries(legacy.sessions)) {
-        if (isUnsafeObjectKey(id)) continue;
-        const clean = sanitizeLoadedSession(id, entry, true);
-        if (clean && clean.deletedAt && clean.deletedAt > 0) {
-          indexMap.set(id, clean);
-          migrated++;
+    for (const legacyVer of [8, 7]) {
+      const legacyPath = cacheFilePath(legacyVer);
+      if (!existsSync4(legacyPath)) continue;
+      try {
+        const legacy = JSON.parse(readFileSync4(legacyPath, "utf-8"));
+        if (legacy?.version !== legacyVer || !isPlainObj(legacy.sessions)) continue;
+        let migrated = 0;
+        for (const [id, entry] of Object.entries(legacy.sessions)) {
+          if (isUnsafeObjectKey(id)) continue;
+          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7);
+          if (clean && clean.deletedAt && clean.deletedAt > 0) {
+            indexMap.set(id, clean);
+            migrated++;
+          }
         }
+        if (migrated > 0) saveDiskCache();
+        return;
+      } catch {
       }
-      if (migrated > 0) saveDiskCache();
     }
   } catch {
   }
@@ -4562,6 +4612,25 @@ var backfillTimer = null;
 var backfillGen = 0;
 var backfillPendingRecheck = null;
 var failedIndexMap = /* @__PURE__ */ new Map();
+var subagentHintCache = /* @__PURE__ */ new Map();
+function detectSubagentFromDisk(appDataDirs, id, mtime) {
+  const cached = subagentHintCache.get(id);
+  if (cached && cached.mtime === mtime) return cached.isSubagent;
+  let detected = false;
+  for (const dir of appDataDirs) {
+    if (peekConversationIsSubagent(dir, id)) {
+      detected = true;
+      break;
+    }
+  }
+  subagentHintCache.delete(id);
+  subagentHintCache.set(id, { mtime, isSubagent: detected });
+  if (subagentHintCache.size > MAX_CORPUS_SESSIONS * 2) {
+    const oldest = subagentHintCache.keys().next().value;
+    if (oldest !== void 0) subagentHintCache.delete(oldest);
+  }
+  return detected;
+}
 function recordFailedIndex(id, mtime, size) {
   failedIndexMap.delete(id);
   failedIndexMap.set(id, { mtime, size });
@@ -4600,7 +4669,7 @@ function flushDiskCache(targetPath) {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 8, sessions });
+    const payload = JSON.stringify({ version: 9, sessions });
     const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight = false;
@@ -4928,9 +4997,11 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
   }
   const billedSlices = sessionSlices;
   const lastUserNode = [...snap.nodes].reverse().find((n) => n.cat === "user" && n.preview);
+  const firstSnippet = peekConversationPromptSnippet(appData, id);
   const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
   const updatedMs = snap.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : mtime;
   const meta = peekCachedConvMeta(id);
+  const isSubagent = Boolean(meta?.parentConversationId) || !meta?.title && !lastUserNode?.preview && !firstSnippet && peekConversationIsSubagent(appData, id);
   const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0;
   if (meta?.projectId && wsRoot) {
     registerProjectName(meta.projectId, wsRoot, false);
@@ -4968,11 +5039,12 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
     breakdown: snap.current,
     billedSlices,
     lastUser: lastUserNode?.preview || "",
-    firstSnippet: peekConversationPromptSnippet(appData, id),
+    firstSnippet,
     workspaceRoot: wsRoot,
     ...projectId ? { projectId } : {},
     ...projectName ? { projectName } : {},
     ...projectPath ? { projectPath } : {},
+    ...isSubagent ? { isSubagent: true } : {},
     daily,
     hourly,
     skills,
@@ -5219,6 +5291,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const preset = opts.preset || "7d";
   const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to, now);
   const convMetaMap = getAllCachedConvMeta();
+  const topReady = isTopLevelListLoaded();
   const skillCatalog = getLocalSkillCatalog();
   const inRange = [];
   for (const s of indexMap.values()) {
@@ -5226,16 +5299,35 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const hasOverlap = !sliceByDay ? true : days.length > 0 ? days.some((d) => d >= from && d <= to) : toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to;
     if (hasOverlap) inRange.push(s);
   }
+  const subagentIds = /* @__PURE__ */ new Set();
   for (const [id, s] of indexMap.entries()) {
-    const meta = convMetaMap.get(id);
+    const isDeleted = Boolean(s.deletedAt) || hasReadableBrain && !allDiskIds.has(id);
+    const meta = isDeleted ? void 0 : convMetaMap.get(id);
     const pid = meta?.projectId || s.projectId;
     if (pid && s.workspaceRoot) {
       registerProjectName(pid, s.workspaceRoot, false);
+    }
+    if (s.isSubagent && !isDeleted && !meta?.parentConversationId && isKnownTopLevelConversation(id)) {
+      delete s.isSubagent;
+      cacheDirty = true;
+    }
+    if (s.isSubagent) {
+      subagentIds.add(id);
+    } else if (!isDeleted) {
+      const confirmedSubagent = Boolean(meta?.parentConversationId) || !meta?.title && !s.firstSnippet && !s.lastUser && detectSubagentFromDisk(appDataDirs, id, s.mtime);
+      if (confirmedSubagent) {
+        s.isSubagent = true;
+        cacheDirty = true;
+        subagentIds.add(id);
+      } else if (!meta?.title && !s.firstSnippet && !s.lastUser && topReady && !isKnownTopLevelConversation(id)) {
+        subagentIds.add(id);
+      }
     }
   }
   const dayAgg = /* @__PURE__ */ new Map();
   const hourAgg = /* @__PURE__ */ new Map();
   for (const [id, s] of indexMap.entries()) {
+    const isSub = subagentIds.has(id);
     for (const [day, d] of Object.entries(s.daily)) {
       let bucket = dayAgg.get(day);
       if (!bucket) {
@@ -5245,7 +5337,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       bucket.billedTokens += d.billedTokens;
       bucket.turns += d.turns;
       bucket.toolCalls += d.toolCalls;
-      bucket.sessions.add(id);
+      if (!isSub) bucket.sessions.add(id);
     }
     if (s.hourly) {
       for (const [hr, d] of Object.entries(s.hourly)) {
@@ -5257,7 +5349,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         hBucket.billedTokens += d.billedTokens;
         hBucket.turns += d.turns;
         hBucket.toolCalls += d.toolCalls;
-        hBucket.sessions.add(id);
+        if (!isSub) hBucket.sessions.add(id);
       }
     }
   }
@@ -5500,6 +5592,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const meta = isDeleted ? void 0 : convMetaMap.get(s.id);
     const running = !isDeleted && meta?.runState === "RUN_STATE_RUNNING";
     const archived = !isDeleted && meta?.archived === true;
+    const isSubagent = subagentIds.has(s.id);
     const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.workspaceRoot);
     const proj = rawProj.id !== "__unlinked__" ? rawProj : s.projectName ? { id: s.projectId || s.projectPath || s.projectName, name: s.projectName, path: s.projectPath } : rawProj;
     const project = proj.name;
@@ -5512,9 +5605,11 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         cacheDirty = true;
       }
     }
-    if (isDeleted) deletedSessions++;
-    else if (archived) archivedSessions++;
-    else activeSessions++;
+    if (!isSubagent) {
+      if (isDeleted) deletedSessions++;
+      else if (archived) archivedSessions++;
+      else activeSessions++;
+    }
     let sessBilled = 0;
     let sessInput = 0;
     let sessCacheRead = 0;
@@ -5655,12 +5750,14 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       }
     }
     const pEntry = projMap.get(project) || { name: project, count: 0, sessions: 0, tokens: 0, path: proj.path };
-    pEntry.count += 1;
-    pEntry.sessions += 1;
+    if (!isSubagent) {
+      pEntry.count += 1;
+      pEntry.sessions += 1;
+    }
     pEntry.tokens += sessBilled;
     if (!pEntry.path && proj.path) pEntry.path = proj.path;
     projMap.set(project, pEntry);
-    if (isDeleted) continue;
+    if (isDeleted || isSubagent) continue;
     for (const key of RING_ORDER) {
       const sliceVal = sessSlices[key] || 0;
       if (sliceVal > 0) {
@@ -5710,7 +5807,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const totalPrompt = totalInput + totalCacheRead;
   const cacheHitRate = totalPrompt > 0 ? totalCacheRead / totalPrompt : 0;
   const tps = llmMs > 0 && totalOutput > 0 ? Math.round(totalOutput / (llmMs / 1e3) * 10) / 10 : 0;
-  const projects = [...projMap.values()].sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions).slice(0, 30);
+  const projects = [...projMap.values()].filter((p) => p.sessions > 0).sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions).slice(0, 30);
   const skills = [...skillMap.values()].sort((a, b) => b.count - a.count || b.sessions - a.sessions).slice(0, 40).map((sk) => {
     const cat = skillCatalog.get(sk.name);
     return {

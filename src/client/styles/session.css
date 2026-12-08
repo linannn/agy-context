@@ -13,6 +13,7 @@
 @container lc-card (max-width: 280px) {
   .lc-donut-row { flex-direction: column; align-items: stretch; }
   .lc-donut { align-self: center; }
+  .lc-sl-centered { justify-content: flex-start; }
 }
 .lc-donut { position: relative; flex: none; }
 .lc-donut svg { display: block; }
@@ -67,6 +68,9 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.lc-sl-centered {
+  justify-content: center;
 }
 .lc-sl-row {
   width: 100%;

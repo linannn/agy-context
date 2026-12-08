@@ -546,6 +546,7 @@ html, body, #root {
 }
 .ci-card-title { margin: 0; font-size: var(--text-sm); font-weight: 600; }
 .ci-card-sub { font-size: var(--text-2xs); color: var(--ci-fg-muted); font-variant-numeric: tabular-nums; }
+.ci-card-sub-ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .ci-label-sm { font-size: var(--text-xs); color: var(--ci-fg-muted); }
 
 .ci-empty-inline {
@@ -611,9 +612,9 @@ html, body, #root {
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: var(--r-md);
-  background: var(--ci-field);
-  border: 1px solid var(--ci-border);
+  border-radius: 6px;
+  background: var(--lc-control-track);
+  border: var(--lc-line-fine);
 }
 .ci-seg.disabled {
   opacity: 0.45;
@@ -622,18 +623,20 @@ html, body, #root {
 .ci-seg-btn {
   border: 0;
   background: transparent;
-  color: var(--ci-fg-muted);
-  font-size: var(--text-2xs);
-  padding: 2px 8px;
-  border-radius: var(--r-sm);
-  line-height: 1.4;
+  color: var(--lc-fg-2);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  line-height: 1.2;
   white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
-.ci-seg-btn:hover { color: var(--ci-fg); }
+.ci-seg-btn:hover { background: var(--lc-hover); color: var(--lc-fg); }
 .ci-seg-btn:disabled { opacity: 0.35; cursor: not-allowed; }
-.ci-seg-btn.on {
-  background: var(--ci-primary);
-  color: #ffffff;
+.ci-seg-btn.on,
+.ci-seg-btn.on:hover {
+  background: var(--lc-btn-primary-bg);
+  color: var(--lc-btn-primary-fg);
   font-weight: 600;
 }
 .ci-link-btn {

@@ -21,8 +21,13 @@ export function bucketFullLabel(b: UsageBucket): string {
 }
 
 export function shortGroupLabel(groupName: string): string {
-  if (/gemini/i.test(groupName)) return 'Gemini';
-  if (/claude|gpt/i.test(groupName)) return 'Claude/GPT';
+  const hasGemini = /gemini/i.test(groupName);
+  const hasClaude = /claude/i.test(groupName);
+  const hasGpt = /gpt/i.test(groupName);
+  if (hasGemini && !hasClaude && !hasGpt) return 'Gemini';
+  if (!hasGemini && hasClaude && hasGpt) return 'Claude/GPT';
+  if (!hasGemini && hasClaude) return 'Claude';
+  if (!hasGemini && hasGpt) return 'GPT';
   return groupName;
 }
 
@@ -65,15 +70,15 @@ export function fmtResetCountdown(resetTime: string, nowMs: number): string {
   const diffMs = target - nowMs;
   if (diffMs <= 0) return '即将重置';
   const totalMins = Math.ceil(diffMs / 60_000);
-  if (totalMins < 60) return `${totalMins} 分钟后重置`;
+  if (totalMins < 60) return `${totalMins}分钟后重置`;
   const totalHours = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
   if (totalHours < 24) {
-    return mins > 0 ? `${totalHours} 小时 ${mins} 分后重置` : `${totalHours} 小时后重置`;
+    return mins > 0 ? `${totalHours}小时${mins}分后重置` : `${totalHours}小时后重置`;
   }
   const days = Math.floor(totalHours / 24);
   const hours = totalHours % 24;
-  return hours > 0 ? `${days} 天 ${hours} 小时后重置` : `${days} 天后重置`;
+  return hours > 0 ? `${days}天${hours}小时后重置` : `${days}天后重置`;
 }
 
 export function pickUsageGroupForModel(usage: UsageSnapshot | null, modelName?: string): UsageGroup | null {

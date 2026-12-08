@@ -72,6 +72,7 @@ export function InsightsView(props: {
   const [coverage, setCoverage] = useState<'all' | 'active' | 'archived'>('all');
   const [sort, setSort] = useState<'recent' | 'tokens' | 'context'>('recent');
   const [page, setPage] = useState(1);
+  const [sessionsOpen, setSessionsOpen] = useState(true);
 
   const rangeKey = data ? `${data.range.preset}:${data.range.from}:${data.range.to}` : '';
   useEffect(() => {
@@ -348,6 +349,7 @@ export function InsightsView(props: {
                 onSelectDay={(day) => {
                   setSelectedDay((prev) => (prev === day ? null : day));
                   setPage(1);
+                  setSessionsOpen(true);
                 }}
               />
             ) : (
@@ -363,6 +365,7 @@ export function InsightsView(props: {
                 onSelectDay={(day) => {
                   setSelectedDay(day);
                   setPage(1);
+                  setSessionsOpen(true);
                 }}
               />
             )}
@@ -379,11 +382,12 @@ export function InsightsView(props: {
         onSelectPick={(pick) => {
           setSelectedPick(pick);
           setPage(1);
+          setSessionsOpen(true);
         }}
         onInspectSession={onInspectSession}
       />
 
-      {/* Band 3: 4 Auto-Sizing Tally Tiles (shrink cleanly to content, scroll only past max-height) */}
+      {/* Band 3: 4 Collapsible Tally Tiles (collapsed by default to keep Insights compact) */}
       <div className="lc-ov-tiles">
         <TallyTile
           title={t('insights.projects')}
@@ -392,6 +396,7 @@ export function InsightsView(props: {
           onPick={(name) => {
             setSelectedProject(selectedProject === name ? null : name);
             setPage(1);
+            setSessionsOpen(true);
           }}
           valueOf={(r) => r.tokens || 0}
           formatRight={(r) => `${fmtCompact(r.tokens || 0)} · ${fmtCompact(r.sessions)} 会话`}
@@ -403,6 +408,7 @@ export function InsightsView(props: {
           onPick={(name) => {
             setSelectedPick(selectedPick?.kind === 'skill' && selectedPick.name === name ? null : { kind: 'skill', name });
             setPage(1);
+            setSessionsOpen(true);
           }}
           valueOf={(r) => r.count}
           formatRight={(r) => `${fmtCompact(r.count)} 次`}
@@ -414,6 +420,7 @@ export function InsightsView(props: {
           onPick={(name) => {
             setSelectedPick(selectedPick?.kind === 'tool' && selectedPick.name === name ? null : { kind: 'tool', name });
             setPage(1);
+            setSessionsOpen(true);
           }}
           valueOf={(r) => r.count}
           formatRight={(r) => `${fmtCompact(r.count)} 次`}
@@ -425,280 +432,317 @@ export function InsightsView(props: {
           onPick={(name) => {
             setSelectedPick(selectedPick?.kind === 'cmd' && selectedPick.name === name ? null : { kind: 'cmd', name });
             setPage(1);
+            setSessionsOpen(true);
           }}
           valueOf={(r) => r.count}
           formatRight={(r) => `${fmtCompact(r.count)} 次`}
         />
       </div>
 
-      {/* Band 4: Stable-Header Session List (button-triggered navigation, zero header layout shift) */}
+      {/* Band 4: Collapsible Stable-Header Session List (expanded by default, top-level sessions only) */}
       <Card>
-        <div className="lc-ov-list-head">
-          <div className="lc-ov-list-row1">
-            <div className="lc-ov-list-title-wrap">
-              <b style={{ fontSize: 13 }}>{t('insights.sessionList')}</b>
-              <span
-                className="lc-ov-pill"
+        <div className={`lc-ov-list-head ${sessionsOpen ? '' : 'collapsed'}`}>
+          {sessionsOpen ? (
+            <div className="lc-ov-list-row1">
+              <button
+                type="button"
+                className="ci-fold-head ci-fold-head-inline"
+                aria-expanded={true}
                 title={
                   k.deletedSessions > 0
-                    ? `仅列出现存会话（另有 ${k.deletedSessions} 个已删会话计入上方汇总统计）`
-                    : undefined
+                    ? `仅列出现存主会话（已隐藏子代理，另有 ${k.deletedSessions} 个已删会话计入上方汇总统计）`
+                    : '仅列出现存主会话（子代理消耗已计入上方汇总）'
                 }
+                onClick={() => setSessionsOpen(false)}
               >
-                {fmtCompact(filteredSessions.length)}
-                {k.deletedSessions > 0 ? ` 现存` : ''}
-              </span>
+                <span className="ci-chevron open">▸</span>
+                <span className="ci-card-title">{t('insights.sessionList')}</span>
+              </button>
+              <div className="lc-gran lc-gran-inline">
+                {([
+                  ['recent', t('insights.sortRecent')],
+                  ['tokens', t('insights.sortTokens')],
+                  ['context', t('insights.sortContext')],
+                ] as const).map(([kSort, lbl]) => (
+                  <button
+                    key={kSort}
+                    type="button"
+                    className={`lc-gran-btn ${sort === kSort ? 'lc-gran-on' : ''}`}
+                    onClick={() => {
+                      setSort(kSort);
+                      setPage(1);
+                    }}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="lc-gran lc-gran-inline">
-              {([
-                ['recent', t('insights.sortRecent')],
-                ['tokens', t('insights.sortTokens')],
-                ['context', t('insights.sortContext')],
-              ] as const).map(([kSort, lbl]) => (
-                <button
-                  key={kSort}
-                  type="button"
-                  className={`lc-gran-btn ${sort === kSort ? 'lc-gran-on' : ''}`}
-                  onClick={() => {
-                    setSort(kSort);
-                    setPage(1);
-                  }}
-                >
-                  {lbl}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="lc-ov-list-row2">
-            <SearchBox
-              value={search}
-              onChange={(v) => {
-                setSearch(v);
-                setPage(1);
-              }}
-              placeholder={t('insights.searchPlaceholder')}
-              className="lc-ov-search"
-            />
-            <select
-              className="lc-br-pick"
-              value={coverage}
-              onChange={(e) => {
-                setCoverage(e.target.value as 'all' | 'active' | 'archived');
-                setPage(1);
-              }}
+          ) : (
+            <button
+              type="button"
+              className="ci-fold-head"
+              aria-expanded={false}
+              onClick={() => setSessionsOpen(true)}
             >
-              <option value="all">{t('insights.allSessions')}</option>
-              <option value="active">{t('insights.activeOnly')}</option>
-              <option value="archived">{t('insights.archivedOnly')}</option>
-            </select>
-          </div>
+              <span className="ci-chevron">▸</span>
+              <span className="ci-card-title">{t('insights.sessionList')}</span>
+              <span className="spacer" />
+              <span className="lc-card-sub">点击展开</span>
+            </button>
+          )}
+
+          {sessionsOpen ? (
+            <div className="lc-ov-list-row2">
+              <SearchBox
+                value={search}
+                onChange={(v) => {
+                  setSearch(v);
+                  setPage(1);
+                }}
+                placeholder={t('insights.searchPlaceholder')}
+                className="lc-ov-search"
+              />
+              <select
+                className="lc-br-pick"
+                value={coverage}
+                onChange={(e) => {
+                  setCoverage(e.target.value as 'all' | 'active' | 'archived');
+                  setPage(1);
+                }}
+              >
+                <option value="all">{t('insights.allSessions')}</option>
+                <option value="active">{t('insights.activeOnly')}</option>
+                <option value="archived">{t('insights.archivedOnly')}</option>
+              </select>
+            </div>
+          ) : null}
         </div>
 
-        {/* Dedicated active cross-chart filter row (never pushes header controls around) */}
-        {(() => {
-          const projectHiddenFromPills =
-            Boolean(selectedProject) &&
-            (liveProjectChips.length <= 1 || !liveProjectChips.slice(0, 10).some((p) => p.name === selectedProject));
-          if (!selectedDay && !selectedPick && !projectHiddenFromPills) return null;
-          return (
-            <div className="lc-ov-active-filters">
-              <span className="lc-card-sub" style={{ marginLeft: 0 }}>已筛选：</span>
-              {selectedDay ? (
+        {sessionsOpen ? (
+          <>
+            {/* Dedicated active cross-chart filter row (never pushes header controls around) */}
+            {(() => {
+              const projectHiddenFromPills =
+                Boolean(selectedProject) &&
+                (liveProjectChips.length <= 1 || !liveProjectChips.slice(0, 10).some((p) => p.name === selectedProject));
+              if (!selectedDay && !selectedPick && !projectHiddenFromPills) return null;
+              return (
+                <div className="lc-ov-active-filters">
+                  <span className="lc-card-sub" style={{ marginLeft: 0 }}>已筛选：</span>
+                  {selectedDay ? (
+                    <button
+                      type="button"
+                      className="lc-ov-day-chip"
+                      title={`日期 ${selectedDay}`}
+                      onClick={() => {
+                        setSelectedDay(null);
+                        setPage(1);
+                      }}
+                    >
+                      <span className="lc-chip-text">日期 {selectedDay}</span>
+                      <span className="lc-chip-tail" aria-hidden="true">×</span>
+                    </button>
+                  ) : null}
+                  {projectHiddenFromPills ? (
+                    <button
+                      type="button"
+                      className="lc-ov-day-chip"
+                      title={`项目 ${selectedProject}`}
+                      onClick={() => {
+                        setSelectedProject(null);
+                        setPage(1);
+                      }}
+                    >
+                      <span className="lc-chip-text">项目 {selectedProject}</span>
+                      <span className="lc-chip-tail" aria-hidden="true">×</span>
+                    </button>
+                  ) : null}
+                  {selectedPick ? (
+                    <button
+                      type="button"
+                      className="lc-ov-day-chip"
+                      title={`${selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
+                      onClick={() => {
+                        setSelectedPick(null);
+                        setPage(1);
+                      }}
+                    >
+                      <span className="lc-chip-text">
+                        {selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'}{' '}
+                        {selectedPick.name}
+                      </span>
+                      <span className="lc-chip-tail" aria-hidden="true">×</span>
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })()}
+
+            {/* Project Filter Chips (live session counts so chips always match filter results below) */}
+            {liveProjectChips.length > 1 ? (
+              <div className="lc-ov-groups">
                 <button
                   type="button"
-                  className="lc-ov-day-chip"
-                  title={`日期 ${selectedDay}`}
-                  onClick={() => {
-                    setSelectedDay(null);
-                    setPage(1);
-                  }}
-                >
-                  <span className="lc-chip-text">日期 {selectedDay}</span>
-                  <span className="lc-chip-tail" aria-hidden="true">×</span>
-                </button>
-              ) : null}
-              {projectHiddenFromPills ? (
-                <button
-                  type="button"
-                  className="lc-ov-day-chip"
-                  title={`项目 ${selectedProject}`}
+                  className={`lc-ov-chip ${selectedProject === null ? 'lc-ov-chip-on' : ''}`}
                   onClick={() => {
                     setSelectedProject(null);
                     setPage(1);
                   }}
                 >
-                  <span className="lc-chip-text">项目 {selectedProject}</span>
-                  <span className="lc-chip-tail" aria-hidden="true">×</span>
+                  <span className="lc-chip-text">全部</span>
+                  <span className="lc-chip-tail">{fmtCompact(data.sessions.length)}</span>
                 </button>
-              ) : null}
-              {selectedPick ? (
-                <button
-                  type="button"
-                  className="lc-ov-day-chip"
-                  title={`${selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
-                  onClick={() => {
-                    setSelectedPick(null);
-                    setPage(1);
-                  }}
-                >
-                  <span className="lc-chip-text">
-                    {selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'}{' '}
-                    {selectedPick.name}
-                  </span>
-                  <span className="lc-chip-tail" aria-hidden="true">×</span>
-                </button>
-              ) : null}
-            </div>
-          );
-        })()}
+                {liveProjectChips.slice(0, 10).map((p) => (
+                  <button
+                    key={p.name}
+                    type="button"
+                    className={`lc-ov-chip ${selectedProject === p.name ? 'lc-ov-chip-on' : ''}`}
+                    title={p.path || p.name}
+                    onClick={() => {
+                      setSelectedProject(selectedProject === p.name ? null : p.name);
+                      setPage(1);
+                    }}
+                  >
+                    <span className="lc-chip-text">{p.name}</span>
+                    <span className="lc-chip-tail">{fmtCompact(p.count)}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
 
-        {/* Project Filter Chips (live session counts so chips always match filter results below) */}
-        {liveProjectChips.length > 1 ? (
-          <div className="lc-ov-groups">
-            <button
-              type="button"
-              className={`lc-ov-chip ${selectedProject === null ? 'lc-ov-chip-on' : ''}`}
-              onClick={() => {
-                setSelectedProject(null);
-                setPage(1);
-              }}
-            >
-              <span className="lc-chip-text">全部</span>
-              <span className="lc-chip-tail">{fmtCompact(data.sessions.length)}</span>
-            </button>
-            {liveProjectChips.slice(0, 10).map((p) => (
-              <button
-                key={p.name}
-                type="button"
-                className={`lc-ov-chip ${selectedProject === p.name ? 'lc-ov-chip-on' : ''}`}
-                title={p.path || p.name}
-                onClick={() => {
-                  setSelectedProject(selectedProject === p.name ? null : p.name);
-                  setPage(1);
-                }}
-              >
-                <span className="lc-chip-text">{p.name}</span>
-                <span className="lc-chip-tail">{fmtCompact(p.count)}</span>
-              </button>
-            ))}
-          </div>
-        ) : null}
+            {pageSessions.length === 0 ? (
+              <div className="lc-empty">
+                {selectedProject &&
+                k.deletedSessions > 0 &&
+                data.projects.some((p) => p.name === selectedProject) &&
+                !liveProjectChips.some((p) => p.name === selectedProject)
+                  ? '该项目下的会话已删除，上方统计仍保留其历史汇总'
+                  : '—'}
+              </div>
+            ) : (
+              <div className="lc-ov-grid">
+                {pageSessions.map((s) => {
+                  const isHost = Boolean(hostConvId && s.id === hostConvId);
+                  const normTitle = s.title.trim().replace(/\s+/g, ' ');
+                  const normLast = (s.lastUser || '').trim().replace(/\s+/g, ' ');
+                  const showLastUser =
+                    Boolean(normLast) &&
+                    normLast !== normTitle &&
+                    !(normTitle.length >= 60 && normLast.startsWith(normTitle));
+                  return (
+                    <div
+                      key={s.id}
+                      className={`lc-ov-session ${s.isCurrent ? 'lc-ov-session-cur' : ''}`}
+                    >
+                      <div className="lc-ov-session-head">
+                        {s.running ? <span className="lc-live-dot" style={{ marginTop: 5 }} /> : null}
+                        <span className="lc-ov-session-title">{s.title}</span>
+                        {s.isCurrent ? (
+                          <span className="lc-br-tag" style={{ color: 'var(--color-blue-500)' }}>
+                            当前
+                          </span>
+                        ) : null}
+                        {s.archived ? <span className="lc-br-tag">已归档</span> : null}
+                      </div>
 
-        {pageSessions.length === 0 ? (
-          <div className="lc-empty">
-            {selectedProject &&
-            k.deletedSessions > 0 &&
-            data.projects.some((p) => p.name === selectedProject) &&
-            !liveProjectChips.some((p) => p.name === selectedProject)
-              ? '该项目下的会话已删除，上方统计仍保留其历史汇总'
-              : '—'}
-          </div>
-        ) : (
-          <div className="lc-ov-grid">
-            {pageSessions.map((s) => {
-              const isHost = Boolean(hostConvId && s.id === hostConvId);
-              return (
-                <div
-                  key={s.id}
-                  className={`lc-ov-session ${s.isCurrent ? 'lc-ov-session-cur' : ''}`}
-                >
-                  <div className="lc-ov-session-head">
-                    {s.running ? <span className="lc-live-dot" style={{ marginTop: 5 }} /> : null}
-                    <span className="lc-ov-session-title">{s.title}</span>
-                    {s.isCurrent ? (
-                      <span className="lc-br-tag" style={{ color: 'var(--color-blue-500)' }}>
-                        当前
-                      </span>
-                    ) : null}
-                    {s.archived ? <span className="lc-br-tag">已归档</span> : null}
-                  </div>
-
-                  <div className="lc-ov-session-body">
-                    <Donut
-                      slices={partsOf(s.breakdown).map((p) => ({
-                        key: p.key,
-                        color: p.color,
-                        value: p.value,
-                        label: catLabelOf(locale, p.key as Parameters<typeof catLabelOf>[1]),
-                      }))}
-                      size={62}
-                      centerBold={fmtCompact(s.currentPromptTokens)}
-                      centerSub={fmtPct(s.occupancyPct, 0)}
-                    />
-                    <div className="lc-ov-session-meta">
-                      <div>
-                        <b style={{ color: 'var(--lc-fg)' }}>{s.shortModel}</b> · {fmtRelativeTime(s.updatedAt, locale)}
-                      </div>
-                      <div>
-                        {fmtCompact(s.turns)} 轮 · {fmtCompact(s.steps)} 步 · 命中 {fmtPct(s.cacheHitRate * 100)}
-                      </div>
-                      <div
-                        title={`新输入 ${fmtNum(s.inputTokens)} + Cache ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`}
-                      >
-                        消耗 <b style={{ color: 'var(--lc-fg)' }}>{fmtCompact(s.billedTokens)}</b>（入{' '}
-                        {fmtCompact(s.inputTokens + s.cacheReadTokens)} / 出 {fmtCompact(s.outputTokens)}）
-                      </div>
-                      <div className="lc-ov-session-tags">
-                        <span className="lc-proj-tag" title={s.projectPath || s.project}>
+                      <div className="lc-ov-session-sub">
+                        <span className="lc-ov-session-proj" title={s.projectPath || s.project}>
                           {s.project}
                         </span>
-                        <span className="spacer" />
-                        <button
-                          type="button"
-                          className="lc-pill-btn"
-                          style={{ padding: '1px 7px', fontSize: 10 }}
-                          onClick={() => onInspectSession(s.id)}
-                        >
-                          {s.isCurrent ? '查看总览' : '查看上下文'}
-                        </button>
-                        {!isHost ? (
-                          <button
-                            type="button"
-                            className="lc-pill-btn muted"
-                            style={{ padding: '1px 7px', fontSize: 10 }}
-                            onClick={() => {
-                              if (!openHostConversation(s.id)) {
-                                onToast('打开会话需在 Antigravity 桌面端中运行');
-                              }
-                            }}
-                          >
-                            {t('fleet.openConv')}
-                          </button>
-                        ) : null}
+                        <span className="lc-ov-session-sep" aria-hidden="true">·</span>
+                        <span className="lc-ov-session-model" title={s.model || s.shortModel}>
+                          {s.shortModel}
+                        </span>
+                        <span className="lc-ov-session-sep" aria-hidden="true">·</span>
+                        <span className="lc-ov-session-time">{fmtRelativeTime(s.updatedAt, locale)}</span>
                       </div>
+
+                      <div className="lc-ov-session-body">
+                        <Donut
+                          slices={partsOf(s.breakdown).map((p) => ({
+                            key: p.key,
+                            color: p.color,
+                            value: p.value,
+                            label: catLabelOf(locale, p.key as Parameters<typeof catLabelOf>[1]),
+                          }))}
+                          size={62}
+                          centerBold={fmtCompact(s.currentPromptTokens)}
+                          centerSub={fmtPct(s.occupancyPct, 0)}
+                        />
+                        <div className="lc-ov-session-meta">
+                          <div title={`共 ${fmtNum(s.turns)} 轮对话 · ${fmtNum(s.steps)} 次模型请求`}>
+                            {fmtCompact(s.turns)} 轮 · 缓存命中 {fmtPct(s.cacheHitRate * 100)}
+                          </div>
+                          <div
+                            title={`新输入 ${fmtNum(s.inputTokens)} + 缓存读取 ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`}
+                          >
+                            消耗 <b style={{ color: 'var(--lc-fg)' }}>{fmtCompact(s.billedTokens)}</b>（输入{' '}
+                            {fmtCompact(s.inputTokens + s.cacheReadTokens)} · 输出 {fmtCompact(s.outputTokens)}）
+                          </div>
+                          <div className="lc-ov-session-actions">
+                            <button
+                              type="button"
+                              className="lc-pill-btn"
+                              style={{ padding: '1px 7px', fontSize: 10 }}
+                              onClick={() => onInspectSession(s.id)}
+                            >
+                              {s.isCurrent ? '查看总览' : '查看上下文'}
+                            </button>
+                            {!isHost ? (
+                              <button
+                                type="button"
+                                className="lc-pill-btn muted"
+                                style={{ padding: '1px 7px', fontSize: 10 }}
+                                onClick={() => {
+                                  if (!openHostConversation(s.id)) {
+                                    onToast('打开会话需在 Antigravity 桌面端中运行');
+                                  }
+                                }}
+                              >
+                                {t('fleet.openConv')}
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+
+                      {showLastUser ? (
+                        <div className="lc-ov-session-last" title={`最近用户输入：${s.lastUser}`}>
+                          <span className="lc-ov-session-last-tag">最近：</span>
+                          <span className="lc-ov-session-last-txt">{s.lastUser}</span>
+                        </div>
+                      ) : null}
                     </div>
-                  </div>
+                  );
+                })}
+              </div>
+            )}
 
-                  {s.lastUser ? <div className="lc-ov-session-last">{s.lastUser}</div> : null}
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {totalPages > 1 ? (
-          <div className="lc-ov-pager">
-            <button
-              type="button"
-              className="lc-gran-btn"
-              disabled={safePage <= 1}
-              onClick={() => setPage(Math.max(1, safePage - 1))}
-            >
-              ‹ 上一页
-            </button>
-            <span>
-              第 {safePage} / {totalPages} 页
-            </span>
-            <button
-              type="button"
-              className="lc-gran-btn"
-              disabled={safePage >= totalPages}
-              onClick={() => setPage(Math.min(totalPages, safePage + 1))}
-            >
-              下一页 ›
-            </button>
-          </div>
+            {totalPages > 1 ? (
+              <div className="lc-ov-pager">
+                <button
+                  type="button"
+                  className="lc-gran-btn"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage(Math.max(1, safePage - 1))}
+                >
+                  ‹ 上一页
+                </button>
+                <span>
+                  第 {safePage} / {totalPages} 页
+                </span>
+                <button
+                  type="button"
+                  className="lc-gran-btn"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage(Math.min(totalPages, safePage + 1))}
+                >
+                  下一页 ›
+                </button>
+              </div>
+            ) : null}
+          </>
         ) : null}
       </Card>
     </div>
@@ -714,42 +758,58 @@ function TallyTile(props: {
   formatRight: (r: InsightsTallyRow) => string;
 }) {
   const { title, rows, selected, onPick, valueOf, formatRight } = props;
+  const [open, setOpen] = useState(false);
   const maxVal = Math.max(1, ...rows.map((r) => valueOf(r)));
+  const topLabel = selected || rows[0]?.name || '';
 
   return (
-    <Card
-      title={title}
-      right={<span className="lc-card-sub">{rows.length}</span>}
-      className="lc-ov-tile"
-    >
-      <div className="lc-ov-tile-body">
-        {rows.length === 0 ? (
-          <div className="lc-empty">—</div>
-        ) : (
-          rows.map((r) => {
-            const on = selected === r.name;
-            const col = nameColor(r.name);
-            const pct = Math.max(3, Math.round((valueOf(r) / maxVal) * 100));
-            return (
-              <button
-                key={r.name}
-                type="button"
-                className={`lc-ov-tally ${on ? 'lc-ov-tally-on' : ''}`}
-                title={r.path ? `${r.name}\n${r.path}` : r.description || r.name}
-                onClick={() => onPick(r.name)}
-              >
-                <span className="lc-ov-tally-dot" style={{ background: col }} />
-                <span className="lc-ov-tally-name">{r.name}</span>
-                <span className="lc-ov-tally-n">{formatRight(r)}</span>
-                <span
-                  className="lc-ov-tally-bar"
-                  style={{ width: `calc((100% - 12px) * ${(pct / 100).toFixed(3)})`, background: col }}
-                />
-              </button>
-            );
-          })
-        )}
-      </div>
+    <Card className={`lc-ov-tile ${open ? '' : 'collapsed'}`}>
+      <button
+        type="button"
+        className="lc-ov-tile-head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        title={open ? `收起${title}` : `展开${title}（共 ${rows.length} 项）`}
+      >
+        <span className={`ci-chevron ${open ? 'open' : ''}`}>▸</span>
+        <span className="lc-ov-tile-title">{title}</span>
+        <span className="lc-ov-tile-summary">
+          {!open && topLabel ? (
+            <span className={`lc-ov-tile-top ${selected ? 'selected' : ''}`}>{topLabel}</span>
+          ) : null}
+          <span className="lc-ov-tile-cnt">{rows.length}</span>
+        </span>
+      </button>
+      {open ? (
+        <div className="lc-ov-tile-body">
+          {rows.length === 0 ? (
+            <div className="lc-empty">—</div>
+          ) : (
+            rows.map((r) => {
+              const on = selected === r.name;
+              const col = nameColor(r.name);
+              const pct = Math.max(3, Math.round((valueOf(r) / maxVal) * 100));
+              return (
+                <button
+                  key={r.name}
+                  type="button"
+                  className={`lc-ov-tally ${on ? 'lc-ov-tally-on' : ''}`}
+                  title={r.path ? `${r.name}\n${r.path}` : r.description || r.name}
+                  onClick={() => onPick(r.name)}
+                >
+                  <span className="lc-ov-tally-dot" style={{ background: col }} />
+                  <span className="lc-ov-tally-name">{r.name}</span>
+                  <span className="lc-ov-tally-n">{formatRight(r)}</span>
+                  <span
+                    className="lc-ov-tally-bar"
+                    style={{ width: `calc((100% - 12px) * ${(pct / 100).toFixed(3)})`, background: col }}
+                  />
+                </button>
+              );
+            })
+          )}
+        </div>
+      ) : null}
     </Card>
   );
 }

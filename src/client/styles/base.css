@@ -81,16 +81,17 @@ button { cursor: pointer; }
   font-variant-numeric: tabular-nums;
 }
 
-/* Segmented Controls (DSH .lc-gran) */
+/* Segmented Controls (unified crisp high-contrast monochrome across Session & Insights) */
 .lc-gran {
   margin-left: auto;
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;
   background: var(--lc-control-track);
   border: var(--lc-line-fine);
   border-radius: 6px;
-  padding: 1px;
+  padding: 2px;
 }
 .lc-gran-inline { margin-left: 0; }
 .lc-gran-btn {
@@ -98,11 +99,11 @@ button { cursor: pointer; }
   background: transparent;
   color: var(--lc-fg-2);
   font-size: 11px;
-  line-height: 1;
-  padding: 4px 7px;
-  border-radius: 5px;
+  line-height: 1.2;
+  padding: 3px 8px;
+  border-radius: 4px;
   white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 .lc-gran-btn:hover { background: var(--lc-hover); color: var(--lc-fg); }
 .lc-gran-btn:disabled { opacity: 0.4; cursor: not-allowed; }

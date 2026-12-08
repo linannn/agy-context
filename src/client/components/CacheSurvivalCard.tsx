@@ -138,12 +138,12 @@ export function CacheSurvivalCard(props: {
   const anyProtectionOn = settings.enabled || settings.softReminders;
   const headerStatusLabel = settings.enabled
     ? settings.softReminders
-      ? `拦截 ${threshold}m · 提醒开`
-      : `拦截 ${threshold}m`
+      ? `空闲>${threshold}分拦截 · 压缩提醒`
+      : `空闲>${threshold}分拦截`
     : settings.softReminders
-      ? '仅压缩提醒'
-      : '均已关';
-  const headerStatusTip = `冷缓存拦截：${settings.enabled ? `已开（>${threshold}m 且 ≥${coldMinLabel}）` : '已关'} · 压缩提醒：${settings.softReminders ? `已开（≥50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、≥75% 每轮或 Gemini 含图）` : '已关'}`;
+      ? '压缩提醒已开'
+      : '保护已关';
+  const headerStatusTip = `冷缓存拦截：${settings.enabled ? `已开（空闲超 ${threshold} 分钟且上下文 ≥${coldMinLabel}）` : '已关'} · 压缩提醒：${settings.softReminders ? `已开（达压缩线 50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、75% 每轮或 Gemini 含图）` : '已关'}`;
 
   return (
     <div id="ci-cache-guard-card" className="lc-cg-wrap">
@@ -151,18 +151,18 @@ export function CacheSurvivalCard(props: {
         title="缓存存活与提醒"
         right={
           <div className="lc-cg-head-right">
-            <span className={`lc-cg-status-badge ${anyProtectionOn ? 'on' : ''}`} title={headerStatusTip}>
-              <span className={`lc-cg-dot ${anyProtectionOn ? 'on' : ''}`} aria-hidden="true" />
-              {headerStatusLabel}
+            <span className={`lc-cg-status-text ${anyProtectionOn ? 'on' : ''}`} title={headerStatusTip}>
+              {anyProtectionOn ? <span className="lc-cg-dot on" aria-hidden="true" /> : null}
+              <span className="lc-cg-status-label">{headerStatusLabel}</span>
             </span>
             <button
               type="button"
               className="lc-cg-collapse-btn"
               aria-expanded={!collapsed}
               onClick={toggleCollapsed}
-              title={collapsed ? '展开配置与各时长明细' : '收起卡片'}
+              title={collapsed ? '查看各时长明细与配置' : '收起为摘要视图'}
             >
-              {collapsed ? '展开 ▾' : '收起 ▴'}
+              {collapsed ? '详情 ▾' : '收起 ▴'}
             </button>
           </div>
         }
@@ -205,89 +205,92 @@ export function CacheSurvivalCard(props: {
           </div>
         ) : (
           <div className="lc-cg-body">
-            {/* Two independent flat controls: Cold-Cache Intercept + Compaction Reminder */}
-            <div className="lc-cg-controls">
-              <div className="lc-cg-ctrl-row">
-                <span className="lc-cg-switch-wrap">
+            {/* Clean native Setting Rows with Toggle Switches */}
+            <div className="lc-cg-settings">
+              <div className="lc-cg-set-item">
+                <div className="lc-cg-set-head">
+                  <div className="lc-cg-set-copy">
+                    <span className="lc-cg-set-title">冷缓存拦截</span>
+                    <span
+                      className="lc-cg-set-desc"
+                      title={`空闲超 ${threshold} 分钟且上下文 ≥${coldMinLabel} 时发前拦截，10 分钟内重发自动放行`}
+                    >
+                      空闲 &gt;{threshold}分 且 ≥{coldMinLabel} 时发前拦截
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    className={`lc-cg-switch-btn ${settings.enabled ? 'on' : ''}`}
-                    aria-pressed={settings.enabled}
-                    aria-describedby="lc-cg-tip-cold"
+                    role="switch"
+                    aria-checked={settings.enabled}
+                    aria-label="冷缓存拦截"
+                    className={`lc-toggle ${settings.enabled ? 'on' : ''}`}
                     onClick={() => onUpdateSettings({ enabled: !settings.enabled })}
                   >
-                    <span className={`lc-cg-dot ${settings.enabled ? 'on' : ''}`} aria-hidden="true" />
-                    <span>冷缓存拦截</span>
+                    <span className="lc-toggle-thumb" aria-hidden="true" />
                   </button>
-                  <div id="lc-cg-tip-cold" className="lc-cg-tip-popover" role="tooltip">
-                    <div className="lc-cg-tip-head">冷缓存拦截（发前暂缓）</div>
-                    <div className="lc-cg-tip-body">
-                      空闲超 {threshold} 分钟且上下文 ≥ {coldMinLabel} 时，发送前先暂缓并提示开新会话（已装 claude-mem 时附交接稿），不消耗额外 token。
-                    </div>
-                    <div className="lc-cg-tip-foot">
-                      10 分钟内重发自动放行 · 当前：{settings.enabled ? '已开启' : '已关闭'}
-                    </div>
-                  </div>
-                </span>
-                <div className={`lc-cg-threshold-group ${settings.enabled ? '' : 'muted'}`}>
-                  <div className="lc-cg-quick-pills" role="group" aria-label="快捷空闲时长">
-                    {QUICK_IDLE_MINUTES.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`lc-cg-pill ${threshold === m ? 'on' : ''}`}
-                        disabled={!settings.enabled}
-                        onClick={() => onUpdateSettings({ coldIdleMinutes: m })}
-                      >
-                        {m}m
-                      </button>
-                    ))}
-                  </div>
-                  <label className="lc-cg-num-wrap" title={`可手动输入 ${CACHE_GUARD_MIN_IDLE_MINUTES}–${CACHE_GUARD_MAX_IDLE_MINUTES} 分钟`}>
-                    <input
-                      type="number"
-                      className="lc-cg-num-input"
-                      min={CACHE_GUARD_MIN_IDLE_MINUTES}
-                      max={CACHE_GUARD_MAX_IDLE_MINUTES}
-                      step={1}
-                      disabled={!settings.enabled}
-                      value={minutesDraft}
-                      aria-label="冷缓存空闲分钟数"
-                      onChange={(e) => setMinutesDraft(e.target.value)}
-                      onBlur={commitMinutesDraft}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.currentTarget.blur();
-                        }
-                      }}
-                    />
-                    <span className="lc-cg-num-unit">分</span>
-                  </label>
                 </div>
+                {settings.enabled ? (
+                  <div className="lc-cg-set-sub">
+                    <span className="lc-cg-set-sub-label">空闲阈值</span>
+                    <div className="lc-cg-threshold-group">
+                      <div className="lc-gran lc-gran-inline" role="group" aria-label="快捷空闲时长">
+                        {QUICK_IDLE_MINUTES.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={`lc-gran-btn ${threshold === m ? 'lc-gran-on' : ''}`}
+                            onClick={() => onUpdateSettings({ coldIdleMinutes: m })}
+                          >
+                            {m}分
+                          </button>
+                        ))}
+                      </div>
+                      <label className="lc-cg-num-wrap" title={`可手动输入 ${CACHE_GUARD_MIN_IDLE_MINUTES}–${CACHE_GUARD_MAX_IDLE_MINUTES} 分钟`}>
+                        <input
+                          type="number"
+                          className="lc-cg-num-input"
+                          min={CACHE_GUARD_MIN_IDLE_MINUTES}
+                          max={CACHE_GUARD_MAX_IDLE_MINUTES}
+                          step={1}
+                          value={minutesDraft}
+                          aria-label="自定义空闲分钟数"
+                          onChange={(e) => setMinutesDraft(e.target.value)}
+                          onBlur={commitMinutesDraft}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                        />
+                        <span className="lc-cg-num-unit">分</span>
+                      </label>
+                    </div>
+                  </div>
+                ) : null}
               </div>
-              <div className="lc-cg-ctrl-row">
-                <span className="lc-cg-switch-wrap">
+
+              <div className="lc-cg-set-item">
+                <div className="lc-cg-set-head">
+                  <div className="lc-cg-set-copy">
+                    <span className="lc-cg-set-title">压缩提醒</span>
+                    <span
+                      className="lc-cg-set-desc"
+                      title={`达到压缩线 50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、75% 每轮，或 Gemini 会话含图（会大幅缩减缓存保存时间）时在回复末尾轻提示，不拦截发送`}
+                    >
+                      50% 每{CACHE_GUARD_HOT_WARN_REPEAT_TURNS}轮、75% 每轮，或 Gemini 含图提示
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    className={`lc-cg-switch-btn ${settings.softReminders ? 'on' : ''}`}
-                    aria-pressed={settings.softReminders}
-                    aria-describedby="lc-cg-tip-soft"
+                    role="switch"
+                    aria-checked={settings.softReminders}
+                    aria-label="压缩提醒"
+                    className={`lc-toggle ${settings.softReminders ? 'on' : ''}`}
                     onClick={() => onUpdateSettings({ softReminders: !settings.softReminders })}
                   >
-                    <span className={`lc-cg-dot ${settings.softReminders ? 'on' : ''}`} aria-hidden="true" />
-                    <span>压缩提醒</span>
+                    <span className="lc-toggle-thumb" aria-hidden="true" />
                   </button>
-                  <div id="lc-cg-tip-soft" className="lc-cg-tip-popover" role="tooltip">
-                    <div className="lc-cg-tip-head">压缩提醒（回复后轻提示）</div>
-                    <div className="lc-cg-tip-body">
-                      上下文达压缩线 50% 后每 {CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮轻提示，达 75% 后每轮提示；Gemini 会话含图（会大幅缩减缓存保存时间）时也会在回复末尾提示执行 /compact。
-                    </div>
-                    <div className="lc-cg-tip-foot">
-                      不拦截、不打断发送 · 当前：{settings.softReminders ? '已开启' : '已关闭'}
-                    </div>
-                  </div>
-                </span>
-                <span className="lc-cg-ctrl-hint">50% 每{CACHE_GUARD_HOT_WARN_REPEAT_TURNS}轮 · 75% 每轮 · Gemini 含图</span>
+                </div>
               </div>
             </div>
 

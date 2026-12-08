@@ -151,7 +151,7 @@ export function UsageQuotaCard(props: {
               onClick={() => setPickerOpen((v) => !v)}
               title="勾选需要显示的额度项（同步影响顶栏额度胶囊）"
             >
-              {isFiltered ? `显示 ${activeSet.size}/${allBucketIds.length}` : '显示项'}
+              {isFiltered ? `显示 ${activeSet.size}/${allBucketIds.length}` : '显示项'} {pickerOpen ? '▴' : '▾'}
             </button>
           ) : null}
         </div>
@@ -174,23 +174,16 @@ export function UsageQuotaCard(props: {
                   onClick={() => toggleBucket(b.id)}
                   title={isLastChecked ? '至少保留 1 项显示' : `${g.name} - ${bucketFullLabel(b)}`}
                 >
-                  <span className="lc-quota-check" aria-hidden="true">
-                    {checked ? '✓' : ''}
-                  </span>
+                  {checked ? (
+                    <span className="lc-quota-check" aria-hidden="true">
+                      ✓
+                    </span>
+                  ) : null}
                   <span>{label}</span>
                 </button>
               );
             }),
           )}
-          {isFiltered ? (
-            <button
-              type="button"
-              className="lc-quota-reset-btn"
-              onClick={() => onChangeSelectedBucketIds([])}
-            >
-              全部显示
-            </button>
-          ) : null}
         </div>
       ) : null}
 

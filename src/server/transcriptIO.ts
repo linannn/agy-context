@@ -536,6 +536,61 @@ export function peekConversationPromptSnippet(appData: string, convId: string): 
   }
 }
 
+const SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
+
+/**
+ * Inspect the head of a transcript to detect subagent / swarm worker sessions
+ * (dispatched via SYSTEM_MESSAGE `[Message] ... sender=...` without an explicit USER_INPUT).
+ */
+export function peekConversationIsSubagent(appData: string, convId: string): boolean {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return false;
+  let fd: number | undefined;
+  try {
+    fd = openSync(resolved.path, 'r');
+    const maxBytes = Math.min(resolved.stat.size, 131072);
+    if (maxBytes <= 0) return false;
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const text = buf.subarray(0, bytesRead).toString('utf-8').replace(/^\uFEFF/, '');
+    const lines = text.split('\n');
+    let scanned = 0;
+    let sawSubagentDispatch = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      scanned++;
+      if (scanned > 32) break;
+      try {
+        const obj = JSON.parse(trimmed) as { type?: string; content?: unknown };
+        if (obj?.type === 'USER_INPUT') {
+          return false;
+        }
+        if (
+          obj?.type === 'SYSTEM_MESSAGE' &&
+          typeof obj.content === 'string' &&
+          SUBAGENT_DISPATCH_MSG_RE.test(obj.content)
+        ) {
+          sawSubagentDispatch = true;
+        }
+      } catch {
+        // ignore truncated final line or corrupt entry
+      }
+    }
+    return sawSubagentDispatch;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 const RECENT_DIR_CACHE_TTL_MS = 6_000;
 let recentDirCache: { key: string; fetchedAt: number; entries: DiscoveredConversation[] } | null = null;
 

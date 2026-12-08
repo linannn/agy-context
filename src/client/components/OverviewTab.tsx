@@ -349,6 +349,7 @@ export function OverviewTab(props: {
   const shownBreakdownParts = isCumulativeBreakdown ? cumulativeSortedParts : usedSortedParts;
   const shownBreakdownTotal = isCumulativeBreakdown ? cumulativeBreakdown.total : usedBreakdownTotal;
   const shownBreakdownHover = isCumulativeBreakdown ? hoverCumCat : hoverCat;
+  const breakdownMinRows = Math.max(usedSortedParts.length, cumulativeSortedParts.length);
   const handleBreakdownHover = (k: string | null) => {
     const bucket = k as OverviewBucketKey | null;
     if (isCumulativeBreakdown) {
@@ -474,6 +475,14 @@ export function OverviewTab(props: {
                   title="刚完成 /compact，尚未有下一次模型请求；当前按「上轮系统底座 + 压缩摘要」预估，下条消息后自动校准为实测值"
                 >
                   压缩后预估
+                </span>
+              ) : null}
+              {s.hasPendingTail && s.pendingTailEstTokens > 0 ? (
+                <span
+                  className="ci-tag-pending"
+                  title={`本地已有未送入模型的尾部步骤约 ${fmtNum(s.pendingTailEstTokens)} tokens，将在下次模型请求时计入上下文`}
+                >
+                  待发 ~{fmtCompact(s.pendingTailEstTokens)}
                 </span>
               ) : null}
             </div>
@@ -842,7 +851,7 @@ export function OverviewTab(props: {
           <div className="ci-card-head-stack">
             <h2 className="ci-card-title">上下文分类占比</h2>
             <span
-              className="ci-card-sub"
+              className="ci-card-sub ci-card-sub-ellipsis"
               title={
                 isCumulativeBreakdown
                   ? `全会话 ${fmtNum(cumulativeBreakdown.requestCount)} 次模型请求的输入分类累加，共 ${fmtNum(cumulativeBreakdown.total)} tokens（输入 + Cache${c.compactions > 0 ? `，含 ${c.compactions} 次压缩前历史` : ''}；不含模型生成输出；点击扇区或条目跳检视查看全部步骤）`
@@ -853,9 +862,9 @@ export function OverviewTab(props: {
             >
               {isCumulativeBreakdown
                 ? cumulativeBreakdown.requestCount > 0
-                  ? `全会话累计输入 · ${fmtCompact(cumulativeBreakdown.total)}（${fmtNum(cumulativeBreakdown.requestCount)} 次请求）`
-                  : '全会话累计输入 · 暂无请求'
-                : `按占比排序 · ${isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}`}
+                  ? `累计输入 · ${fmtCompact(cumulativeBreakdown.total)} · ${fmtNum(cumulativeBreakdown.requestCount)} 次`
+                  : '累计输入 · 暂无请求'
+                : `当前窗口 · ${isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}`}
             </span>
           </div>
           <div className="ci-seg" role="group" aria-label="上下文分类统计范围">
@@ -880,7 +889,14 @@ export function OverviewTab(props: {
           </div>
         </div>
         {shownBreakdownParts.length === 0 ? (
-          <div className="ci-card-sub">
+          <div
+            className="ci-card-sub ci-donut-empty"
+            style={
+              breakdownMinRows > 0
+                ? { minHeight: `${Math.max(104, breakdownMinRows * 21 - 2)}px` }
+                : undefined
+            }
+          >
             {isCumulativeBreakdown ? '暂无历史请求累计分类数据' : '暂无活跃上下文分类数据'}
           </div>
         ) : (
@@ -910,6 +926,7 @@ export function OverviewTab(props: {
               />
               <SliceList
                 total={shownBreakdownTotal}
+                minRows={breakdownMinRows}
                 hoverKey={shownBreakdownHover}
                 onHoverKey={handleBreakdownHover}
                 onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey, isCumulativeBreakdown ? 'all' : 'active')}
@@ -942,25 +959,6 @@ export function OverviewTab(props: {
             </div>
           </div>
         )}
-        {!isCumulativeBreakdown && (isEstimated || (s.hasPendingTail && s.pendingTailEstTokens > 0)) ? (
-          <div
-            className="ci-pending-note"
-            title={[
-              isEstimated ? '刚完成 /compact，按「上轮系统底座 + 压缩摘要」预估，下次模型请求后自动校准为实测值' : '',
-              s.hasPendingTail && s.pendingTailEstTokens > 0
-                ? `另有未发送尾部步骤约 ${fmtNum(s.pendingTailEstTokens)} tokens，将在下次模型调用时计入`
-                : '',
-            ]
-              .filter(Boolean)
-              .join('；')}
-          >
-            {isEstimated && s.hasPendingTail && s.pendingTailEstTokens > 0
-              ? `压缩后预估（下轮校准）· 待发 ~${fmtCompact(s.pendingTailEstTokens)}`
-              : isEstimated
-                ? '压缩后预估，下轮请求校准'
-                : `待发增量 ~${fmtCompact(s.pendingTailEstTokens)}，下轮计入`}
-          </div>
-        ) : null}
       </section>
 
       {/* 4. Session Cumulative Token Consumption Card (Input / Cache / Output breakdown) */}
@@ -1049,7 +1047,7 @@ export function OverviewTab(props: {
                         {isCur ? <span className="ci-tag-primary">当前</span> : null}
                       </span>
                       <span>
-                        累计命中 <strong>{hitPct}%</strong> · {m.turns} 步
+                        缓存命中 <strong>{hitPct}%</strong> · {m.turns} 次请求
                       </span>
                     </div>
                     <div className="ci-model-hit-row">
@@ -1068,7 +1066,7 @@ export function OverviewTab(props: {
                         最新上下文: <strong>{fmtCompact(m.latestPromptTokens)}</strong>
                       </span>
                       <span>
-                        未命中: <strong>{fmtCompact(m.inputTokens)}</strong>
+                        未命中缓存: <strong>{fmtCompact(m.inputTokens)}</strong>
                       </span>
                       <span>
                         输出: <strong>{fmtCompact(m.outputTokens)}</strong>
