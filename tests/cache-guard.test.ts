@@ -86,7 +86,7 @@ test('Cache Guard shared config resolves identical file for hook PLUGIN_DATA and
     resetCacheGuardSettingsForTests();
     assert.deepEqual(getCacheGuardSettings(), DEFAULT_CACHE_GUARD_SETTINGS);
     assert.deepEqual(sanitizeCacheGuardSettings({ coldIdleMinutes: 999, enabled: 'no' }), {
-      enabled: true,
+      enabled: false,
       coldIdleMinutes: 60,
       softReminders: true,
     });
@@ -130,29 +130,38 @@ test('PreInvocation guards skip tool loops, subagents, slash commands, disabled 
       { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\n/tmp/foo.md read\n</USER_REQUEST>' },
     ]);
 
-    // Tool loop (invocationNum > 0) -> pass
+    // Default config (cold intercept off by default, soft reminders on) -> pass without blocking
+    assert.deepEqual(
+      await evaluatePreInvocation(
+        { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next', invocationNum: 0 },
+        { now, pluginDataDir, handoffsDir: join(root, 'handoffs'), configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Tool loop (invocationNum > 0) -> pass even when cold intercept is enabled
     assert.deepEqual(
       await evaluatePreInvocation(
         { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next', invocationNum: 1 },
-        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true } },
       ),
       {},
     );
 
-    // Subagent (rootConversationId !== conversationId) -> pass
+    // Subagent (rootConversationId !== conversationId) -> pass even when cold intercept is enabled
     assert.deepEqual(
       await evaluatePreInvocation(
         { conversationId: convId, rootConversationId: rootId, transcriptPath, lastUserInput: 'next', invocationNum: 0 },
-        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true } },
       ),
       {},
     );
 
-    // Slash command /compact -> pass
+    // Slash command /compact -> pass even when cold intercept is enabled
     assert.deepEqual(
       await evaluatePreInvocation(
         { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: '/compact', invocationNum: 0 },
-        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true } },
       ),
       {},
     );
@@ -182,6 +191,7 @@ test('PreInvocation guards skip tool loops, subagents, slash commands, disabled 
         handoffsDir: join(root, 'handoffs'),
         claudeMemSettingsPath: join(root, 'missing-claude-mem.json'),
         configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
         fetchImpl: mockFetch,
       },
     );
@@ -201,7 +211,7 @@ test('PreInvocation guards skip tool loops, subagents, slash commands, disabled 
     assert.deepEqual(
       await evaluatePreInvocation(
         { conversationId: cpConvId, rootConversationId: cpConvId, transcriptPath: cpTranscript, lastUserInput: 'continue', invocationNum: 0 },
-        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true } },
       ),
       {},
     );
@@ -285,6 +295,7 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
         pluginDataDir,
         handoffsDir,
         configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
         claudeMemSettingsPath: memSettings,
         fetchImpl: mockFetch,
       },
@@ -323,6 +334,7 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
         pluginDataDir,
         handoffsDir,
         configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
         claudeMemSettingsPath: memSettings,
         fetchImpl: mockFetch,
       },
@@ -355,6 +367,7 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
         pluginDataDir,
         handoffsDir,
         configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
         claudeMemSettingsPath: join(root, 'nonexistent-claude-mem.json'),
         fetchImpl: guardFetch,
       },
@@ -390,6 +403,7 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
         pluginDataDir,
         handoffsDir,
         configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
         claudeMemSettingsPath: memSettings,
         fetchImpl: failFetch,
       },
@@ -754,12 +768,12 @@ test('Review regressions: symlink handoff dir guard, GC safety, claude-mem host/
     ]);
     const expBlock1 = await evaluatePreInvocation(
       { conversationId: expConv, rootConversationId: expConv, transcriptPath: expTranscript, lastUserInput: 'go', invocationNum: 0 },
-      { now, pluginDataDir, handoffsDir, claudeMemSettingsPath: join(root, 'none.json'), configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      { now, pluginDataDir, handoffsDir, claudeMemSettingsPath: join(root, 'none.json'), configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true } },
     );
     assert.equal(expBlock1.terminationBehavior, 'terminate');
     const expBlock2 = await evaluatePreInvocation(
       { conversationId: expConv, rootConversationId: expConv, transcriptPath: expTranscript, lastUserInput: 'go', invocationNum: 0 },
-      { now: now + 11 * 60_000, pluginDataDir, handoffsDir, claudeMemSettingsPath: join(root, 'none.json'), configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      { now: now + 11 * 60_000, pluginDataDir, handoffsDir, claudeMemSettingsPath: join(root, 'none.json'), configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true } },
     );
     assert.equal(expBlock2.terminationBehavior, 'terminate', 'pass ticket must expire after 10m');
 

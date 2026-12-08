@@ -15,21 +15,24 @@ import { fmtCompact, fmtNum } from '../../shared/format.ts';
 import { Card } from './Primitives.tsx';
 
 const QUICK_IDLE_MINUTES = [15, 30, 45, 60] as const;
-const COLLAPSE_PREF_KEY = 'agy-context:cache-survival-collapsed:v1';
+const COLLAPSE_PREF_KEY = 'agy-context:cache-survival-collapsed:v2';
 
 function loadCollapsed(): boolean {
   try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(COLLAPSE_PREF_KEY) === '1';
+    if (typeof localStorage === 'undefined') return true;
+    const raw = localStorage.getItem(COLLAPSE_PREF_KEY);
+    if (raw === '0') return false;
+    if (raw === '1') return true;
+    return true;
   } catch {
-    return false;
+    return true;
   }
 }
 
 function saveCollapsed(collapsed: boolean): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    if (collapsed) localStorage.setItem(COLLAPSE_PREF_KEY, '1');
-    else localStorage.removeItem(COLLAPSE_PREF_KEY);
+    localStorage.setItem(COLLAPSE_PREF_KEY, collapsed ? '1' : '0');
   } catch {
     // ignore storage errors
   }
@@ -46,11 +49,18 @@ export function CacheSurvivalCard(props: {
   survival?: CacheSurvivalSummary;
   settings: CacheGuardSettings;
   onUpdateSettings: (patch: Partial<CacheGuardSettings>) => void;
+  autoExpand?: boolean;
 }) {
-  const { survival, settings, onUpdateSettings } = props;
-  const [collapsed, setCollapsed] = useState<boolean>(() => loadCollapsed());
+  const { survival, settings, onUpdateSettings, autoExpand = false } = props;
+  const [collapsed, setCollapsed] = useState<boolean>(() => (autoExpand ? false : loadCollapsed()));
   const [selectedFamily, setSelectedFamily] = useState<'all' | CacheSurvivalModelFamily>('all');
   const [minutesDraft, setMinutesDraft] = useState<string>(() => String(settings.coldIdleMinutes));
+
+  useEffect(() => {
+    if (autoExpand) {
+      setCollapsed(false);
+    }
+  }, [autoExpand]);
 
   useEffect(() => {
     setMinutesDraft(String(settings.coldIdleMinutes));
@@ -137,7 +147,7 @@ export function CacheSurvivalCard(props: {
   return (
     <div id="ci-cache-guard-card" className="lc-cg-wrap">
       <Card
-        title="缓存保护"
+        title="缓存存活与提醒"
         right={
           <div className="lc-cg-head-right">
             <span className={`lc-cg-status-badge ${anyProtectionOn ? 'on' : ''}`} title={headerStatusTip}>
@@ -197,16 +207,27 @@ export function CacheSurvivalCard(props: {
             {/* Two independent flat controls: Cold-Cache Intercept + Compaction Reminder */}
             <div className="lc-cg-controls">
               <div className="lc-cg-ctrl-row">
-                <button
-                  type="button"
-                  className={`lc-cg-switch-btn ${settings.enabled ? 'on' : ''}`}
-                  aria-pressed={settings.enabled}
-                  onClick={() => onUpdateSettings({ enabled: !settings.enabled })}
-                  title={`空闲超 ${threshold}m 且上下文 ≥ ${coldMinLabel} 时，发送前暂缓并生成交接稿（10 分钟内重发自动放行）`}
-                >
-                  <span className={`lc-cg-dot ${settings.enabled ? 'on' : ''}`} aria-hidden="true" />
-                  冷缓存拦截
-                </button>
+                <span className="lc-cg-switch-wrap">
+                  <button
+                    type="button"
+                    className={`lc-cg-switch-btn ${settings.enabled ? 'on' : ''}`}
+                    aria-pressed={settings.enabled}
+                    aria-describedby="lc-cg-tip-cold"
+                    onClick={() => onUpdateSettings({ enabled: !settings.enabled })}
+                  >
+                    <span className={`lc-cg-dot ${settings.enabled ? 'on' : ''}`} aria-hidden="true" />
+                    <span>冷缓存拦截</span>
+                  </button>
+                  <div id="lc-cg-tip-cold" className="lc-cg-tip-popover" role="tooltip">
+                    <div className="lc-cg-tip-head">冷缓存拦截（发前暂缓）</div>
+                    <div className="lc-cg-tip-body">
+                      空闲超 {threshold} 分钟且上下文 ≥ {coldMinLabel} 时，发送前先暂缓并提示开新会话（已装 claude-mem 时附交接稿），不消耗额外 token。
+                    </div>
+                    <div className="lc-cg-tip-foot">
+                      10 分钟内重发自动放行 · 当前：{settings.enabled ? '已开启' : '已关闭'}
+                    </div>
+                  </div>
+                </span>
                 <div className={`lc-cg-threshold-group ${settings.enabled ? '' : 'muted'}`}>
                   <div className="lc-cg-quick-pills" role="group" aria-label="快捷空闲时长">
                     {QUICK_IDLE_MINUTES.map((m) => (
@@ -244,16 +265,27 @@ export function CacheSurvivalCard(props: {
                 </div>
               </div>
               <div className="lc-cg-ctrl-row">
-                <button
-                  type="button"
-                  className={`lc-cg-switch-btn ${settings.softReminders ? 'on' : ''}`}
-                  aria-pressed={settings.softReminders}
-                  onClick={() => onUpdateSettings({ softReminders: !settings.softReminders })}
-                  title="独立于冷缓存拦截：上下文占压缩线 50%/75% 或含图时，回复末尾不中断提醒 /compact"
-                >
-                  <span className={`lc-cg-dot ${settings.softReminders ? 'on' : ''}`} aria-hidden="true" />
-                  压缩提醒
-                </button>
+                <span className="lc-cg-switch-wrap">
+                  <button
+                    type="button"
+                    className={`lc-cg-switch-btn ${settings.softReminders ? 'on' : ''}`}
+                    aria-pressed={settings.softReminders}
+                    aria-describedby="lc-cg-tip-soft"
+                    onClick={() => onUpdateSettings({ softReminders: !settings.softReminders })}
+                  >
+                    <span className={`lc-cg-dot ${settings.softReminders ? 'on' : ''}`} aria-hidden="true" />
+                    <span>压缩提醒</span>
+                  </button>
+                  <div id="lc-cg-tip-soft" className="lc-cg-tip-popover" role="tooltip">
+                    <div className="lc-cg-tip-head">压缩提醒（回复后轻提示）</div>
+                    <div className="lc-cg-tip-body">
+                      上下文占压缩线 50% / 75%，或含图且上下文偏高时，在回复末尾提示执行 /compact。
+                    </div>
+                    <div className="lc-cg-tip-foot">
+                      不拦截、不打断发送 · 当前：{settings.softReminders ? '已开启' : '已关闭'}
+                    </div>
+                  </div>
+                </span>
                 <span className="lc-cg-ctrl-hint">占压缩线 50%/75% 或含图时提醒 /compact</span>
               </div>
             </div>

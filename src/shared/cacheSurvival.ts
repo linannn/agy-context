@@ -15,7 +15,7 @@ export const CACHE_GUARD_HOT_RATIOS = [0.5, 0.75] as const;
 export const CACHE_GUARD_MEDIA_CTX_THRESHOLD = 120_000;
 
 export const DEFAULT_CACHE_GUARD_SETTINGS: CacheGuardSettings = {
-  enabled: true,
+  enabled: false,
   coldIdleMinutes: CACHE_GUARD_DEFAULT_IDLE_MINUTES,
   softReminders: true,
 };

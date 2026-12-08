@@ -13,7 +13,7 @@ var CACHE_GUARD_COLD_HIGH_TOKENS = 25e4;
 var CACHE_GUARD_HOT_RATIOS = [0.5, 0.75];
 var CACHE_GUARD_MEDIA_CTX_THRESHOLD = 12e4;
 var DEFAULT_CACHE_GUARD_SETTINGS = {
-  enabled: true,
+  enabled: false,
   coldIdleMinutes: CACHE_GUARD_DEFAULT_IDLE_MINUTES,
   softReminders: true
 };

@@ -1159,6 +1159,7 @@ export function App() {
             onChangeSelectedQuotaIds={handleChangeSelectedQuotaIds}
             cacheGuard={cacheGuard}
             onUpdateCacheGuard={handleUpdateCacheGuard}
+            autoExpandCacheGuard={scrollCacheGuardNonce > 0}
             preset={insightsPreset}
             onPresetChange={setInsightsPreset}
             onRefresh={() => {

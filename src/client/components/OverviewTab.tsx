@@ -111,6 +111,7 @@ export function OverviewTab(props: {
   } = props;
   const [hoverCat, setHoverCat] = useState<OverviewBucketKey | null>(null);
   const [hoverFree, setHoverFree] = useState(false);
+  const [hoverBase, setHoverBase] = useState<'line' | 'stat' | null>(null);
   const [hoverIo, setHoverIo] = useState<string | null>(null);
   const [gridOpenConvId, setGridOpenConvId] = useState<string | null>(null);
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
@@ -120,6 +121,7 @@ export function OverviewTab(props: {
     setGridOpenConvId((prev) => (prev === snap.conversationId ? prev : null));
     setHoverCat(null);
     setHoverFree(false);
+    setHoverBase(null);
     setHoverIo(null);
   }, [snap.conversationId]);
 
@@ -155,8 +157,8 @@ export function OverviewTab(props: {
     if (!cacheGuard.enabled) {
       return {
         tone: 'off' as const,
-        label: cacheGuard.softReminders ? '冷拦截关' : '缓存保护关',
-        tipHead: cacheGuard.softReminders ? '冷缓存拦截已关闭（压缩提醒仍开启）' : '缓存保护已关闭',
+        label: cacheGuard.softReminders ? '冷拦截关' : '缓存提醒关',
+        tipHead: cacheGuard.softReminders ? '冷缓存拦截已关闭（压缩提醒已开）' : '缓存提醒已关闭',
         tipBody: `开启冷缓存拦截后，空闲超 ${thresholdMin}m 且上下文 ≥ ${coldMinLabel} 时发前暂缓`,
         tipFoot: '点击前往「洞察」开启与配置 →',
       };
@@ -164,7 +166,7 @@ export function OverviewTab(props: {
     if (s.running) {
       return {
         tone: 'warm' as const,
-        label: '缓存保护中',
+        label: '缓存活跃',
         tipHead: `冷缓存拦截已开启（${thresholdMin}m）`,
         tipBody: '当前会话执行中，缓存保持活跃',
         tipFoot: '点击前往「洞察」配置与查看统计 →',
@@ -182,7 +184,7 @@ export function OverviewTab(props: {
     if (lastAct <= 0) {
       return {
         tone: 'warm' as const,
-        label: '缓存保护就绪',
+        label: '缓存提醒就绪',
         tipHead: `冷缓存拦截已开启（${thresholdMin}m）`,
         tipBody: '发送首条消息后开始计算空闲时长',
         tipFoot: '点击前往「洞察」配置与查看统计 →',
@@ -336,6 +338,33 @@ export function OverviewTab(props: {
   const gridOpen = gridOpenConvId === snap.conversationId;
   const hoveredPart = hoverCat ? parts.find((p) => p.key === hoverCat && p.value > 0) || null : null;
 
+  const baseTokens = Math.max(0, snap.current.system || 0);
+  const reclaimableTokens = Math.max(0, used - baseTokens);
+  const barSegments = useMemo(
+    () =>
+      parts
+        .filter((p) => p.value > 0)
+        .map((p) => ({
+          ...p,
+          widthPct: Math.max(0.4, (p.value / barDenom) * 100),
+        })),
+    [parts, barDenom],
+  );
+  const baseLinePct = useMemo(() => {
+    if (baseTokens <= 0) return 0;
+    const sum = barSegments
+      .filter((p) => p.key === 'system' || p.key === 'rules')
+      .reduce((acc, p) => acc + p.widthPct, 0);
+    const totalPct = barSegments.reduce((acc, p) => acc + p.widthPct, 0);
+    return Math.min(100, totalPct > 100 ? (sum / totalPct) * 100 : sum);
+  }, [barSegments, baseTokens]);
+  const baseThresholdPct = (baseTokens / effectiveBudget) * 100;
+  const isHoverBase = hoverBase !== null;
+  const baseTip =
+    baseTokens > 0
+      ? `新会话起步约 ${fmtNum(baseTokens)} tokens（系统底座 + Rules，占压缩线 ${fmtPct(baseThresholdPct)}）；现在换新会话预计可省约 ${fmtNum(reclaimableTokens)} tokens（不含交接稿）`
+      : '';
+
   const cumHitRate = s.sessionCacheHitRate ?? 0;
   const cumHit = (cumHitRate * 100).toFixed(1);
   const lastHit = ((s.latestCacheHitRate ?? 0) * 100).toFixed(1);
@@ -410,7 +439,7 @@ export function OverviewTab(props: {
               }
             >
               {isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}{' '}
-              <span className="ci-usage-cap">/ ~{fmtCompact(effectiveBudget)}</span>
+              <span className="ci-usage-cap" title={thresholdHint}>/ ~{fmtCompact(effectiveBudget)}</span>
             </div>
           </div>
           <div className="ci-progress-right">
@@ -431,40 +460,66 @@ export function OverviewTab(props: {
               setHoverFree(false);
             }}
           >
-            {parts
-              .filter((p) => p.value > 0)
-              .map((p) => {
-                const w = Math.max(0.4, (p.value / barDenom) * 100);
-                const dimmed = (hoverCat !== null && hoverCat !== p.key) || hoverFree;
-                const active = hoverCat === p.key;
-                const segLabel = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`;
-                return (
-                  <button
-                    key={p.key}
-                    type="button"
-                    className={`ci-bar-seg ${dimmed ? 'dim' : ''} ${active ? 'on' : ''}`}
-                    style={{ width: `${w.toFixed(3)}%`, background: p.color }}
-                    aria-label={segLabel}
-                    title={segLabel}
-                    onMouseEnter={() => {
-                      setHoverFree(false);
-                      setHoverCat(p.key);
-                    }}
-                    onClick={() => onJumpCategory(p.key)}
-                  />
-                );
-              })}
+            {barSegments.map((p) => {
+              const isBaseSeg = p.key === 'system' || p.key === 'rules';
+              const dimmed =
+                (hoverCat !== null && hoverCat !== p.key) ||
+                hoverFree ||
+                (isHoverBase && !isBaseSeg);
+              const active = hoverCat === p.key || (isHoverBase && isBaseSeg);
+              const segLabel = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`;
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  className={`ci-bar-seg ${dimmed ? 'dim' : ''} ${active ? 'on' : ''}`}
+                  style={{ width: `${p.widthPct.toFixed(3)}%`, background: p.color }}
+                  aria-label={segLabel}
+                  title={segLabel}
+                  onMouseEnter={() => {
+                    setHoverFree(false);
+                    setHoverBase(null);
+                    setHoverCat(p.key);
+                  }}
+                  onClick={() => onJumpCategory(p.key)}
+                />
+              );
+            })}
             {remainToCompact > 0 ? (
               <span
                 className={`ci-bar-free ${hoverFree ? 'on' : ''}`}
                 title={`距自动压缩余量: ${fmtCompact(remainToCompact)} (${fmtNum(remainToCompact)} tok · ${fmtPct((remainToCompact / effectiveBudget) * 100)})`}
                 onMouseEnter={() => {
                   setHoverCat(null);
+                  setHoverBase(null);
                   setHoverFree(true);
                 }}
               />
             ) : null}
           </div>
+          {baseTokens > 0 ? (
+            <button
+              type="button"
+              className={`ci-base-marker ${isHoverBase ? 'on' : ''}`}
+              style={{ left: `${baseLinePct.toFixed(3)}%` }}
+              aria-label={`新会话起步约 ${fmtCompact(baseTokens)}，换新会话预计可省约 ${fmtCompact(reclaimableTokens)}`}
+              title={baseTip}
+              onMouseEnter={() => {
+                setHoverCat(null);
+                setHoverFree(false);
+                setHoverBase('line');
+              }}
+              onMouseLeave={() => setHoverBase((prev) => (prev === 'line' ? null : prev))}
+              onFocus={(e) => {
+                if (!e.currentTarget.matches(':focus-visible')) return;
+                setHoverCat(null);
+                setHoverFree(false);
+                setHoverBase('line');
+              }}
+              onBlur={() => setHoverBase((prev) => (prev === 'line' ? null : prev))}
+              onClick={() => onJumpCategory('system')}
+            />
+          ) : null}
         </div>
 
         <div className="ci-progress-sub">
@@ -491,7 +546,13 @@ export function OverviewTab(props: {
             </>
           ) : (
             <>
-              {remainToCompact > 0 ? (
+              {hoverBase === 'line' && baseTokens > 0 ? (
+                <span className="ci-hover-readout" title={baseTip}>
+                  <span className="ci-dot" style={{ background: CATS[0].color }} />
+                  <strong>{reclaimableTokens > 0 ? `换新可省 ~${fmtCompact(reclaimableTokens)}` : '仅占固定底座'}</strong>
+                  <span className="ci-hover-val">({fmtPct(baseThresholdPct)})</span>
+                </span>
+              ) : remainToCompact > 0 ? (
                 <span className="ci-progress-status" title={`距自动压缩余量约 ${fmtNum(remainToCompact)} tokens`}>
                   距自动压缩约 <strong>{isEstimated ? '~' : ''}{fmtCompact(remainToCompact)}</strong>
                 </span>
@@ -512,7 +573,48 @@ export function OverviewTab(props: {
                   已达压缩阈值 · 建议 /compact
                 </span>
               )}
-              <span title={thresholdHint}>压缩阈值 ~{fmtCompact(effectiveBudget)}</span>
+              {baseTokens > 0 ? (
+                <span className="ci-base-stat-wrap">
+                  <button
+                    type="button"
+                    className={`ci-base-stat ${isHoverBase ? 'on' : ''}`}
+                    aria-describedby="ci-base-tip"
+                    onMouseEnter={() => {
+                      setHoverCat(null);
+                      setHoverFree(false);
+                      setHoverBase('stat');
+                    }}
+                    onMouseLeave={() => setHoverBase((prev) => (prev === 'stat' ? null : prev))}
+                    onFocus={(e) => {
+                      if (!e.currentTarget.matches(':focus-visible')) return;
+                      setHoverCat(null);
+                      setHoverFree(false);
+                      setHoverBase('stat');
+                    }}
+                    onBlur={() => setHoverBase((prev) => (prev === 'stat' ? null : prev))}
+                    onClick={() => onJumpCategory('system')}
+                  >
+                    <span className="ci-base-tri" aria-hidden="true" />
+                    <span>新会话起步</span>
+                    <strong>~{fmtCompact(baseTokens)}</strong>
+                  </button>
+                  <div id="ci-base-tip" className="ci-base-popover" role="tooltip">
+                    <div className="ci-cg-pop-head">
+                      新会话起步约 {fmtCompact(baseTokens)}（占压缩线 {fmtPct(baseThresholdPct)}）
+                    </div>
+                    <div className="ci-cg-pop-body">
+                      游标左侧由系统提示、工具定义与本地 Rules 构成，新开会话也会固定占用这部分窗口。
+                    </div>
+                    <div className="ci-cg-pop-foot">
+                      {reclaimableTokens > 0
+                        ? `现在换新会话预计可省 ~${fmtCompact(reclaimableTokens)}（不含交接稿）`
+                        : '当前基本只占固定底座，暂无需换新会话'}
+                    </div>
+                  </div>
+                </span>
+              ) : (
+                <span title={thresholdHint}>压缩阈值 ~{fmtCompact(effectiveBudget)}</span>
+              )}
             </>
           )}
         </div>
@@ -578,6 +680,7 @@ export function OverviewTab(props: {
                     style={isFilled ? { background: cell.color } : undefined}
                     title={cell.tip}
                     onMouseEnter={() => {
+                      setHoverBase(null);
                       if (isFilled) {
                         setHoverFree(false);
                         setHoverCat(cell.key as OverviewBucketKey);
@@ -607,6 +710,7 @@ export function OverviewTab(props: {
                     className={`ci-legend-item ${hoverCat === p.key ? 'on' : ''}`}
                     title={`${BUCKET_LABEL[p.key]}: ${fmtNum(p.value)} tokens`}
                     onMouseEnter={() => {
+                      setHoverBase(null);
                       setHoverFree(false);
                       setHoverCat(p.key);
                     }}
@@ -623,6 +727,7 @@ export function OverviewTab(props: {
                   className={`ci-legend-item ${hoverFree ? 'on' : ''}`}
                   title={`距自动压缩约 ${fmtNum(remainToCompact)} tokens`}
                   onMouseEnter={() => {
+                    setHoverBase(null);
                     setHoverCat(null);
                     setHoverFree(true);
                   }}
@@ -718,6 +823,7 @@ export function OverviewTab(props: {
                 }))}
                 hoverKey={hoverCat}
                 onHoverKey={(k) => {
+                  if (k !== null) setHoverBase(null);
                   setHoverFree(false);
                   setHoverCat(k as OverviewBucketKey | null);
                 }}
@@ -727,6 +833,7 @@ export function OverviewTab(props: {
                 total={usedBreakdownTotal}
                 hoverKey={hoverCat}
                 onHoverKey={(k) => {
+                  if (k !== null) setHoverBase(null);
                   setHoverFree(false);
                   setHoverCat(k as OverviewBucketKey | null);
                 }}

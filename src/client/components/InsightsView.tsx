@@ -31,6 +31,7 @@ export function InsightsView(props: {
   onChangeSelectedQuotaIds?: (next: string[]) => void;
   cacheGuard: CacheGuardSettings;
   onUpdateCacheGuard: (patch: Partial<CacheGuardSettings>) => void;
+  autoExpandCacheGuard?: boolean;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
   onRefresh: () => void;
@@ -50,6 +51,7 @@ export function InsightsView(props: {
     onChangeSelectedQuotaIds = () => {},
     cacheGuard,
     onUpdateCacheGuard,
+    autoExpandCacheGuard = false,
     preset,
     onPresetChange,
     onRefresh,
@@ -257,6 +259,7 @@ export function InsightsView(props: {
         survival={data.cacheSurvival}
         settings={cacheGuard}
         onUpdateSettings={onUpdateCacheGuard}
+        autoExpand={autoExpandCacheGuard}
       />
 
       {/* Band 1: Left-aligned 6 KPIs | Merged Dual-Axis Trend & 8-Week Heatmap Card */}

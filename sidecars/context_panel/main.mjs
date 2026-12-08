@@ -425,7 +425,7 @@ var CACHE_GUARD_MIN_IDLE_MINUTES = 5;
 var CACHE_GUARD_MAX_IDLE_MINUTES = 60;
 var CACHE_GUARD_DEFAULT_IDLE_MINUTES = 30;
 var DEFAULT_CACHE_GUARD_SETTINGS = {
-  enabled: true,
+  enabled: false,
   coldIdleMinutes: CACHE_GUARD_DEFAULT_IDLE_MINUTES,
   softReminders: true
 };
