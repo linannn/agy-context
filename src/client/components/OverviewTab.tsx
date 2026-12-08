@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { CacheGuardSettings, ContextCategory, SessionSnapshot } from '../../shared/types.ts';
 import { CACHE_GUARD_COLD_MIN_TOKENS } from '../../shared/cacheSurvival.ts';
 import {
+  accumulateRequestBreakdown,
   CATS,
   CONTEXT_SPIKE_THRESHOLD,
   defaultCompactionThreshold,
@@ -90,7 +91,7 @@ export function OverviewTab(props: {
   nowMs: number;
   onJumpStep: (stepIndex: number) => void;
   onJumpSpike: (stepIndex: number) => void;
-  onJumpCategory: (cat: OverviewBucketKey) => void;
+  onJumpCategory: (cat: OverviewBucketKey, scope?: 'active' | 'all') => void;
   onJumpRule: (rulePath: string) => void;
   onOpenFleet: () => void;
   onOpenCacheGuard: () => void;
@@ -110,6 +111,8 @@ export function OverviewTab(props: {
     onToast,
   } = props;
   const [hoverCat, setHoverCat] = useState<OverviewBucketKey | null>(null);
+  const [hoverCumCat, setHoverCumCat] = useState<OverviewBucketKey | null>(null);
+  const [breakdownScope, setBreakdownScope] = useState<'active' | 'cumulative'>('active');
   const [hoverFree, setHoverFree] = useState(false);
   const [hoverBase, setHoverBase] = useState<'line' | 'stat' | null>(null);
   const [hoverIo, setHoverIo] = useState<string | null>(null);
@@ -119,11 +122,22 @@ export function OverviewTab(props: {
 
   useEffect(() => {
     setGridOpenConvId((prev) => (prev === snap.conversationId ? prev : null));
+    setBreakdownScope('active');
     setHoverCat(null);
+    setHoverCumCat(null);
     setHoverFree(false);
     setHoverBase(null);
     setHoverIo(null);
   }, [snap.conversationId]);
+
+  const switchBreakdownScope = (next: 'active' | 'cumulative') => {
+    if (next === breakdownScope) return;
+    setBreakdownScope(next);
+    setHoverCat(null);
+    setHoverCumCat(null);
+    setHoverFree(false);
+    setHoverBase(null);
+  };
 
   const s = snap.summary;
   const c = snap.counts;
@@ -312,6 +326,39 @@ export function OverviewTab(props: {
     () => usedSortedParts.reduce((acc, p) => acc + p.value, 0),
     [usedSortedParts],
   );
+
+  const cumulativeBreakdown = useMemo(
+    () => accumulateRequestBreakdown(snap.requests, localRef?.rulesEstTokens || 0),
+    [snap.requests, localRef?.rulesEstTokens],
+  );
+  const cumulativeSortedParts = useMemo(() => {
+    const out: Array<{ key: OverviewBucketKey; color: string; value: number }> = [
+      { key: 'system', color: CATS[0].color, value: cumulativeBreakdown.systemRest },
+    ];
+    if (cumulativeBreakdown.rules > 0 || rulesList.length > 0) {
+      out.push({ key: 'rules', color: RULES_COLOR, value: cumulativeBreakdown.rules });
+    }
+    for (const cat of CATS) {
+      if (cat.key === 'system') continue;
+      out.push({ key: cat.key, color: cat.color, value: cumulativeBreakdown.breakdown[cat.key] });
+    }
+    return out.filter((p) => p.value > 0).sort((a, b) => b.value - a.value);
+  }, [cumulativeBreakdown, rulesList.length]);
+
+  const isCumulativeBreakdown = breakdownScope === 'cumulative';
+  const shownBreakdownParts = isCumulativeBreakdown ? cumulativeSortedParts : usedSortedParts;
+  const shownBreakdownTotal = isCumulativeBreakdown ? cumulativeBreakdown.total : usedBreakdownTotal;
+  const shownBreakdownHover = isCumulativeBreakdown ? hoverCumCat : hoverCat;
+  const handleBreakdownHover = (k: string | null) => {
+    const bucket = k as OverviewBucketKey | null;
+    if (isCumulativeBreakdown) {
+      setHoverCumCat(bucket);
+      return;
+    }
+    if (bucket !== null) setHoverBase(null);
+    setHoverFree(false);
+    setHoverCat(bucket);
+  };
 
   const gridCells = useMemo(() => {
     const filledCells = Math.min(TOTAL_CELLS, Math.round((used / effectiveBudget) * TOTAL_CELLS));
@@ -789,31 +836,67 @@ export function OverviewTab(props: {
         </div>
       </section>
 
-      {/* 3. Active Context Category Breakdown Donut + Sorted Share List (100% of used context) */}
+      {/* 3. Context Category Breakdown Donut + Sorted Share List (Active Window / Session Cumulative Prompt) */}
       <section className="ci-card">
-        <div className="ci-card-head">
-          <h2 className="ci-card-title">上下文分类占比</h2>
-          <span
-            className="ci-card-sub"
-            title={
-              isEstimated
-                ? `压缩后预估合计约 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
-                : `当前已用合计 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
-            }
-          >
-            按占比排序 · {isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}
-          </span>
+        <div className="ci-card-head ci-card-head-center">
+          <div className="ci-card-head-stack">
+            <h2 className="ci-card-title">上下文分类占比</h2>
+            <span
+              className="ci-card-sub"
+              title={
+                isCumulativeBreakdown
+                  ? `全会话 ${fmtNum(cumulativeBreakdown.requestCount)} 次模型请求的输入分类累加，共 ${fmtNum(cumulativeBreakdown.total)} tokens（输入 + Cache${c.compactions > 0 ? `，含 ${c.compactions} 次压缩前历史` : ''}；不含模型生成输出；点击扇区或条目跳检视查看全部步骤）`
+                  : isEstimated
+                    ? `当前窗口压缩后预估合计约 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
+                    : `当前活跃窗口已用合计 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
+              }
+            >
+              {isCumulativeBreakdown
+                ? cumulativeBreakdown.requestCount > 0
+                  ? `全会话累计输入 · ${fmtCompact(cumulativeBreakdown.total)}（${fmtNum(cumulativeBreakdown.requestCount)} 次请求）`
+                  : '全会话累计输入 · 暂无请求'
+                : `按占比排序 · ${isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}`}
+            </span>
+          </div>
+          <div className="ci-seg" role="group" aria-label="上下文分类统计范围">
+            <button
+              type="button"
+              className={`ci-seg-btn ${!isCumulativeBreakdown ? 'on' : ''}`}
+              aria-pressed={!isCumulativeBreakdown}
+              title="当前活跃窗口各分类占比（最近一次压缩至今）"
+              onClick={() => switchBreakdownScope('active')}
+            >
+              当前
+            </button>
+            <button
+              type="button"
+              className={`ci-seg-btn ${isCumulativeBreakdown ? 'on' : ''}`}
+              aria-pressed={isCumulativeBreakdown}
+              title="全会话每次模型请求累计消耗的输入分类占比（输入 + Cache）"
+              onClick={() => switchBreakdownScope('cumulative')}
+            >
+              累计
+            </button>
+          </div>
         </div>
-        {usedSortedParts.length === 0 ? (
-          <div className="ci-card-sub">暂无活跃上下文分类数据</div>
+        {shownBreakdownParts.length === 0 ? (
+          <div className="ci-card-sub">
+            {isCumulativeBreakdown ? '暂无历史请求累计分类数据' : '暂无活跃上下文分类数据'}
+          </div>
         ) : (
           <div className="ci-donut-wrap">
             <div className="lc-donut-row">
               <Donut
                 size={104}
-                centerBold={isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}
-                centerSub={isEstimated ? '压缩后预估' : '已用上下文'}
-                slices={usedSortedParts.map((p) => ({
+                centerBold={
+                  isCumulativeBreakdown
+                    ? fmtCompact(cumulativeBreakdown.total)
+                    : isEstimated
+                      ? `~${fmtCompact(used)}`
+                      : fmtCompact(used)
+                }
+                centerSub={isCumulativeBreakdown ? '累计输入' : isEstimated ? '压缩后预估' : '已用上下文'}
+                slices={shownBreakdownParts.map((p) => ({
                   key: p.key,
                   color: p.color,
                   value: p.value,
@@ -821,46 +904,45 @@ export function OverviewTab(props: {
                   shortLabel: BUCKET_SHORT[p.key],
                   formatted: fmtCompact(p.value),
                 }))}
-                hoverKey={hoverCat}
-                onHoverKey={(k) => {
-                  if (k !== null) setHoverBase(null);
-                  setHoverFree(false);
-                  setHoverCat(k as OverviewBucketKey | null);
-                }}
-                onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
+                hoverKey={shownBreakdownHover}
+                onHoverKey={handleBreakdownHover}
+                onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey, isCumulativeBreakdown ? 'all' : 'active')}
               />
               <SliceList
-                total={usedBreakdownTotal}
-                hoverKey={hoverCat}
-                onHoverKey={(k) => {
-                  if (k !== null) setHoverBase(null);
-                  setHoverFree(false);
-                  setHoverCat(k as OverviewBucketKey | null);
-                }}
-                onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
-                items={usedSortedParts.map((p) => {
-                  const aPct = usedBreakdownTotal > 0 ? (p.value / usedBreakdownTotal) * 100 : 0;
+                total={shownBreakdownTotal}
+                hoverKey={shownBreakdownHover}
+                onHoverKey={handleBreakdownHover}
+                onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey, isCumulativeBreakdown ? 'all' : 'active')}
+                items={shownBreakdownParts.map((p) => {
+                  const aPct = shownBreakdownTotal > 0 ? (p.value / shownBreakdownTotal) * 100 : 0;
                   const bPct = (p.value / effectiveBudget) * 100;
                   const actionHint =
                     p.key === 'system'
                       ? rulesList.length > 0
                         ? '点击查看本地 Rules'
                         : '反推估算基线'
-                      : '点击跳检视';
+                      : isCumulativeBreakdown
+                        ? '点击跳检视（全会话）'
+                        : '点击跳检视';
+                  const detailNote = isCumulativeBreakdown
+                    ? p.key === 'rules'
+                      ? `占全会话累计输入 ${fmtPct(aPct)}，按单次 Rules 估算逐次累加，${actionHint}`
+                      : `占全会话累计输入 ${fmtPct(aPct)}，共 ${fmtNum(cumulativeBreakdown.requestCount)} 次请求累加，${actionHint}`
+                    : `占已用 ${fmtPct(aPct)} · 占压缩阈值 ${fmtPct(bPct)}，${actionHint}`;
                   return {
                     key: p.key,
                     label: BUCKET_LABEL[p.key],
                     color: p.color,
                     value: p.value,
                     formatted: fmtCompact(p.value),
-                    title: `${BUCKET_LABEL[p.key]} [${BUCKET_TAG[p.key]}]: ${fmtNum(p.value)} tokens（占已用 ${fmtPct(aPct)} · 占压缩阈值 ${fmtPct(bPct)}，${actionHint}）`,
+                    title: `${BUCKET_LABEL[p.key]} [${BUCKET_TAG[p.key]}]: ${fmtNum(p.value)} tokens（${detailNote}）`,
                   };
                 })}
               />
             </div>
           </div>
         )}
-        {isEstimated || (s.hasPendingTail && s.pendingTailEstTokens > 0) ? (
+        {!isCumulativeBreakdown && (isEstimated || (s.hasPendingTail && s.pendingTailEstTokens > 0)) ? (
           <div
             className="ci-pending-note"
             title={[

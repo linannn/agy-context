@@ -534,6 +534,16 @@ html, body, #root {
   gap: 6px 8px;
   justify-content: space-between;
 }
+.ci-card-head-center {
+  align-items: center;
+}
+.ci-card-head-stack {
+  flex: 1 1 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
 .ci-card-title { margin: 0; font-size: var(--text-sm); font-weight: 600; }
 .ci-card-sub { font-size: var(--text-2xs); color: var(--ci-fg-muted); font-variant-numeric: tabular-nums; }
 .ci-label-sm { font-size: var(--text-xs); color: var(--ci-fg-muted); }
@@ -596,6 +606,7 @@ html, body, #root {
 /* Segmented Controls & Link Buttons */
 .ci-seg-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ci-seg {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -616,6 +627,7 @@ html, body, #root {
   padding: 2px 8px;
   border-radius: var(--r-sm);
   line-height: 1.4;
+  white-space: nowrap;
 }
 .ci-seg-btn:hover { color: var(--ci-fg); }
 .ci-seg-btn:disabled { opacity: 0.35; cursor: not-allowed; }

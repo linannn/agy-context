@@ -7,6 +7,7 @@ import type {
 } from '../../shared/types.ts';
 import {
   CACHE_GUARD_COLD_MIN_TOKENS,
+  CACHE_GUARD_HOT_WARN_REPEAT_TURNS,
   CACHE_GUARD_MAX_IDLE_MINUTES,
   CACHE_GUARD_MIN_IDLE_MINUTES,
   clampColdIdleMinutes,
@@ -142,7 +143,7 @@ export function CacheSurvivalCard(props: {
     : settings.softReminders
       ? '仅压缩提醒'
       : '均已关';
-  const headerStatusTip = `冷缓存拦截：${settings.enabled ? `已开（>${threshold}m 且 ≥${coldMinLabel}）` : '已关'} · 压缩提醒：${settings.softReminders ? '已开（50%/75% 或 Gemini 含图）' : '已关'}`;
+  const headerStatusTip = `冷缓存拦截：${settings.enabled ? `已开（>${threshold}m 且 ≥${coldMinLabel}）` : '已关'} · 压缩提醒：${settings.softReminders ? `已开（≥50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、≥75% 每轮或 Gemini 含图）` : '已关'}`;
 
   return (
     <div id="ci-cache-guard-card" className="lc-cg-wrap">
@@ -279,14 +280,14 @@ export function CacheSurvivalCard(props: {
                   <div id="lc-cg-tip-soft" className="lc-cg-tip-popover" role="tooltip">
                     <div className="lc-cg-tip-head">压缩提醒（回复后轻提示）</div>
                     <div className="lc-cg-tip-body">
-                      上下文达到压缩线 50% / 75%，或 Gemini 会话含图（会大幅缩减缓存保存时间）时，在回复末尾提示执行 /compact。
+                      上下文达压缩线 50% 后每 {CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮轻提示，达 75% 后每轮提示；Gemini 会话含图（会大幅缩减缓存保存时间）时也会在回复末尾提示执行 /compact。
                     </div>
                     <div className="lc-cg-tip-foot">
                       不拦截、不打断发送 · 当前：{settings.softReminders ? '已开启' : '已关闭'}
                     </div>
                   </div>
                 </span>
-                <span className="lc-cg-ctrl-hint">占压缩线 50%/75% 或 Gemini 含图时提醒</span>
+                <span className="lc-cg-ctrl-hint">50% 每{CACHE_GUARD_HOT_WARN_REPEAT_TURNS}轮 · 75% 每轮 · Gemini 含图</span>
               </div>
             </div>
 

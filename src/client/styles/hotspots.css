@@ -1,7 +1,7 @@
 /* Hotspots Tab: Tool Ranking, Top 30 Heavy Calls, Two-Level Treemap */
 /* Hotspots & Treemap */
 .ci-hs-list-box {
-  height: 300px;
+  max-height: 300px;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 2px 4px 2px 2px;
@@ -45,7 +45,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
   padding: 7px 9px;
   border-radius: var(--r-md);
   border: 1px solid var(--ci-border);
@@ -55,11 +55,12 @@
 }
 .ci-hs-top-row:hover { background: var(--ci-hover); }
 .ci-hs-top-row.err { border-color: color-mix(in srgb, var(--ci-error) 45%, transparent); }
-.ci-hs-rank { width: 32px; flex: none; font-size: var(--text-2xs); color: var(--ci-fg-muted); font-variant-numeric: tabular-nums; }
+.ci-hs-rank { width: 21px; flex: none; font-size: var(--text-2xs); color: var(--ci-fg-muted); font-variant-numeric: tabular-nums; }
+.ci-hs-rank.ci-hs-prog { width: auto; max-width: 48px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ci-hs-info { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; }
 .ci-hs-title { font-size: var(--text-xs); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ci-hs-prev { font-size: var(--text-2xs); color: var(--ci-fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ci-hs-nums { flex: none; text-align: right; font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.ci-hs-nums { flex: none; margin-left: 4px; text-align: right; font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 
 .ci-treemap {
   position: relative;

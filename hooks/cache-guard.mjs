@@ -11,6 +11,7 @@ var CACHE_GUARD_DEFAULT_IDLE_MINUTES = 30;
 var CACHE_GUARD_COLD_MIN_TOKENS = 15e4;
 var CACHE_GUARD_COLD_HIGH_TOKENS = 25e4;
 var CACHE_GUARD_HOT_RATIOS = [0.5, 0.75];
+var CACHE_GUARD_HOT_WARN_REPEAT_TURNS = 4;
 var CACHE_GUARD_MEDIA_CTX_THRESHOLD = 12e4;
 var DEFAULT_CACHE_GUARD_SETTINGS = {
   enabled: false,
@@ -108,6 +109,7 @@ function buildCacheGuardConfig(settings = DEFAULT_CACHE_GUARD_SETTINGS, override
     coldHighTokens: CACHE_GUARD_COLD_HIGH_TOKENS,
     passWindowMs: 10 * 6e4,
     hotRatios: [...CACHE_GUARD_HOT_RATIOS],
+    hotWarnRepeatTurns: CACHE_GUARD_HOT_WARN_REPEAT_TURNS,
     mediaCtxThreshold: CACHE_GUARD_MEDIA_CTX_THRESHOLD,
     claudeMemTimeoutMs: 1e3,
     stateTtlMs: 14 * 24 * 60 * 6e4,
@@ -299,6 +301,12 @@ function loadSessionState(guardRootDir, convId, now = Date.now()) {
         }
       }
       if (vals.length > 0) state.hotNotifiedThresholds = vals;
+    }
+    if (typeof raw.hotLastSeenUserStep === "number" && Number.isFinite(raw.hotLastSeenUserStep) && raw.hotLastSeenUserStep >= 0) {
+      state.hotLastSeenUserStep = Math.floor(raw.hotLastSeenUserStep);
+    }
+    if (typeof raw.hotTurnsSinceNotify === "number" && Number.isFinite(raw.hotTurnsSinceNotify) && raw.hotTurnsSinceNotify >= 0) {
+      state.hotTurnsSinceNotify = Math.floor(raw.hotTurnsSinceNotify);
     }
     if (typeof raw.mediaEpoch === "number" && Number.isFinite(raw.mediaEpoch) && raw.mediaEpoch >= 0) {
       state.mediaEpoch = Math.floor(raw.mediaEpoch);
@@ -947,15 +955,24 @@ function buildColdBlockMessage(opts) {
   ].join("\n");
 }
 function buildSoftReminderText(opts) {
-  const { triggeredHot, currentMediaCount, triggeredPriorMedia, ctxTokens, budgetTokens, mediaCtxThreshold } = opts;
+  const { hotLevel, currentMediaCount, triggeredPriorMedia, ctxTokens, budgetTokens, mediaCtxThreshold } = opts;
   const ctxUsage = formatCtxUsage(ctxTokens, budgetTokens);
-  if (triggeredHot && currentMediaCount > 0) {
-    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4`;
+  if (hotLevel === "urgent") {
+    if (currentMediaCount > 0) {
+      return `${CACHE_GUARD_PREFIX} \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4\uFF0C\u5EFA\u8BAE\u5C3D\u5FEB /compact`;
+    }
+    if (triggeredPriorMedia) {
+      return `${CACHE_GUARD_PREFIX} \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u5386\u53F2\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4\uFF0C\u5EFA\u8BAE\u5C3D\u5FEB /compact`;
+    }
+    return `${CACHE_GUARD_PREFIX} \u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u5EFA\u8BAE\u5C3D\u5FEB /compact \u6216\u65B0\u5F00\u4F1A\u8BDD`;
   }
-  if (triggeredHot && triggeredPriorMedia) {
-    return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u5386\u53F2\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4`;
-  }
-  if (triggeredHot) {
+  if (hotLevel === "warn") {
+    if (currentMediaCount > 0) {
+      return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4`;
+    }
+    if (triggeredPriorMedia) {
+      return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF1A\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF0C\u4E14\u5386\u53F2\u542B\u56FE\u4F1A\u5927\u5E45\u7F29\u51CF Gemini \u7F13\u5B58\u4FDD\u5B58\u65F6\u95F4`;
+    }
     return `${CACHE_GUARD_PREFIX} \u5EFA\u8BAE /compact\uFF08\u4E0A\u4E0B\u6587\u5DF2\u8FBE ${ctxUsage}\uFF09\uFF1B\u5982\u4EFB\u52A1\u5DF2\u6536\u5C3E\uFF0C\u53EF\u76F4\u63A5\u65B0\u5F00\u4F1A\u8BDD`;
   }
   if (currentMediaCount > 0) {
@@ -992,21 +1009,26 @@ async function evaluatePostInvocation(payload, deps = {}) {
   const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
   const state = loadSessionState(guardRootDir, convId, now);
   let stateDirty = false;
-  let triggeredHot = false;
+  let hotLevel = "none";
   let currentMediaCount = 0;
   let triggeredPriorMedia = false;
   if (state.hotNotifiedEpoch !== tail.epochId) {
     state.hotNotifiedEpoch = tail.epochId;
     state.hotNotifiedThresholds = [];
+    delete state.hotLastSeenUserStep;
+    delete state.hotTurnsSinceNotify;
     stateDirty = true;
   }
+  const sortedRatios = [...config.hotRatios].filter((r) => Number.isFinite(r) && r > 0).sort((a, b) => a - b);
+  const warnRatio = sortedRatios[0];
+  const urgentRatio = sortedRatios[sortedRatios.length - 1];
   const notifiedSet = /* @__PURE__ */ new Set();
   let migratedLegacy = false;
   for (const rawVal of state.hotNotifiedThresholds || []) {
     if (rawVal > 100) {
       migratedLegacy = true;
       const legacyRatio = rawVal / budgetTokens;
-      for (const ratio of config.hotRatios) {
+      for (const ratio of sortedRatios) {
         if (legacyRatio >= ratio) notifiedSet.add(Math.round(ratio * 100));
       }
     } else if (rawVal > 0) {
@@ -1018,12 +1040,39 @@ async function evaluatePostInvocation(payload, deps = {}) {
     stateDirty = true;
   }
   const ctxRatio = tail.currentCtxTokens / budgetTokens;
-  const newlyCrossed = config.hotRatios.map((ratio) => ({ ratio, pctKey: Math.round(ratio * 100) })).filter((item) => ctxRatio >= item.ratio && !notifiedSet.has(item.pctKey));
-  if (newlyCrossed.length > 0) {
-    for (const item of newlyCrossed) notifiedSet.add(item.pctKey);
-    state.hotNotifiedThresholds = [...notifiedSet].sort((a, b) => a - b);
-    stateDirty = true;
-    triggeredHot = true;
+  if (warnRatio !== void 0 && urgentRatio !== void 0 && ctxRatio >= warnRatio) {
+    const isNewStep = state.hotLastSeenUserStep !== tail.currentUserStepIndex;
+    if (isNewStep) {
+      state.hotLastSeenUserStep = tail.currentUserStepIndex;
+      stateDirty = true;
+      const newlyCrossed = sortedRatios.map((ratio) => ({ ratio, pctKey: Math.round(ratio * 100) })).filter((item) => ctxRatio >= item.ratio && !notifiedSet.has(item.pctKey));
+      if (newlyCrossed.length > 0) {
+        for (const item of newlyCrossed) notifiedSet.add(item.pctKey);
+        state.hotNotifiedThresholds = [...notifiedSet].sort((a, b) => a - b);
+      }
+      if (ctxRatio >= urgentRatio) {
+        hotLevel = "urgent";
+        state.hotTurnsSinceNotify = 0;
+      } else if (newlyCrossed.length > 0) {
+        hotLevel = "warn";
+        state.hotTurnsSinceNotify = 0;
+      } else {
+        const repeatTurns = Math.max(1, Math.floor(config.hotWarnRepeatTurns));
+        const nextTurns = (state.hotTurnsSinceNotify ?? 0) + 1;
+        if (nextTurns >= repeatTurns) {
+          hotLevel = "warn";
+          state.hotTurnsSinceNotify = 0;
+        } else {
+          state.hotTurnsSinceNotify = nextTurns;
+        }
+      }
+    }
+  } else if (warnRatio !== void 0 && ctxRatio < warnRatio) {
+    if (state.hotNotifiedThresholds && state.hotNotifiedThresholds.length > 0 || state.hotTurnsSinceNotify !== void 0) {
+      state.hotNotifiedThresholds = [];
+      delete state.hotTurnsSinceNotify;
+      stateDirty = true;
+    }
   }
   const isGeminiModel = inferCacheSurvivalFamily(model) === "gemini";
   if (tail.currentUserMediaCount > 0) {
@@ -1047,6 +1096,10 @@ async function evaluatePostInvocation(payload, deps = {}) {
       triggeredPriorMedia = true;
     }
   }
+  if (hotLevel === "none" && warnRatio !== void 0 && ctxRatio >= warnRatio && (currentMediaCount > 0 || triggeredPriorMedia) && (state.hotTurnsSinceNotify ?? 0) > 0) {
+    state.hotTurnsSinceNotify = 0;
+    stateDirty = true;
+  }
   if (stateDirty) {
     saveSessionState(
       guardRootDir,
@@ -1059,7 +1112,7 @@ async function evaluatePostInvocation(payload, deps = {}) {
     );
   }
   const userMessage = buildSoftReminderText({
-    triggeredHot,
+    hotLevel,
     currentMediaCount,
     triggeredPriorMedia,
     ctxTokens: tail.currentCtxTokens,

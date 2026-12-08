@@ -3,6 +3,7 @@ import {
   CACHE_GUARD_COLD_HIGH_TOKENS,
   CACHE_GUARD_COLD_MIN_TOKENS,
   CACHE_GUARD_HOT_RATIOS,
+  CACHE_GUARD_HOT_WARN_REPEAT_TURNS,
   CACHE_GUARD_MEDIA_CTX_THRESHOLD,
   CACHE_GUARD_PREFIX,
   DEFAULT_CACHE_GUARD_SETTINGS,
@@ -30,8 +31,10 @@ export interface CacheGuardConfig {
   coldHighTokens: number;
   /** Time window for one-shot pass-through after a cold-cache hard block (ms). */
   passWindowMs: number;
-  /** Compaction-budget ratios for post-reply reminders (ascending, each fires once per epoch). */
+  /** Compaction-budget ratios for post-reply reminders (ascending: lowest starts periodic warn, highest triggers every turn). */
   hotRatios: readonly number[];
+  /** Number of explicit user turns between repeated soft reminders while staying in the warn band ([50%, 75%)). */
+  hotWarnRepeatTurns: number;
   /** Context threshold for reminding once per epoch when prior turns included images. */
   mediaCtxThreshold: number;
   /** Timeout for local claude-mem HTTP API calls (ms). */
@@ -56,6 +59,7 @@ export function buildCacheGuardConfig(
     coldHighTokens: CACHE_GUARD_COLD_HIGH_TOKENS,
     passWindowMs: 10 * 60_000,
     hotRatios: [...CACHE_GUARD_HOT_RATIOS],
+    hotWarnRepeatTurns: CACHE_GUARD_HOT_WARN_REPEAT_TURNS,
     mediaCtxThreshold: CACHE_GUARD_MEDIA_CTX_THRESHOLD,
     claudeMemTimeoutMs: 1_000,
     stateTtlMs: 14 * 24 * 60 * 60_000,

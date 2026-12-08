@@ -509,9 +509,9 @@ test('Scenarios 2 & 3 (PostInvocation): skips intermediate tool loops, fires act
     assert.equal(r3.terminationBehavior, undefined);
     assert.equal(r3.injectSteps?.length, 1);
     const m3 = r3.injectSteps?.[0]?.errorMessage?.userMessage || '';
-    assert.ok(m3.startsWith('[Cache Guard] 建议 /compact'));
-    assert.ok(m3.includes('380K/500K · 76%'));
+    assert.ok(m3.startsWith('[Cache Guard] 上下文已达 380K/500K · 76%'), `expected urgent merged notice, got: ${m3}`);
     assert.ok(m3.includes('大幅缩减 Gemini 缓存保存时间'));
+    assert.ok(m3.includes('建议尽快 /compact'));
 
     // Re-evaluating same user step does not repeat image notice
     assert.deepEqual(
@@ -849,6 +849,196 @@ test('Review regressions: symlink handoff dir guard, GC safety, claude-mem host/
     );
     assert.deepEqual(legRes, {}, 'legacy 280K >= 50% of 500K must not re-fire 50% reminder');
     assert.deepEqual(loadSessionState(guardRootDir, legConv, now).hotNotifiedThresholds, [50]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Scenario 2 cadence: repeats every 4 turns in [50%, 75%), fires every turn at >=75% (idempotent per step), resets on /compact and warn-band Gemini image notice', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-cadence-'));
+  try {
+    const convId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    const pluginDataDir = join(root, 'plugin_data');
+    const handoffsDir = join(root, 'agy-handoffs');
+    const now = Date.parse('2026-12-08T14:00:00Z');
+    const nowIso = new Date(now).toISOString();
+    const rows: Array<Record<string, unknown>> = [];
+
+    const runTurn = async (
+      stepBase: number,
+      promptTokens: number,
+      opts: { model?: string; media?: Array<Record<string, unknown>>; turnOffsetMin?: number } = {},
+    ) => {
+      const model = opts.model || 'gemini-3-pro';
+      const userRow: Record<string, unknown> = {
+        step_index: stepBase,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: `<USER_REQUEST>\nturn ${stepBase}\n</USER_REQUEST>`,
+      };
+      if (opts.media) userRow.media = opts.media;
+      rows.push(userRow, {
+        step_index: stepBase + 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: nowIso,
+        model,
+        input_tokens: 5_000,
+        cache_read_tokens: promptTokens - 5_000,
+        output_tokens: 150,
+        content: `reply ${stepBase}`,
+      });
+      const transcriptPath = makeConversationFixture(root, convId, rows);
+      return evaluatePostInvocation(
+        {
+          hookEventName: 'PostInvocation',
+          conversationId: convId,
+          rootConversationId: convId,
+          transcriptPath,
+          lastUserInput: `turn ${stepBase}`,
+          invocationNum: 0,
+        },
+        {
+          now: now + (opts.turnOffsetMin ?? stepBase) * 60_000,
+          pluginDataDir,
+          handoffsDir,
+          configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        },
+      );
+    };
+
+    // Turn 1: crosses 50% (260K / 500K = 52%) -> fires warn
+    const t1 = await runTurn(0, 260_000);
+    assert.ok((t1.injectSteps?.[0]?.errorMessage?.userMessage || '').startsWith('[Cache Guard] 建议 /compact（上下文已达 260K/500K · 52%）'));
+
+    // Re-evaluating same step must be idempotent and NOT advance the 4-turn counter
+    const transcriptPath = join(root, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'turn 0', invocationNum: 0 },
+        { now: now + 10_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Turns 2, 3, 4 stay in [50%, 75%) -> quiet (counts 1, 2, 3)
+    assert.deepEqual(await runTurn(2, 275_000), {});
+    assert.deepEqual(await runTurn(4, 290_000), {});
+    assert.deepEqual(await runTurn(6, 310_000), {});
+
+    // Turn 5 (4th turn after last notice) -> repeats warn
+    const t5 = await runTurn(8, 325_000);
+    assert.ok((t5.injectSteps?.[0]?.errorMessage?.userMessage || '').startsWith('[Cache Guard] 建议 /compact（上下文已达 325K/500K · 65%）'));
+
+    // Turn 6 -> quiet again after counter reset
+    assert.deepEqual(await runTurn(10, 340_000), {});
+
+    // Turn 7 crosses 75% (380K / 500K = 76%) -> urgent
+    const t7 = await runTurn(12, 380_000);
+    assert.equal(
+      t7.injectSteps?.[0]?.errorMessage?.userMessage,
+      '[Cache Guard] 上下文已达 380K/500K · 76%，建议尽快 /compact 或新开会话',
+    );
+
+    // Same step replay at >=75% must stay idempotent
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'turn 12', invocationNum: 0 },
+        { now: now + 12 * 60_000 + 5_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Turns 8 & 9 stay >=75% -> fire urgent on EVERY new turn
+    const t8 = await runTurn(14, 390_000);
+    assert.equal(
+      t8.injectSteps?.[0]?.errorMessage?.userMessage,
+      '[Cache Guard] 上下文已达 390K/500K · 78%，建议尽快 /compact 或新开会话',
+    );
+    const t9 = await runTurn(16, 420_000);
+    assert.equal(
+      t9.injectSteps?.[0]?.errorMessage?.userMessage,
+      '[Cache Guard] 上下文已达 420K/500K · 84%，建议尽快 /compact 或新开会话',
+    );
+
+    // Successful /compact starts a new epoch -> resets cadence and thresholds
+    rows.push({
+      step_index: 18,
+      type: 'CHECKPOINT',
+      source: 'SYSTEM',
+      status: 'DONE',
+      created_at: nowIso,
+      output_tokens: 4_000,
+      content: 'compacted summary',
+    });
+    assert.deepEqual(await runTurn(20, 150_000), {});
+    const postCpWarn = await runTurn(22, 260_000);
+    assert.ok((postCpWarn.injectSteps?.[0]?.errorMessage?.userMessage || '').startsWith('[Cache Guard] 建议 /compact（上下文已达 260K/500K · 52%）'));
+    assert.deepEqual(await runTurn(24, 270_000), {});
+
+    // Gemini image notice emitted mid-warn-band resets the 4-turn periodic timer
+    const imgResetConv = 'ffffffff-ffff-4fff-8fff-ffffffffff01';
+    const imgRows: Array<Record<string, unknown>> = [];
+    const runImgTurn = async (stepBase: number, promptTokens: number, withImg = false) => {
+      const userRow: Record<string, unknown> = {
+        step_index: stepBase,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: `<USER_REQUEST>\nstep ${stepBase}\n</USER_REQUEST>`,
+      };
+      if (withImg) userRow.media = [{ mime_type: 'image/png', uri: '/tmp/shot.png' }];
+      imgRows.push(userRow, {
+        step_index: stepBase + 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: nowIso,
+        model: 'gemini-3-pro',
+        input_tokens: 5_000,
+        cache_read_tokens: promptTokens - 5_000,
+        output_tokens: 100,
+        content: 'ok',
+      });
+      const tp = makeConversationFixture(root, imgResetConv, imgRows);
+      return evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: imgResetConv, rootConversationId: imgResetConv, transcriptPath: tp, lastUserInput: `step ${stepBase}`, invocationNum: 0 },
+        { now: now + stepBase * 60_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      );
+    };
+
+    assert.ok((await runImgTurn(0, 260_000)).injectSteps?.length === 1); // initial 50% warn
+    assert.deepEqual(await runImgTurn(2, 275_000), {}); // quiet #1
+    const midImg = await runImgTurn(4, 290_000, true); // Gemini image notice resets warn counter to 0
+    assert.ok((midImg.injectSteps?.[0]?.errorMessage?.userMessage || '').includes('含图会大幅缩减 Gemini 缓存保存时间'));
+    assert.deepEqual(await runImgTurn(6, 300_000), {}); // quiet #1 after image
+    assert.deepEqual(await runImgTurn(8, 310_000), {}); // quiet #2 after image
+    assert.deepEqual(await runImgTurn(10, 320_000), {}); // quiet #3 after image
+    const after4 = await runImgTurn(12, 330_000); // 4th turn after image -> fires periodic warn
+    assert.ok((after4.injectSteps?.[0]?.errorMessage?.userMessage || '').startsWith('[Cache Guard] 建议 /compact（上下文已达 330K/500K · 66%）'));
+
+    // Switching from a 200K model (>=50%) to a 1M model (<50%) clears stale hot state so first 50% crossing on 1M fires immediately
+    const switchConv = 'ffffffff-ffff-4fff-8fff-ffffffffff02';
+    const swRows: Array<Record<string, unknown>> = [];
+    const runSwitchTurn = async (stepBase: number, model: string, promptTokens: number) => {
+      swRows.push(
+        { step_index: stepBase, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: `<USER_REQUEST>\ns ${stepBase}\n</USER_REQUEST>` },
+        { step_index: stepBase + 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model, input_tokens: 5_000, cache_read_tokens: promptTokens - 5_000, output_tokens: 100, content: 'ok' },
+      );
+      const tp = makeConversationFixture(root, switchConv, swRows);
+      return evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: switchConv, rootConversationId: switchConv, transcriptPath: tp, lastUserInput: `s ${stepBase}`, invocationNum: 0 },
+        { now: now + stepBase * 60_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      );
+    };
+    assert.ok((await runSwitchTurn(0, 'claude-sonnet-4-5', 80_000)).injectSteps?.length === 1); // 80K / 143K = 56% -> warn
+    assert.deepEqual(await runSwitchTurn(2, 'gemini-3-pro', 90_000), {}); // 90K / 500K = 18% -> clears stale hot state
+    const first50On1M = await runSwitchTurn(4, 'gemini-3-pro', 260_000); // 260K / 500K = 52% -> fires immediately
+    assert.ok((first50On1M.injectSteps?.[0]?.errorMessage?.userMessage || '').startsWith('[Cache Guard] 建议 /compact（上下文已达 260K/500K · 52%）'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -669,11 +669,11 @@ export function App() {
   }, []);
 
   const handleJumpCategory = useCallback(
-    (cat: OverviewBucketKey) => {
+    (cat: OverviewBucketKey, scope: 'active' | 'all' = 'active') => {
       if (cat === 'system') {
         if (snap?.localConfigRef && snap.localConfigRef.rules.length > 0) {
           setTab('inspector');
-          setInspectorJump({ filter: 'rules', search: '', scope: 'active', nonce: ++jumpNonceRef.current });
+          setInspectorJump({ filter: 'rules', search: '', scope, nonce: ++jumpNonceRef.current });
           requestAnimationFrame(scrollPageToTop);
           showToast('系统底座为反推估算，已定位到本地 Rules 规则');
         } else {
@@ -682,7 +682,7 @@ export function App() {
         return;
       }
       setTab('inspector');
-      setInspectorJump({ filter: cat, search: '', scope: 'active', nonce: ++jumpNonceRef.current });
+      setInspectorJump({ filter: cat, search: '', scope, nonce: ++jumpNonceRef.current });
       requestAnimationFrame(scrollPageToTop);
     },
     [snap?.localConfigRef, showToast],

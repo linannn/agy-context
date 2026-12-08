@@ -27,7 +27,7 @@ import { fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } f
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { assembleAt, computeStepDelta } from '../src/shared/assemble.ts';
-import { anchoredParts, defaultCompactionThreshold, emptyBreakdown, reserveGeometry } from '../src/shared/categories.ts';
+import { accumulateRequestBreakdown, anchoredParts, defaultCompactionThreshold, emptyBreakdown, reserveGeometry } from '../src/shared/categories.ts';
 import { mapOf, squarify } from '../src/shared/treemap.ts';
 import {
   buildQuotaBadgeSummary,
@@ -3531,4 +3531,61 @@ test('Cache Guard notices are excluded from session error counts and token attri
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('accumulateRequestBreakdown conserves totals across compaction epochs and clamps Rules per request', () => {
+  // 1. Empty request list
+  const empty = accumulateRequestBreakdown([], 1200);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.requestCount, 0);
+  assert.equal(empty.rules, 0);
+  assert.equal(empty.systemRest, 0);
+
+  // 2. Per-request clamping when one request has system < rulesEstTokens (must not borrow from other requests)
+  const clamped = accumulateRequestBreakdown(
+    [
+      { system: 500, checkpoint: 0, user: 100, inject: 0, skill: 0, assistant: 200, tool: 300 },
+      { system: 4000, checkpoint: 0, user: 200, inject: 0, skill: 0, assistant: 300, tool: 500 },
+    ],
+    2000,
+  );
+  assert.equal(clamped.rules, 2500, 'req1 contributes 500 (clamped) + req2 contributes 2000');
+  assert.equal(clamped.systemRest, 2000, 'req1 leaves 0 + req2 leaves 2000');
+  assert.equal(clamped.rules + clamped.systemRest, clamped.breakdown.system);
+  assert.equal(clamped.total, 6100);
+  assert.equal(
+    clamped.systemRest +
+      clamped.rules +
+      clamped.breakdown.checkpoint +
+      clamped.breakdown.user +
+      clamped.breakdown.inject +
+      clamped.breakdown.skill +
+      clamped.breakdown.assistant +
+      clamped.breakdown.tool,
+    clamped.total,
+  );
+
+  // 3. End-to-end multi-epoch transcript with /compact: cumulative sum equals sessionTotalPromptTokens
+  // and retains pre-compaction tool consumption that left the active window
+  const rawSteps = [
+    { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-08T10:00:00Z', content: 'analyze repo' },
+    { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-08T10:00:05Z', model: 'gemini-3-pro', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 400, tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.ts' } }], content: '' },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: '2026-12-08T10:00:06Z', content: 'x'.repeat(120_000) },
+    { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-08T10:00:15Z', model: 'gemini-3-pro', input_tokens: 30_000, cache_read_tokens: 20_000, output_tokens: 500, content: 'epoch 1 done' },
+    { step_index: 4, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', created_at: '2026-12-08T10:01:00Z', input_tokens: 20_000, cache_read_tokens: 30_000, output_tokens: 2_000, content: 'summary of epoch 1' },
+    { step_index: 5, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-08T10:02:00Z', content: 'follow up question' },
+    { step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-08T10:02:05Z', model: 'gemini-3-pro', input_tokens: 25_000, cache_read_tokens: 0, output_tokens: 300, content: 'epoch 2 answer' },
+  ];
+  const snap = buildContextSnapshot(rawSteps, {
+    conversationId: 'conv-cum-test',
+    sourceFile: 'transcript.jsonl',
+    etag: 'e1',
+    includeLocalConfig: false,
+  });
+  const cum = accumulateRequestBreakdown(snap.requests, 1_500);
+  assert.equal(cum.requestCount, 3);
+  assert.equal(cum.total, snap.summary.sessionTotalPromptTokens, 'cumulative breakdown must strictly conserve sessionTotalPromptTokens');
+  assert.equal(cum.rules + cum.systemRest, cum.breakdown.system);
+  assert.ok(cum.breakdown.tool > snap.current.tool, 'cumulative view retains pre-compaction tool usage absent from active window');
+  assert.ok(cum.breakdown.checkpoint > 0, 'cumulative view includes post-compaction checkpoint tokens');
 });

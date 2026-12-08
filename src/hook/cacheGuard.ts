@@ -127,24 +127,35 @@ function buildColdBlockMessage(opts: {
   ].join('\n');
 }
 
+type HotReminderLevel = 'none' | 'warn' | 'urgent';
+
 function buildSoftReminderText(opts: {
-  triggeredHot: boolean;
+  hotLevel: HotReminderLevel;
   currentMediaCount: number;
   triggeredPriorMedia: boolean;
   ctxTokens: number;
   budgetTokens: number;
   mediaCtxThreshold: number;
 }): string {
-  const { triggeredHot, currentMediaCount, triggeredPriorMedia, ctxTokens, budgetTokens, mediaCtxThreshold } = opts;
+  const { hotLevel, currentMediaCount, triggeredPriorMedia, ctxTokens, budgetTokens, mediaCtxThreshold } = opts;
   const ctxUsage = formatCtxUsage(ctxTokens, budgetTokens);
 
-  if (triggeredHot && currentMediaCount > 0) {
-    return `${CACHE_GUARD_PREFIX} 建议 /compact：上下文已达 ${ctxUsage}，且含图会大幅缩减 Gemini 缓存保存时间`;
+  if (hotLevel === 'urgent') {
+    if (currentMediaCount > 0) {
+      return `${CACHE_GUARD_PREFIX} 上下文已达 ${ctxUsage}，且含图会大幅缩减 Gemini 缓存保存时间，建议尽快 /compact`;
+    }
+    if (triggeredPriorMedia) {
+      return `${CACHE_GUARD_PREFIX} 上下文已达 ${ctxUsage}，且历史含图会大幅缩减 Gemini 缓存保存时间，建议尽快 /compact`;
+    }
+    return `${CACHE_GUARD_PREFIX} 上下文已达 ${ctxUsage}，建议尽快 /compact 或新开会话`;
   }
-  if (triggeredHot && triggeredPriorMedia) {
-    return `${CACHE_GUARD_PREFIX} 建议 /compact：上下文已达 ${ctxUsage}，且历史含图会大幅缩减 Gemini 缓存保存时间`;
-  }
-  if (triggeredHot) {
+  if (hotLevel === 'warn') {
+    if (currentMediaCount > 0) {
+      return `${CACHE_GUARD_PREFIX} 建议 /compact：上下文已达 ${ctxUsage}，且含图会大幅缩减 Gemini 缓存保存时间`;
+    }
+    if (triggeredPriorMedia) {
+      return `${CACHE_GUARD_PREFIX} 建议 /compact：上下文已达 ${ctxUsage}，且历史含图会大幅缩减 Gemini 缓存保存时间`;
+    }
     return `${CACHE_GUARD_PREFIX} 建议 /compact（上下文已达 ${ctxUsage}）；如任务已收尾，可直接新开会话`;
   }
   if (currentMediaCount > 0) {
@@ -198,23 +209,31 @@ export async function evaluatePostInvocation(
   const state = loadSessionState(guardRootDir, convId, now);
   let stateDirty = false;
 
-  let triggeredHot = false;
+  let hotLevel: HotReminderLevel = 'none';
   let currentMediaCount = 0;
   let triggeredPriorMedia = false;
 
-  // Scenario 2: High context ratio reminder (50% / 75% of compaction budget, once per tier per epoch)
+  // Scenario 2: High context ratio reminder
+  // - [50%, 75%): fire on first crossing, then repeat every `hotWarnRepeatTurns` explicit turns
+  // - >= 75%: fire at the end of every new explicit turn until /compact or a new session
   if (state.hotNotifiedEpoch !== tail.epochId) {
     state.hotNotifiedEpoch = tail.epochId;
     state.hotNotifiedThresholds = [];
+    delete state.hotLastSeenUserStep;
+    delete state.hotTurnsSinceNotify;
     stateDirty = true;
   }
+  const sortedRatios = [...config.hotRatios].filter((r) => Number.isFinite(r) && r > 0).sort((a, b) => a - b);
+  const warnRatio = sortedRatios[0];
+  const urgentRatio = sortedRatios[sortedRatios.length - 1];
+
   const notifiedSet = new Set<number>();
   let migratedLegacy = false;
   for (const rawVal of state.hotNotifiedThresholds || []) {
     if (rawVal > 100) {
       migratedLegacy = true;
       const legacyRatio = rawVal / budgetTokens;
-      for (const ratio of config.hotRatios) {
+      for (const ratio of sortedRatios) {
         if (legacyRatio >= ratio) notifiedSet.add(Math.round(ratio * 100));
       }
     } else if (rawVal > 0) {
@@ -225,15 +244,45 @@ export async function evaluatePostInvocation(
     state.hotNotifiedThresholds = [...notifiedSet].sort((a, b) => a - b);
     stateDirty = true;
   }
+
   const ctxRatio = tail.currentCtxTokens / budgetTokens;
-  const newlyCrossed = config.hotRatios
-    .map((ratio) => ({ ratio, pctKey: Math.round(ratio * 100) }))
-    .filter((item) => ctxRatio >= item.ratio && !notifiedSet.has(item.pctKey));
-  if (newlyCrossed.length > 0) {
-    for (const item of newlyCrossed) notifiedSet.add(item.pctKey);
-    state.hotNotifiedThresholds = [...notifiedSet].sort((a, b) => a - b);
-    stateDirty = true;
-    triggeredHot = true;
+  if (warnRatio !== undefined && urgentRatio !== undefined && ctxRatio >= warnRatio) {
+    const isNewStep = state.hotLastSeenUserStep !== tail.currentUserStepIndex;
+    if (isNewStep) {
+      state.hotLastSeenUserStep = tail.currentUserStepIndex;
+      stateDirty = true;
+
+      const newlyCrossed = sortedRatios
+        .map((ratio) => ({ ratio, pctKey: Math.round(ratio * 100) }))
+        .filter((item) => ctxRatio >= item.ratio && !notifiedSet.has(item.pctKey));
+      if (newlyCrossed.length > 0) {
+        for (const item of newlyCrossed) notifiedSet.add(item.pctKey);
+        state.hotNotifiedThresholds = [...notifiedSet].sort((a, b) => a - b);
+      }
+
+      if (ctxRatio >= urgentRatio) {
+        hotLevel = 'urgent';
+        state.hotTurnsSinceNotify = 0;
+      } else if (newlyCrossed.length > 0) {
+        hotLevel = 'warn';
+        state.hotTurnsSinceNotify = 0;
+      } else {
+        const repeatTurns = Math.max(1, Math.floor(config.hotWarnRepeatTurns));
+        const nextTurns = (state.hotTurnsSinceNotify ?? 0) + 1;
+        if (nextTurns >= repeatTurns) {
+          hotLevel = 'warn';
+          state.hotTurnsSinceNotify = 0;
+        } else {
+          state.hotTurnsSinceNotify = nextTurns;
+        }
+      }
+    }
+  } else if (warnRatio !== undefined && ctxRatio < warnRatio) {
+    if ((state.hotNotifiedThresholds && state.hotNotifiedThresholds.length > 0) || state.hotTurnsSinceNotify !== undefined) {
+      state.hotNotifiedThresholds = [];
+      delete state.hotTurnsSinceNotify;
+      stateDirty = true;
+    }
   }
 
   const isGeminiModel = inferCacheSurvivalFamily(model) === 'gemini';
@@ -265,6 +314,19 @@ export async function evaluatePostInvocation(
     }
   }
 
+  // If a Gemini image reminder already reminded the user to /compact this turn while in the warn band,
+  // reset the periodic turn counter so the user isn't nudged again right on the next turn.
+  if (
+    hotLevel === 'none' &&
+    warnRatio !== undefined &&
+    ctxRatio >= warnRatio &&
+    (currentMediaCount > 0 || triggeredPriorMedia) &&
+    (state.hotTurnsSinceNotify ?? 0) > 0
+  ) {
+    state.hotTurnsSinceNotify = 0;
+    stateDirty = true;
+  }
+
   if (stateDirty) {
     saveSessionState(
       guardRootDir,
@@ -278,7 +340,7 @@ export async function evaluatePostInvocation(
   }
 
   const userMessage = buildSoftReminderText({
-    triggeredHot,
+    hotLevel,
     currentMediaCount,
     triggeredPriorMedia,
     ctxTokens: tail.currentCtxTokens,

@@ -428,7 +428,7 @@ export function HotspotsTab(props: {
                     className={`ci-hs-top-row ${isErr ? 'err' : ''}`}
                     onClick={() => onJumpStep(cmd.seq)}
                   >
-                    <span className="ci-hs-rank mono">{cmd.program.slice(0, 6)}</span>
+                    <span className="ci-hs-rank ci-hs-prog mono">{cmd.program.slice(0, 6)}</span>
                     <div className="ci-hs-info">
                       <span className="ci-hs-title mono">{cmd.firstLine}</span>
                       <span className="ci-hs-prev">

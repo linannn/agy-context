@@ -1,4 +1,4 @@
-import type { BilledCategory, CategoryBreakdownMap, ContextCategory, ContextReserve } from './types.ts';
+import type { BilledCategory, CategoryBreakdownMap, ContextCategory, ContextReserve, RequestRecord } from './types.ts';
 
 export const CONTEXT_SPIKE_THRESHOLD = 25_000;
 export const CONTEXT_WARN_THRESHOLD = 10_000;
@@ -161,6 +161,53 @@ export function distributeInteger(total: number, weights: readonly number[]): nu
     floors[remainders[k].idx] += 1;
   }
   return floors;
+}
+
+export interface CumulativePromptBreakdown {
+  breakdown: CategoryBreakdownMap;
+  systemRest: number;
+  rules: number;
+  total: number;
+  requestCount: number;
+}
+
+/**
+ * Sum strictly conserved per-request prompt breakdowns across the entire session
+ * (all epochs, input + cache read) while clamping estimated static Rules per request.
+ */
+export function accumulateRequestBreakdown(
+  requests: readonly Pick<RequestRecord, ContextCategory>[],
+  rulesEstTokens = 0,
+): CumulativePromptBreakdown {
+  const breakdown = emptyBreakdown();
+  const safeRules = Math.round(safeNonNeg(rulesEstTokens));
+  let rules = 0;
+  let systemRest = 0;
+  let total = 0;
+
+  for (const req of requests) {
+    const sys = Math.round(safeNonNeg(req.system));
+    const reqRules = Math.min(sys, safeRules);
+    const reqSysRest = sys - reqRules;
+    rules += reqRules;
+    systemRest += reqSysRest;
+    breakdown.system += sys;
+    total += sys;
+
+    for (const cat of MESSAGE_CATS) {
+      const val = Math.round(safeNonNeg(req[cat]));
+      breakdown[cat] += val;
+      total += val;
+    }
+  }
+
+  return {
+    breakdown,
+    systemRest,
+    rules,
+    total,
+    requestCount: requests.length,
+  };
 }
 
 export function anchoredParts(parts: PartsPart[], target: number): PartsPart[] {
