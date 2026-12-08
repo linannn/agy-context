@@ -15,7 +15,9 @@ export function fmtCompact(n: number | undefined | null): string {
   const abs = Math.abs(v);
   if (abs < 0.5) return '0';
   const sign = v < 0 ? '-' : '';
-  if (abs >= 999_500) return `${sign}${trimZeros((abs / 1_000_000).toFixed(2))}M`;
+  if (abs >= 999_500_000) return `${sign}${trimZeros((abs / 1_000_000_000).toFixed(1))}B`;
+  if (abs >= 100_000_000) return `${sign}${Math.round(abs / 1_000_000)}M`;
+  if (abs >= 999_500) return `${sign}${trimZeros((abs / 1_000_000).toFixed(1))}M`;
   if (abs >= 100_000) return `${sign}${Math.round(abs / 1_000)}k`;
   if (abs >= 999.5) return `${sign}${trimZeros((abs / 1_000).toFixed(1))}k`;
   return `${sign}${Math.round(abs)}`;

@@ -386,6 +386,8 @@ export interface SessionSummary {
   pendingTailEstTokens: number;
   firstTimestamp: string;
   lastTimestamp: string;
+  /** Epoch ms of the latest valid PLANNER_RESPONSE (or active CHECKPOINT if newer), for idle/cache status. */
+  lastActivityTime?: number;
   generatedReasoning: number;
   generatedAnswerTokens: number;
   generatedCallTokens: number;
@@ -673,7 +675,49 @@ export interface InsightsSnapshot {
   cmdDurationTally: InsightsTallyRow[];
   models: InsightsModelRow[];
   categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>>;
+  cacheSurvival?: CacheSurvivalSummary;
   sessions: InsightsSessionCard[];
+}
+
+// ---------- Cache Guard & Cache Survival ----------
+
+export interface CacheGuardSettings {
+  /** Enable cold-cache pre-send hard block when idle exceeds coldIdleMinutes and context >= 150K. */
+  enabled: boolean;
+  /** Cold-cache idle threshold in minutes (clamped to 5..60, default 30). */
+  coldIdleMinutes: number;
+  /** Independently enable non-blocking post-reply compaction reminders (high context ratio / images). */
+  softReminders: boolean;
+}
+
+export type CacheSurvivalBucketKey = '0-3m' | '3-10m' | '10-20m' | '20-30m' | '30-45m' | '45-60m' | '>60m';
+
+export type CacheSurvivalModelFamily = 'gemini' | 'claude' | 'gpt' | 'other';
+
+export interface CacheSurvivalBucketStat {
+  key: CacheSurvivalBucketKey;
+  label: string;
+  minMin: number;
+  maxMin: number | null;
+  total: number;
+  alive: number;
+  zero: number;
+  aliveRate: number;
+}
+
+export interface CacheSurvivalModelGroup {
+  family: CacheSurvivalModelFamily;
+  label: string;
+  total: number;
+  buckets: CacheSurvivalBucketStat[];
+}
+
+export interface CacheSurvivalSummary {
+  minPrevCtxTokens: number;
+  aliveThresholdPct: number;
+  total: number;
+  all: CacheSurvivalBucketStat[];
+  byModel: CacheSurvivalModelGroup[];
 }
 
 // ---------- Account Quota Usage (agy usage --json) ----------

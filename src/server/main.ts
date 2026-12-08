@@ -23,6 +23,7 @@ import {
 } from './conversationService.ts';
 import { buildFleetSnapshot, hasSwarmForConversation, warmSwarmIndex } from './fleet.ts';
 import { buildInsightsSnapshot, syncSessionIntoInsights, triggerInsightsBackfill } from './insights.ts';
+import { getCacheGuardSettings, updateCacheGuardSettings } from './cacheGuardConfig.ts';
 import { getUiPrefs, updateUiPrefs } from './prefs.ts';
 import { getUsageSnapshot, warmUsageCache } from './usage.ts';
 import {
@@ -419,6 +420,35 @@ app.api(
         ? data.selectedQuotaBucketIds
         : [],
     });
+  },
+  'POST',
+);
+
+app.api(
+  '/api/cache-guard',
+  () => getCacheGuardSettings(),
+  'GET',
+);
+
+app.api(
+  '/api/cache-guard/save',
+  async (data: Record<string, unknown>) => {
+    if (data.enabled !== undefined && typeof data.enabled !== 'boolean') {
+      return jsonError(400, 'enabled must be a boolean');
+    }
+    if (data.softReminders !== undefined && typeof data.softReminders !== 'boolean') {
+      return jsonError(400, 'softReminders must be a boolean');
+    }
+    if (data.coldIdleMinutes !== undefined) {
+      const raw = data.coldIdleMinutes;
+      const valid =
+        (typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '')) &&
+        Number.isFinite(Number(raw));
+      if (!valid) {
+        return jsonError(400, 'coldIdleMinutes must be a finite number');
+      }
+    }
+    return updateCacheGuardSettings(data);
   },
   'POST',
 );

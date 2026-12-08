@@ -1,7 +1,7 @@
 // src/server/main.ts
 import { createHash as createHash2 } from "node:crypto";
-import { readFileSync as readFileSync7 } from "node:fs";
-import { dirname as dirname6, join as join9 } from "node:path";
+import { readFileSync as readFileSync8 } from "node:fs";
+import { dirname as dirname7, join as join10 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Response, SidecarApp } from "sidecar_sdk";
 
@@ -418,6 +418,88 @@ function memberHueOf(index, isRoot) {
 
 // src/server/transcript.ts
 import { readFileSync as readFileSync2 } from "node:fs";
+
+// src/shared/cacheSurvival.ts
+var CACHE_GUARD_PREFIX = "[Cache Guard]";
+var CACHE_GUARD_MIN_IDLE_MINUTES = 5;
+var CACHE_GUARD_MAX_IDLE_MINUTES = 60;
+var CACHE_GUARD_DEFAULT_IDLE_MINUTES = 30;
+var DEFAULT_CACHE_GUARD_SETTINGS = {
+  enabled: true,
+  coldIdleMinutes: CACHE_GUARD_DEFAULT_IDLE_MINUTES,
+  softReminders: true
+};
+function clampColdIdleMinutes(raw, fallback = CACHE_GUARD_DEFAULT_IDLE_MINUTES) {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.round(n);
+  if (rounded < CACHE_GUARD_MIN_IDLE_MINUTES) return CACHE_GUARD_MIN_IDLE_MINUTES;
+  if (rounded > CACHE_GUARD_MAX_IDLE_MINUTES) return CACHE_GUARD_MAX_IDLE_MINUTES;
+  return rounded;
+}
+function sanitizeCacheGuardSettings(raw, base = DEFAULT_CACHE_GUARD_SETTINGS) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ...base };
+  }
+  const obj = raw;
+  return {
+    enabled: typeof obj.enabled === "boolean" ? obj.enabled : base.enabled,
+    coldIdleMinutes: obj.coldIdleMinutes !== void 0 ? clampColdIdleMinutes(obj.coldIdleMinutes, base.coldIdleMinutes) : base.coldIdleMinutes,
+    softReminders: typeof obj.softReminders === "boolean" ? obj.softReminders : base.softReminders
+  };
+}
+var CACHE_SURVIVAL_MIN_PREV_CTX = 5e4;
+var CACHE_SURVIVAL_ALIVE_RATIO = 0.2;
+var CACHE_SURVIVAL_BUCKETS = [
+  { key: "0-3m", label: "0\u20133m", minMin: 0, maxMin: 3 },
+  { key: "3-10m", label: "3\u201310m", minMin: 3, maxMin: 10 },
+  { key: "10-20m", label: "10\u201320m", minMin: 10, maxMin: 20 },
+  { key: "20-30m", label: "20\u201330m", minMin: 20, maxMin: 30 },
+  { key: "30-45m", label: "30\u201345m", minMin: 30, maxMin: 45 },
+  { key: "45-60m", label: "45\u201360m", minMin: 45, maxMin: 60 },
+  { key: ">60m", label: ">60m", minMin: 60, maxMin: null }
+];
+var CACHE_SURVIVAL_BUCKET_KEY_SET = new Set(CACHE_SURVIVAL_BUCKETS.map((b) => b.key));
+var CACHE_SURVIVAL_FAMILIES = ["gemini", "claude", "gpt", "other"];
+var CACHE_SURVIVAL_FAMILY_LABEL = {
+  gemini: "Gemini",
+  claude: "Claude",
+  gpt: "GPT",
+  other: "\u5176\u4ED6"
+};
+function inferCacheSurvivalFamily(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("claude")) return "claude";
+  if (m.includes("gpt") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) return "gpt";
+  return "other";
+}
+function cacheSurvivalBucketForGapMs(gapMs) {
+  if (!Number.isFinite(gapMs) || gapMs < 0) return null;
+  const mins = gapMs / 6e4;
+  for (const b of CACHE_SURVIVAL_BUCKETS) {
+    if (b.maxMin === null || mins < b.maxMin) return b.key;
+  }
+  return ">60m";
+}
+function buildSurvivalBucketStats(countsByKey) {
+  return CACHE_SURVIVAL_BUCKETS.map((def) => {
+    const tuple = countsByKey && Object.prototype.hasOwnProperty.call(countsByKey, def.key) ? countsByKey[def.key] : void 0;
+    const total = tuple ? tuple[0] : 0;
+    const alive = tuple ? tuple[1] : 0;
+    const zero = tuple ? tuple[2] : 0;
+    return {
+      key: def.key,
+      label: def.label,
+      minMin: def.minMin,
+      maxMin: def.maxMin,
+      total,
+      alive,
+      zero,
+      aliveRate: total > 0 ? alive / total : 0
+    };
+  });
+}
 
 // src/server/commandParser.ts
 var BASH_WRAPPERS = /* @__PURE__ */ new Set([
@@ -2048,9 +2130,10 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       label = "System Notification";
       preview = oneLine(contentStr, 240);
     } else if (type === "ERROR_MESSAGE") {
+      const isCacheGuardNotice2 = source === "SYSTEM_SDK" && (errorStr || contentStr).trimStart().startsWith(CACHE_GUARD_PREFIX);
       cat = "inject";
-      form = "error";
-      label = "Error Message";
+      form = isCacheGuardNotice2 ? "runtime-notice" : "error";
+      label = isCacheGuardNotice2 ? "Cache Guard" : "Error Message";
       preview = oneLine(errorStr || contentStr, 240);
     } else {
       cat = "inject";
@@ -2062,9 +2145,12 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     const outputTokens = safeNonNegInt(raw.output_tokens);
     const promptTokens = type === "PLANNER_RESPONSE" ? inputTokens + cacheReadTokens : 0;
     let estTokens = 0;
+    const isCacheGuardNotice = type === "ERROR_MESSAGE" && source === "SYSTEM_SDK" && (errorStr || contentStr).trimStart().startsWith(CACHE_GUARD_PREFIX);
     if (type === "PLANNER_RESPONSE") {
       estTokens = rawAnswerTokens + rawCallTokens + mediaTokens;
       if (estTokens === 0 && outputTokens > 0) estTokens = 1;
+    } else if (isCacheGuardNotice) {
+      estTokens = 0;
     } else if (type === "ERROR_MESSAGE") {
       estTokens = estimateTextTokens(errorStr || contentStr) + mediaTokens;
     } else {
@@ -2094,7 +2180,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       chars,
       mediaCount,
       hasThinking: thinkingStr.length > 0,
-      hasError: status === "ERROR" || type === "ERROR_MESSAGE" || Boolean(errorStr),
+      hasError: isCacheGuardNotice ? false : status === "ERROR" || type === "ERROR_MESSAGE" || Boolean(errorStr),
+      ...isCacheGuardNotice ? { excludeFromPrompt: true } : {},
       cat,
       label,
       toolName: matchedTool ? matchedTool.name : "",
@@ -2231,7 +2318,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         }
         let pendingCount = 0;
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
-          if (steps[i].cat !== "checkpoint") {
+          if (steps[i].cat !== "checkpoint" && !steps[i].excludeFromPrompt) {
             steps[i].pendingInNextPrompt = true;
             pendingTailEstTokens += steps[i].estTokens;
             pendingCount++;
@@ -2257,7 +2344,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     const preSteps = [];
     for (let i = preStart; i < firstP.idx; i++) {
-      if (steps[i].cat !== "checkpoint") preSteps.push(steps[i]);
+      if (steps[i].cat !== "checkpoint" && !steps[i].excludeFromPrompt) preSteps.push(steps[i]);
     }
     const preBudget = Math.max(0, firstP.promptTokens - ep.checkpointTokens);
     const preRawSum = preSteps.reduce((acc, s) => acc + s.estTokens, 0);
@@ -2275,7 +2362,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     for (let k = 0; k < epPlanners.length - 1; k++) {
       const prevP = epPlanners[k];
       const currP = epPlanners[k + 1];
-      const intervalSteps = steps.slice(prevP.idx, currP.idx);
+      const intervalSteps = steps.slice(prevP.idx, currP.idx).filter((s) => !s.excludeFromPrompt);
       const sameModel = (prevP.model || "") === (currP.model || "");
       if (!sameModel) {
         for (const st of intervalSteps) st.tokens = st.estTokens;
@@ -2296,15 +2383,25 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     }
     if (isActive) {
       currentPromptTokens = latestP.promptTokens;
-      hasPendingTail = ep.endIdx - 1 > latestP.idx;
+      hasPendingTail = false;
+      for (let i = latestP.idx + 1; i < ep.endIdx; i++) {
+        if (!steps[i].excludeFromPrompt) {
+          hasPendingTail = true;
+          break;
+        }
+      }
       for (let i = latestP.idx; i < ep.endIdx; i++) {
         steps[i].tokens = 0;
+        if (steps[i].excludeFromPrompt) {
+          steps[i].pendingInNextPrompt = false;
+          continue;
+        }
         steps[i].pendingInNextPrompt = true;
         if (hasPendingTail) pendingTailEstTokens += steps[i].estTokens;
       }
     } else {
       for (let i = latestP.idx; i < ep.endIdx; i++) {
-        steps[i].tokens = steps[i].estTokens;
+        steps[i].tokens = steps[i].excludeFromPrompt ? 0 : steps[i].estTokens;
       }
     }
     for (const p of epPlanners) {
@@ -2392,7 +2489,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         let curSum = 0;
         for (let i = ep.startIdx; i < latestP.idx; i++) {
           const st = steps[i];
-          if (st.cat === cat && !st.pendingInNextPrompt) {
+          if (st.cat === cat && !st.pendingInNextPrompt && !st.excludeFromPrompt) {
             catSteps.push(st);
             curSum += st.tokens;
           }
@@ -2497,7 +2594,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         createdAt: s.createdAt,
         turn: s.turn,
         step: turnStepCounters.get(s.turn) || 0,
-        kind: s.type === "ERROR_MESSAGE" || s.form === "error" ? "error" : "inject",
+        kind: s.hasError || s.form === "error" ? "error" : "inject",
         label: s.label,
         detail: s.preview,
         tokensDelta: stepDisplayTokens(s),
@@ -3142,6 +3239,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     recordCompactionObservation(cpModel, `${conversationId}#${cp.stepIndex}`, cp.beforeTokens, cpWin);
   }
   const compactionInfo = resolveCompactionThreshold(latestModel, contextWindow, maxOutputTokens);
+  const latestCpTime = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].time : 0;
+  const lastActivityTime = Math.max(latestReq ? latestReq.time : 0, latestCpTime);
   return {
     conversationId,
     found: true,
@@ -3182,6 +3281,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       pendingTailEstTokens,
       firstTimestamp: firstTime ? new Date(firstTime).toISOString() : "",
       lastTimestamp: lastTime ? new Date(lastTime).toISOString() : "",
+      ...lastActivityTime > 0 ? { lastActivityTime } : {},
       generatedReasoning,
       generatedAnswerTokens,
       generatedCallTokens,
@@ -4153,7 +4253,8 @@ function emptyDayData() {
     toolTokens: /* @__PURE__ */ Object.create(null),
     cmds: /* @__PURE__ */ Object.create(null),
     cmdDurationMs: /* @__PURE__ */ Object.create(null),
-    models: /* @__PURE__ */ Object.create(null)
+    models: /* @__PURE__ */ Object.create(null),
+    cacheSurvival: /* @__PURE__ */ Object.create(null)
   };
 }
 function ownNum(rec, key) {
@@ -4215,6 +4316,50 @@ function sanitizeBilledSlices(raw) {
   }
   return out;
 }
+var CACHE_SURVIVAL_FAMILY_SET = new Set(CACHE_SURVIVAL_FAMILIES);
+function sanitizeCacheSurvivalMap(raw, allowMissing = false) {
+  if (raw === void 0) return allowMissing ? /* @__PURE__ */ Object.create(null) : null;
+  if (!isPlainObj(raw)) return null;
+  const out = /* @__PURE__ */ Object.create(null);
+  for (const [fam, bucketsRaw] of Object.entries(raw)) {
+    if (isUnsafeObjectKey(fam) || !CACHE_SURVIVAL_FAMILY_SET.has(fam) || !isPlainObj(bucketsRaw)) {
+      return null;
+    }
+    const famMap = /* @__PURE__ */ Object.create(null);
+    for (const [bKey, tuple] of Object.entries(bucketsRaw)) {
+      if (isUnsafeObjectKey(bKey) || !CACHE_SURVIVAL_BUCKET_KEY_SET.has(bKey) || !Array.isArray(tuple) || tuple.length !== 3) {
+        return null;
+      }
+      const [tot, alive, zero] = tuple;
+      if (!isFiniteNum(tot) || !isFiniteNum(alive) || !isFiniteNum(zero) || !Number.isInteger(tot) || !Number.isInteger(alive) || !Number.isInteger(zero) || tot < 0 || alive < 0 || zero < 0 || alive > tot || zero > tot || alive + zero > tot) {
+        return null;
+      }
+      if (tot > 0) {
+        famMap[bKey] = [tot, alive, zero];
+      }
+    }
+    if (Object.keys(famMap).length > 0) {
+      out[fam] = famMap;
+    }
+  }
+  return out;
+}
+function addSurvivalTuple(target, family, bucket, totalDelta, aliveDelta, zeroDelta) {
+  if (totalDelta <= 0) return;
+  let famMap = Object.prototype.hasOwnProperty.call(target, family) ? target[family] : void 0;
+  if (!famMap) {
+    famMap = /* @__PURE__ */ Object.create(null);
+    target[family] = famMap;
+  }
+  const cur = Object.prototype.hasOwnProperty.call(famMap, bucket) ? famMap[bucket] : void 0;
+  if (cur) {
+    cur[0] += totalDelta;
+    cur[1] += aliveDelta;
+    cur[2] += zeroDelta;
+  } else {
+    famMap[bucket] = [totalDelta, aliveDelta, zeroDelta];
+  }
+}
 function sanitizeBreakdown(raw) {
   if (!isPlainObj(raw)) return null;
   const out = {};
@@ -4225,7 +4370,7 @@ function sanitizeBreakdown(raw) {
   }
   return out;
 }
-function sanitizeLoadedSession(expectedId, raw) {
+function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
   if (!isFiniteNum(raw.mtime) || !isFiniteNum(raw.size) || !isFiniteNum(raw.createdAt) || !isFiniteNum(raw.updatedAt) || !isFiniteNum(raw.turns) || !isFiniteNum(raw.steps) || !isFiniteNum(raw.billedTokens) || !isFiniteNum(raw.inputTokens) || !isFiniteNum(raw.cacheReadTokens) || !isFiniteNum(raw.outputTokens) || !isFiniteNum(raw.currentPromptTokens) || !isFiniteNum(raw.contextWindow) || !isFiniteNum(raw.cacheHitRate) || !isFiniteNum(raw.compactions) || !isFiniteNum(raw.activeMs) || !isFiniteNum(raw.llmMs) || !isFiniteNum(raw.toolBusyMs) || !isFiniteNum(raw.overheadMs) || !isFiniteNum(raw.idleCarvedMs) || !isFiniteNum(raw.wallMs) || !isFiniteNum(raw.llmCalls) || !isFiniteNum(raw.toolCalls)) {
@@ -4265,7 +4410,8 @@ function sanitizeLoadedSession(expectedId, raw) {
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
     const dayModels = sanitizeModelsMap(d.models);
-    if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels) {
+    const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
+    if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels || !daySurvival) {
       return null;
     }
     daily[day] = {
@@ -4291,7 +4437,8 @@ function sanitizeLoadedSession(expectedId, raw) {
       toolTokens: dayToolTokens,
       cmds: dayCmds,
       cmdDurationMs: dayCmdDurationMs,
-      models: dayModels
+      models: dayModels,
+      cacheSurvival: daySurvival
     };
   }
   if (!isPlainObj(raw.hourly)) return null;
@@ -4302,7 +4449,8 @@ function sanitizeLoadedSession(expectedId, raw) {
     hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
   const models = sanitizeModelsMap(raw.models);
-  if (!models) return null;
+  const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
+  if (!models || !cacheSurvival) return null;
   const deletedAt = typeof raw.deletedAt === "number" && raw.deletedAt > 0 ? raw.deletedAt : void 0;
   return {
     id: raw.id,
@@ -4347,12 +4495,13 @@ function sanitizeLoadedSession(expectedId, raw) {
     toolTokens,
     cmds,
     cmdDurationMs,
-    models
+    models,
+    cacheSurvival
   };
 }
-function cacheFilePath() {
+function cacheFilePath(version = 8) {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
-  return join6(dir, "insights-cache.v7.json");
+  return join6(dir, `insights-cache.v${version}.json`);
 }
 function toLocalHourKey(ts) {
   const dateKey = toLocalDateKey(ts);
@@ -4371,16 +4520,33 @@ function weekStartOf(dayStr) {
 function loadDiskCacheOnce() {
   if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath();
+  const p = cacheFilePath(8);
   try {
-    if (!existsSync4(p)) return;
-    const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-    if (parsed?.version === 7 && isPlainObj(parsed.sessions)) {
-      for (const [id, entry] of Object.entries(parsed.sessions)) {
-        if (isUnsafeObjectKey(id)) continue;
-        const clean = sanitizeLoadedSession(id, entry);
-        if (clean) indexMap.set(id, clean);
+    if (existsSync4(p)) {
+      const parsed = JSON.parse(readFileSync4(p, "utf-8"));
+      if (parsed?.version === 8 && isPlainObj(parsed.sessions)) {
+        for (const [id, entry] of Object.entries(parsed.sessions)) {
+          if (isUnsafeObjectKey(id)) continue;
+          const clean = sanitizeLoadedSession(id, entry);
+          if (clean) indexMap.set(id, clean);
+        }
       }
+      return;
+    }
+    const legacyPath = cacheFilePath(7);
+    if (!existsSync4(legacyPath)) return;
+    const legacy = JSON.parse(readFileSync4(legacyPath, "utf-8"));
+    if (legacy?.version === 7 && isPlainObj(legacy.sessions)) {
+      let migrated = 0;
+      for (const [id, entry] of Object.entries(legacy.sessions)) {
+        if (isUnsafeObjectKey(id)) continue;
+        const clean = sanitizeLoadedSession(id, entry, true);
+        if (clean && clean.deletedAt && clean.deletedAt > 0) {
+          indexMap.set(id, clean);
+          migrated++;
+        }
+      }
+      if (migrated > 0) saveDiskCache();
     }
   } catch {
   }
@@ -4434,7 +4600,7 @@ function flushDiskCache(targetPath) {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 7, sessions });
+    const payload = JSON.stringify({ version: 8, sessions });
     const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight = false;
@@ -4516,6 +4682,7 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
   let epochAnsW = 0;
   let epochCallW = 0;
   const sessionSlices = emptyBilledSlices();
+  const sessionSurvival = /* @__PURE__ */ Object.create(null);
   const daySpan = /* @__PURE__ */ new Map();
   const trackDayTs = (day, ts) => {
     if (!day || !Number.isFinite(ts) || ts <= 0) return;
@@ -4526,12 +4693,38 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
       if (ts > prev.max) prev.max = ts;
     }
   };
+  let cpCursor = 0;
+  let survPrevTime = 0;
+  let survPrevCtx = 0;
+  let survPrevModel = "";
   for (const r of snap.requests) {
+    while (cpCursor < snap.checkpoints.length && snap.checkpoints[cpCursor].stepIndex < r.seq) {
+      survPrevTime = snap.checkpoints[cpCursor].time || 0;
+      survPrevCtx = 0;
+      survPrevModel = "";
+      cpCursor++;
+    }
     const ts = r.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
     if (!day) continue;
     trackDayTs(day, ts);
     const cur = getDay(day);
+    if (r.total > 0 && r.time > 0 && survPrevTime > 0 && survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX && r.model && r.model === survPrevModel && r.time >= survPrevTime) {
+      const bKey = cacheSurvivalBucketForGapMs(r.time - survPrevTime);
+      if (bKey) {
+        const fam = inferCacheSurvivalFamily(r.model);
+        const alive = r.cacheReadTokens / r.total >= CACHE_SURVIVAL_ALIVE_RATIO ? 1 : 0;
+        const zero = r.cacheReadTokens === 0 ? 1 : 0;
+        if (!cur.cacheSurvival) cur.cacheSurvival = /* @__PURE__ */ Object.create(null);
+        addSurvivalTuple(cur.cacheSurvival, fam, bKey, 1, alive, zero);
+        addSurvivalTuple(sessionSurvival, fam, bKey, 1, alive, zero);
+      }
+    }
+    if (r.total > 0 && r.time > 0) {
+      survPrevTime = r.time;
+      survPrevCtx = r.total;
+      survPrevModel = r.model || "";
+    }
     const reqBilled = r.total + r.outputTokens;
     cur.billedTokens += reqBilled;
     cur.inputTokens += r.inputTokens;
@@ -4788,7 +4981,8 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
     toolTokens,
     cmds,
     cmdDurationMs,
-    models
+    models,
+    cacheSurvival: sessionSurvival
   };
 }
 function indexSingleSession(appData, id, mtime, size, force = false) {
@@ -5253,6 +5447,34 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const cmdMap = /* @__PURE__ */ new Map();
   const modelMap = /* @__PURE__ */ new Map();
   const catSessionsMap = /* @__PURE__ */ new Map();
+  const survivalByFamily = /* @__PURE__ */ Object.create(null);
+  const survivalAll = /* @__PURE__ */ Object.create(null);
+  let survivalTotal = 0;
+  const mergeCacheSurvival = (src) => {
+    if (!src) return;
+    for (const [fam, bMap] of Object.entries(src)) {
+      if (isUnsafeObjectKey(fam) || !CACHE_SURVIVAL_FAMILY_SET.has(fam) || !isPlainObj(bMap)) continue;
+      for (const [bKey, tuple] of Object.entries(bMap)) {
+        if (isUnsafeObjectKey(bKey) || !CACHE_SURVIVAL_BUCKET_KEY_SET.has(bKey) || !Array.isArray(tuple) || tuple.length !== 3) {
+          continue;
+        }
+        const tot = Number(tuple[0]) || 0;
+        const alive = Number(tuple[1]) || 0;
+        const zero = Number(tuple[2]) || 0;
+        if (tot <= 0) continue;
+        survivalTotal += tot;
+        addSurvivalTuple(survivalByFamily, fam, bKey, tot, alive, zero);
+        const curAll = Object.prototype.hasOwnProperty.call(survivalAll, bKey) ? survivalAll[bKey] : void 0;
+        if (curAll) {
+          curAll[0] += tot;
+          curAll[1] += alive;
+          curAll[2] += zero;
+        } else {
+          survivalAll[bKey] = [tot, alive, zero];
+        }
+      }
+    }
+  };
   const sessions = [];
   const mergeModels = (src) => {
     if (!src) return;
@@ -5338,6 +5560,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
           sliceTotals[key] += sv;
         }
         mergeModels(d.models);
+        mergeCacheSurvival(d.cacheSurvival);
         for (const [name, cnt] of Object.entries(d.skills)) {
           if (isUnsafeObjectKey(name)) continue;
           const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
@@ -5402,6 +5625,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         sliceTotals[key] += sv;
       }
       mergeModels(s.models);
+      mergeCacheSurvival(s.cacheSurvival);
       for (const [name, cnt] of Object.entries(s.skills)) {
         if (isUnsafeObjectKey(name)) continue;
         const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
@@ -5511,6 +5735,28 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   for (const [key, list] of catSessionsMap.entries()) {
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
   }
+  const survivalByModel = [];
+  for (const fam of CACHE_SURVIVAL_FAMILIES) {
+    const famMap = Object.prototype.hasOwnProperty.call(survivalByFamily, fam) ? survivalByFamily[fam] : void 0;
+    if (!famMap) continue;
+    let famTotal = 0;
+    for (const tuple of Object.values(famMap)) famTotal += tuple[0];
+    if (famTotal <= 0) continue;
+    survivalByModel.push({
+      family: fam,
+      label: CACHE_SURVIVAL_FAMILY_LABEL[fam],
+      total: famTotal,
+      buckets: buildSurvivalBucketStats(famMap)
+    });
+  }
+  survivalByModel.sort((a, b) => b.total - a.total);
+  const cacheSurvival = {
+    minPrevCtxTokens: CACHE_SURVIVAL_MIN_PREV_CTX,
+    aliveThresholdPct: Math.round(CACHE_SURVIVAL_ALIVE_RATIO * 100),
+    total: survivalTotal,
+    all: buildSurvivalBucketStats(survivalAll),
+    byModel: survivalByModel
+  };
   if (cacheDirty) saveDiskCache();
   const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
   backfillState.indexed = indexedCount;
@@ -5566,15 +5812,120 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     cmdDurationTally,
     models,
     categoryTopSessions,
+    cacheSurvival,
     sessions
   };
 }
 
-// src/server/prefs.ts
+// src/server/cacheGuardConfig.ts
 import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5 } from "node:fs";
 import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import { dirname as dirname4, join as join7 } from "node:path";
+import { basename as basename5, dirname as dirname4, join as join7 } from "node:path";
+var CONFIG_FILENAME = "cache-guard.json";
+var cachedSettings = null;
+var loadedFromPath = null;
+var writeSeq = 0;
+var writeInFlight = false;
+var writePending = null;
+var writePromise = null;
+function resolveSharedPluginDataDir(env = process.env) {
+  if (env.PLUGIN_DATA) return env.PLUGIN_DATA;
+  const execDir = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (execDir) {
+    let cur = execDir;
+    const tail = [];
+    while (cur !== dirname4(cur)) {
+      const base = basename5(cur);
+      if (base === "sidecar_data") {
+        const appData = dirname4(cur);
+        const pluginName = tail[tail.length - 1] || "agy-context";
+        return join7(appData, "plugin_data", pluginName);
+      }
+      tail.push(base);
+      cur = dirname4(cur);
+    }
+    return execDir;
+  }
+  return join7(homedir5(), ".gemini", "antigravity", "plugin_data", "agy-context");
+}
+function cacheGuardConfigPath(env = process.env) {
+  return join7(resolveSharedPluginDataDir(env), CONFIG_FILENAME);
+}
+function readCacheGuardSettingsSync(configFilePath) {
+  const p = configFilePath || cacheGuardConfigPath();
+  if (!existsSync5(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
+  try {
+    const parsed = JSON.parse(readFileSync5(p, "utf-8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return sanitizeCacheGuardSettings(parsed, DEFAULT_CACHE_GUARD_SETTINGS);
+    }
+  } catch {
+  }
+  return { ...DEFAULT_CACHE_GUARD_SETTINGS };
+}
+function loadSettingsOnce() {
+  const p = cacheGuardConfigPath();
+  if (cachedSettings && loadedFromPath === p) return cachedSettings;
+  loadedFromPath = p;
+  cachedSettings = readCacheGuardSettingsSync(p);
+  return cachedSettings;
+}
+async function writeConfigAtomically(path, payload) {
+  mkdirSync2(dirname4(path), { recursive: true });
+  const tmp = `${path}.tmp.${process.pid}.${++writeSeq}`;
+  try {
+    await writeFile2(tmp, JSON.stringify(payload, null, 2), "utf-8");
+    await rename2(tmp, path);
+  } catch (err) {
+    try {
+      await unlink2(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+function scheduleWrite(path, payload) {
+  writePending = { path, payload };
+  if (writeInFlight && writePromise) return writePromise;
+  writeInFlight = true;
+  let run;
+  run = (async () => {
+    try {
+      while (writePending) {
+        const next = writePending;
+        writePending = null;
+        try {
+          await writeConfigAtomically(next.path, next.payload);
+        } catch {
+        }
+      }
+    } finally {
+      writeInFlight = false;
+      if (writePromise === run) writePromise = null;
+    }
+  })();
+  writePromise = run;
+  return run;
+}
+function getCacheGuardSettings() {
+  return { ...loadSettingsOnce() };
+}
+async function updateCacheGuardSettings(patch) {
+  const cur = loadSettingsOnce();
+  const next = sanitizeCacheGuardSettings(patch, cur);
+  const p = cacheGuardConfigPath();
+  cachedSettings = next;
+  loadedFromPath = p;
+  await scheduleWrite(p, { version: 1, ...next });
+  return { ...next };
+}
+
+// src/server/prefs.ts
+import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6 } from "node:fs";
+import { rename as rename3, unlink as unlink3, writeFile as writeFile3 } from "node:fs/promises";
+import { homedir as homedir6 } from "node:os";
+import { dirname as dirname5, join as join8 } from "node:path";
 var MAX_QUOTA_IDS = 64;
 var MAX_QUOTA_ID_LEN = 200;
 var cachedPrefs = null;
@@ -5584,8 +5935,8 @@ var diskWriteInFlight2 = false;
 var diskWritePending = null;
 var diskWritePromise2 = null;
 function prefsFilePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join7(homedir5(), ".cache", "agy-context");
-  return join7(dir, "ui-prefs.v1.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join8(homedir6(), ".cache", "agy-context");
+  return join8(dir, "ui-prefs.v1.json");
 }
 function sanitizeQuotaBucketIds(raw) {
   if (!Array.isArray(raw)) return [];
@@ -5605,9 +5956,9 @@ function loadPrefsOnce() {
   if (loadedDisk && cachedPrefs) return cachedPrefs;
   loadedDisk = true;
   const p = prefsFilePath();
-  if (existsSync5(p)) {
+  if (existsSync6(p)) {
     try {
-      const parsed = JSON.parse(readFileSync5(p, "utf-8"));
+      const parsed = JSON.parse(readFileSync6(p, "utf-8"));
       if (parsed && parsed.version === 1 && Array.isArray(parsed.selectedQuotaBucketIds)) {
         cachedPrefs = {
           selectedQuotaBucketIds: sanitizeQuotaBucketIds(parsed.selectedQuotaBucketIds),
@@ -5625,14 +5976,14 @@ function loadPrefsOnce() {
   return cachedPrefs;
 }
 async function writeDiskPrefsAtomically(path, payload) {
-  mkdirSync2(dirname4(path), { recursive: true });
+  mkdirSync3(dirname5(path), { recursive: true });
   const tmp = `${path}.tmp.${process.pid}.${++diskWriteSeq2}`;
   try {
-    await writeFile2(tmp, JSON.stringify(payload), "utf-8");
-    await rename2(tmp, path);
+    await writeFile3(tmp, JSON.stringify(payload), "utf-8");
+    await rename3(tmp, path);
   } catch (err) {
     try {
-      await unlink2(tmp);
+      await unlink3(tmp);
     } catch {
     }
     throw err;
@@ -5687,10 +6038,10 @@ async function updateUiPrefs(patch) {
 
 // src/server/usage.ts
 import { execFile } from "node:child_process";
-import { accessSync as accessSync2, constants as constants2, existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
-import { rename as rename3, unlink as unlink3, writeFile as writeFile3 } from "node:fs/promises";
-import { homedir as homedir6 } from "node:os";
-import { dirname as dirname5, join as join8 } from "node:path";
+import { accessSync as accessSync2, constants as constants2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, statSync as statSync6 } from "node:fs";
+import { rename as rename4, unlink as unlink4, writeFile as writeFile4 } from "node:fs/promises";
+import { homedir as homedir7 } from "node:os";
+import { dirname as dirname6, join as join9 } from "node:path";
 var USAGE_TTL_MS = 5 * 6e4;
 var USAGE_FAIL_BACKOFF_MS = 6e4;
 var USAGE_CLI_MISS_BACKOFF_MS = 5 * 6e4;
@@ -5729,8 +6080,8 @@ function defaultExec(bin, args, timeoutMs) {
 }
 var execFn = defaultExec;
 function usageCachePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join8(homedir6(), ".cache", "agy-context");
-  return join8(dir, "usage-cache.v1.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join9(homedir7(), ".cache", "agy-context");
+  return join9(dir, "usage-cache.v1.json");
 }
 function isExecutableFile(p) {
   try {
@@ -5746,9 +6097,9 @@ function resolveAgyBinary() {
   if (envBin) {
     return isExecutableFile(envBin) ? envBin : null;
   }
-  const home = homedir6();
+  const home = homedir7();
   const candidates = [
-    join8(home, ".local", "bin", "agy"),
+    join9(home, ".local", "bin", "agy"),
     "/opt/homebrew/bin/agy",
     "/usr/local/bin/agy",
     "/usr/bin/agy"
@@ -5760,7 +6111,7 @@ function resolveAgyBinary() {
   for (const dir of pathEnv.split(":")) {
     const trimmed = dir.trim();
     if (!trimmed) continue;
-    const full = join8(trimmed, "agy");
+    const full = join9(trimmed, "agy");
     if (isExecutableFile(full)) return full;
   }
   return null;
@@ -5996,8 +6347,8 @@ function loadUsageCacheOnce() {
   loadedDisk2 = true;
   const p = usageCachePath();
   try {
-    if (!existsSync6(p)) return;
-    const parsed = JSON.parse(readFileSync6(p, "utf-8"));
+    if (!existsSync7(p)) return;
+    const parsed = JSON.parse(readFileSync7(p, "utf-8"));
     if (parsed?.version === 1) {
       const clean = sanitizeCachedUsage(parsed.snapshot);
       if (clean) cachedUsage = clean;
@@ -6014,9 +6365,9 @@ function flushUsageCache(p, snap) {
   diskWritePending2 = null;
   const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq3}.tmp`;
   try {
-    mkdirSync3(dirname5(p), { recursive: true, mode: 448 });
+    mkdirSync4(dirname6(p), { recursive: true, mode: 448 });
     const payload = JSON.stringify({ version: 1, snapshot: snap });
-    const run = writeFile3(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename3(tmp, p)).catch(() => unlink3(tmp).catch(() => {
+    const run = writeFile4(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename4(tmp, p)).catch(() => unlink4(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight3 = false;
       if (diskWritePromise3 === run) diskWritePromise3 = null;
@@ -6134,7 +6485,7 @@ function warmUsageCache() {
 }
 
 // src/server/main.ts
-var __dirname = dirname6(fileURLToPath(import.meta.url));
+var __dirname = dirname7(fileURLToPath(import.meta.url));
 var STATIC_ROUTES = {
   "/styles.css": ["styles.css", "text/css"],
   "/app.js": ["app.js", "application/javascript"]
@@ -6143,7 +6494,7 @@ var staticAssetCache = /* @__PURE__ */ new Map();
 function readStaticAsset(file) {
   const hit = staticAssetCache.get(file);
   if (hit !== void 0) return hit;
-  const content = readFileSync7(join9(__dirname, file), "utf-8");
+  const content = readFileSync8(join10(__dirname, file), "utf-8");
   staticAssetCache.set(file, content);
   return content;
 }
@@ -6450,6 +6801,31 @@ app.api(
     return updateUiPrefs({
       selectedQuotaBucketIds: Array.isArray(data.selectedQuotaBucketIds) ? data.selectedQuotaBucketIds : []
     });
+  },
+  "POST"
+);
+app.api(
+  "/api/cache-guard",
+  () => getCacheGuardSettings(),
+  "GET"
+);
+app.api(
+  "/api/cache-guard/save",
+  async (data) => {
+    if (data.enabled !== void 0 && typeof data.enabled !== "boolean") {
+      return jsonError(400, "enabled must be a boolean");
+    }
+    if (data.softReminders !== void 0 && typeof data.softReminders !== "boolean") {
+      return jsonError(400, "softReminders must be a boolean");
+    }
+    if (data.coldIdleMinutes !== void 0) {
+      const raw = data.coldIdleMinutes;
+      const valid = (typeof raw === "number" || typeof raw === "string" && raw.trim() !== "") && Number.isFinite(Number(raw));
+      if (!valid) {
+        return jsonError(400, "coldIdleMinutes must be a finite number");
+      }
+    }
+    return updateCacheGuardSettings(data);
   },
   "POST"
 );

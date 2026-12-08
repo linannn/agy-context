@@ -20,6 +20,7 @@ import type {
   TimingSpan,
   TimingStatsData,
 } from '../shared/types.ts';
+import { CACHE_GUARD_PREFIX } from '../shared/cacheSurvival.ts';
 import { CONTEXT_SPIKE_THRESHOLD, emptyBreakdown } from '../shared/categories.ts';
 import { extractCommandRecords, parseToolTimingFromOutput } from './commandParser.ts';
 import { extractFileOps } from './fileOpsParser.ts';
@@ -135,6 +136,7 @@ interface InternalStep {
   mediaCount: number;
   hasThinking: boolean;
   hasError: boolean;
+  excludeFromPrompt?: boolean;
   cat: ContextCategory;
   label: string;
   toolName: string;
@@ -346,9 +348,11 @@ export function buildContextSnapshot(
       label = 'System Notification';
       preview = oneLine(contentStr, 240);
     } else if (type === 'ERROR_MESSAGE') {
+      const isCacheGuardNotice =
+        source === 'SYSTEM_SDK' && (errorStr || contentStr).trimStart().startsWith(CACHE_GUARD_PREFIX);
       cat = 'inject';
-      form = 'error';
-      label = 'Error Message';
+      form = isCacheGuardNotice ? 'runtime-notice' : 'error';
+      label = isCacheGuardNotice ? 'Cache Guard' : 'Error Message';
       preview = oneLine(errorStr || contentStr, 240);
     } else {
       cat = 'inject';
@@ -362,9 +366,16 @@ export function buildContextSnapshot(
     const promptTokens = type === 'PLANNER_RESPONSE' ? inputTokens + cacheReadTokens : 0;
 
     let estTokens = 0;
+    const isCacheGuardNotice =
+      type === 'ERROR_MESSAGE' &&
+      source === 'SYSTEM_SDK' &&
+      (errorStr || contentStr).trimStart().startsWith(CACHE_GUARD_PREFIX);
     if (type === 'PLANNER_RESPONSE') {
       estTokens = rawAnswerTokens + rawCallTokens + mediaTokens;
       if (estTokens === 0 && outputTokens > 0) estTokens = 1;
+    } else if (isCacheGuardNotice) {
+      // Cache Guard errorMessage notices are never sent to the model (0 prompt tokens)
+      estTokens = 0;
     } else if (type === 'ERROR_MESSAGE') {
       estTokens = estimateTextTokens(errorStr || contentStr) + mediaTokens;
     } else {
@@ -396,7 +407,8 @@ export function buildContextSnapshot(
       chars,
       mediaCount,
       hasThinking: thinkingStr.length > 0,
-      hasError: status === 'ERROR' || type === 'ERROR_MESSAGE' || Boolean(errorStr),
+      hasError: isCacheGuardNotice ? false : status === 'ERROR' || type === 'ERROR_MESSAGE' || Boolean(errorStr),
+      ...(isCacheGuardNotice ? { excludeFromPrompt: true } : {}),
       cat,
       label,
       toolName: matchedTool ? matchedTool.name : '',
@@ -554,7 +566,7 @@ export function buildContextSnapshot(
         }
         let pendingCount = 0;
         for (let i = ep.startIdx; i < ep.endIdx; i++) {
-          if (steps[i].cat !== 'checkpoint') {
+          if (steps[i].cat !== 'checkpoint' && !steps[i].excludeFromPrompt) {
             steps[i].pendingInNextPrompt = true;
             pendingTailEstTokens += steps[i].estTokens;
             pendingCount++;
@@ -583,7 +595,7 @@ export function buildContextSnapshot(
 
     const preSteps: InternalStep[] = [];
     for (let i = preStart; i < firstP.idx; i++) {
-      if (steps[i].cat !== 'checkpoint') preSteps.push(steps[i]);
+      if (steps[i].cat !== 'checkpoint' && !steps[i].excludeFromPrompt) preSteps.push(steps[i]);
     }
     const preBudget = Math.max(0, firstP.promptTokens - ep.checkpointTokens);
     const preRawSum = preSteps.reduce((acc, s) => acc + s.estTokens, 0);
@@ -603,7 +615,7 @@ export function buildContextSnapshot(
     for (let k = 0; k < epPlanners.length - 1; k++) {
       const prevP = epPlanners[k];
       const currP = epPlanners[k + 1];
-      const intervalSteps = steps.slice(prevP.idx, currP.idx);
+      const intervalSteps = steps.slice(prevP.idx, currP.idx).filter((s) => !s.excludeFromPrompt);
       const sameModel = (prevP.model || '') === (currP.model || '');
       if (!sameModel) {
         for (const st of intervalSteps) st.tokens = st.estTokens;
@@ -627,16 +639,26 @@ export function buildContextSnapshot(
     // Tail of active epoch after latest planner
     if (isActive) {
       currentPromptTokens = latestP.promptTokens;
-      hasPendingTail = ep.endIdx - 1 > latestP.idx;
+      hasPendingTail = false;
+      for (let i = latestP.idx + 1; i < ep.endIdx; i++) {
+        if (!steps[i].excludeFromPrompt) {
+          hasPendingTail = true;
+          break;
+        }
+      }
       for (let i = latestP.idx; i < ep.endIdx; i++) {
         steps[i].tokens = 0;
+        if (steps[i].excludeFromPrompt) {
+          steps[i].pendingInNextPrompt = false;
+          continue;
+        }
         steps[i].pendingInNextPrompt = true;
         if (hasPendingTail) pendingTailEstTokens += steps[i].estTokens;
       }
     } else {
       // Historical epoch tail steps before next compaction keep raw estimates
       for (let i = latestP.idx; i < ep.endIdx; i++) {
-        steps[i].tokens = steps[i].estTokens;
+        steps[i].tokens = steps[i].excludeFromPrompt ? 0 : steps[i].estTokens;
       }
     }
 
@@ -730,7 +752,7 @@ export function buildContextSnapshot(
         let curSum = 0;
         for (let i = ep.startIdx; i < latestP.idx; i++) {
           const st = steps[i];
-          if (st.cat === cat && !st.pendingInNextPrompt) {
+          if (st.cat === cat && !st.pendingInNextPrompt && !st.excludeFromPrompt) {
             catSteps.push(st);
             curSum += st.tokens;
           }
@@ -860,7 +882,7 @@ export function buildContextSnapshot(
         createdAt: s.createdAt,
         turn: s.turn,
         step: turnStepCounters.get(s.turn) || 0,
-        kind: s.type === 'ERROR_MESSAGE' || s.form === 'error' ? 'error' : 'inject',
+        kind: s.hasError || s.form === 'error' ? 'error' : 'inject',
         label: s.label,
         detail: s.preview,
         tokensDelta: stepDisplayTokens(s),
@@ -1582,6 +1604,9 @@ export function buildContextSnapshot(
   }
   const compactionInfo = resolveCompactionThreshold(latestModel, contextWindow, maxOutputTokens);
 
+  const latestCpTime = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1].time : 0;
+  const lastActivityTime = Math.max(latestReq ? latestReq.time : 0, latestCpTime);
+
   return {
     conversationId,
     found: true,
@@ -1622,6 +1647,7 @@ export function buildContextSnapshot(
       pendingTailEstTokens,
       firstTimestamp: firstTime ? new Date(firstTime).toISOString() : '',
       lastTimestamp: lastTime ? new Date(lastTime).toISOString() : '',
+      ...(lastActivityTime > 0 ? { lastActivityTime } : {}),
       generatedReasoning,
       generatedAnswerTokens,
       generatedCallTokens,

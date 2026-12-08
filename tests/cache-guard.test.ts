@@ -1,0 +1,790 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  clampColdIdleMinutes,
+  DEFAULT_CACHE_GUARD_SETTINGS,
+  sanitizeCacheGuardSettings,
+} from '../src/shared/cacheSurvival.ts';
+import {
+  cacheGuardConfigPath,
+  flushCacheGuardSettingsForTests,
+  getCacheGuardSettings,
+  resetCacheGuardSettingsForTests,
+  resolveSharedPluginDataDir,
+  updateCacheGuardSettings,
+} from '../src/server/cacheGuardConfig.ts';
+import { evaluateHookEvent, evaluatePostInvocation, evaluatePreInvocation } from '../src/hook/cacheGuard.ts';
+import { isCliTranscriptPath, isSlashCommand } from '../src/hook/config.ts';
+import { fetchClaudeMemSessionData, readClaudeMemEndpoint } from '../src/hook/handoff.ts';
+import { ensureSecureHandoffsDir, loadSessionState, maybePruneGuardDir, saveSessionState } from '../src/hook/state.ts';
+import { readTranscriptTail } from '../src/hook/tailReader.ts';
+
+function writeJsonl(path: string, rows: Array<Record<string, unknown>>): void {
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf-8');
+}
+
+function makeConversationFixture(
+  root: string,
+  convId: string,
+  rows: Array<Record<string, unknown>>,
+  opts: { cli?: boolean; compactRows?: Array<Record<string, unknown>> } = {},
+): string {
+  const appDir = opts.cli ? 'antigravity-cli' : 'antigravity';
+  const logsDir = join(root, '.gemini', appDir, 'brain', convId, '.system_generated', 'logs');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  const compactPath = join(logsDir, 'transcript.jsonl');
+  writeJsonl(fullPath, rows);
+  if (opts.compactRows) {
+    writeJsonl(compactPath, opts.compactRows);
+  }
+  return compactPath;
+}
+
+test('Cache Guard shared config resolves identical file for hook PLUGIN_DATA and sidecar sidecar_data, clamps 5..60', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-config-'));
+  const prevExec = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevPlugin = process.env.PLUGIN_DATA;
+  try {
+    const appData = join(root, '.gemini', 'antigravity');
+    const hookDir = join(appData, 'plugin_data', 'agy-context');
+    const sidecarDir = join(appData, 'sidecar_data', 'agy-context');
+    assert.equal(resolveSharedPluginDataDir({ PLUGIN_DATA: hookDir }), hookDir);
+    assert.equal(resolveSharedPluginDataDir({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: sidecarDir }), hookDir);
+    assert.equal(
+      cacheGuardConfigPath({ ANTIGRAVITY_EXECUTABLE_DATA_DIR: sidecarDir }),
+      cacheGuardConfigPath({ PLUGIN_DATA: hookDir }),
+    );
+
+    // Clamping bounds 5..60
+    assert.equal(clampColdIdleMinutes(1), 5);
+    assert.equal(clampColdIdleMinutes(4.2), 5);
+    assert.equal(clampColdIdleMinutes(35.4), 35);
+    assert.equal(clampColdIdleMinutes(60), 60);
+    assert.equal(clampColdIdleMinutes(240), 60);
+    assert.equal(clampColdIdleMinutes('bad', 30), 30);
+
+    // Roundtrip persistence via sidecar API helpers
+    delete process.env.PLUGIN_DATA;
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = sidecarDir;
+    resetCacheGuardSettingsForTests();
+    assert.deepEqual(getCacheGuardSettings(), DEFAULT_CACHE_GUARD_SETTINGS);
+
+    const updated = await updateCacheGuardSettings({ enabled: true, coldIdleMinutes: 42, softReminders: false });
+    assert.deepEqual(updated, { enabled: true, coldIdleMinutes: 42, softReminders: false });
+    await flushCacheGuardSettingsForTests();
+
+    assert.ok(existsSync(join(hookDir, 'cache-guard.json')));
+    resetCacheGuardSettingsForTests();
+    assert.deepEqual(getCacheGuardSettings(), { enabled: true, coldIdleMinutes: 42, softReminders: false });
+
+    // Corrupted config falls back to defaults
+    writeFileSync(join(hookDir, 'cache-guard.json'), '{broken');
+    resetCacheGuardSettingsForTests();
+    assert.deepEqual(getCacheGuardSettings(), DEFAULT_CACHE_GUARD_SETTINGS);
+    assert.deepEqual(sanitizeCacheGuardSettings({ coldIdleMinutes: 999, enabled: 'no' }), {
+      enabled: true,
+      coldIdleMinutes: 60,
+      softReminders: true,
+    });
+  } finally {
+    await flushCacheGuardSettingsForTests();
+    resetCacheGuardSettingsForTests();
+    if (prevExec === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExec;
+    if (prevPlugin === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPlugin;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cache Guard slash command & CLI path helpers distinguish commands from Unix paths', () => {
+  assert.equal(isSlashCommand('/compact'), true);
+  assert.equal(isSlashCommand('  /compact keep summary'), true);
+  assert.equal(isSlashCommand('/plan'), true);
+  assert.equal(isSlashCommand('/grill-me'), true);
+  assert.equal(isSlashCommand('/tmp/agy-context-cache-guard-spec.md 读一下这个'), false);
+  assert.equal(isSlashCommand('/Users/li/code/app.ts fix bug'), false);
+  assert.equal(isSlashCommand(''), false);
+
+  assert.equal(isCliTranscriptPath('/Users/li/.gemini/antigravity-cli/brain/abc/transcript.jsonl'), true);
+  assert.equal(isCliTranscriptPath('/Users/li/.gemini/antigravity/brain/abc/transcript.jsonl'), false);
+});
+
+test('PreInvocation guards skip tool loops, subagents, slash commands, disabled config, and post-compact low context', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-guards-'));
+  try {
+    const convId = '11111111-1111-4111-8111-111111111111';
+    const rootId = '22222222-2222-4222-8222-222222222222';
+    const pluginDataDir = join(root, 'plugin_data');
+    const now = Date.parse('2026-12-08T12:00:00Z');
+    const staleAt = new Date(now - 90 * 60_000).toISOString();
+    const nowIso = new Date(now).toISOString();
+
+    const transcriptPath = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: staleAt, content: '<USER_REQUEST>\ninit\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: staleAt, model: 'gemini-3-pro', input_tokens: 20_000, cache_read_tokens: 260_000, output_tokens: 500, content: 'done' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\n/tmp/foo.md read\n</USER_REQUEST>' },
+    ]);
+
+    // Tool loop (invocationNum > 0) -> pass
+    assert.deepEqual(
+      await evaluatePreInvocation(
+        { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next', invocationNum: 1 },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Subagent (rootConversationId !== conversationId) -> pass
+    assert.deepEqual(
+      await evaluatePreInvocation(
+        { conversationId: convId, rootConversationId: rootId, transcriptPath, lastUserInput: 'next', invocationNum: 0 },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Slash command /compact -> pass
+    assert.deepEqual(
+      await evaluatePreInvocation(
+        { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: '/compact', invocationNum: 0 },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Disabled config (both switches off) -> pass
+    assert.deepEqual(
+      await evaluatePreInvocation(
+        { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'hi', invocationNum: 0 },
+        {
+          now,
+          pluginDataDir,
+          handoffsDir: join(root, 'handoffs'),
+          configFilePath: join(pluginDataDir, 'cache-guard.json'),
+          configOverrides: { enabled: false, softReminders: false },
+        },
+      ),
+      {},
+    );
+
+    // Unix path starting with `/` MUST NOT be misclassified as slash command -> should trigger cold block
+    const mockFetch: typeof fetch = async () => new Response(JSON.stringify({ items: [] }), { status: 200 });
+    const pathRes = await evaluatePreInvocation(
+      { conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: '/tmp/foo.md read', invocationNum: 0 },
+      {
+        now,
+        pluginDataDir,
+        handoffsDir: join(root, 'handoffs'),
+        claudeMemSettingsPath: join(root, 'missing-claude-mem.json'),
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        fetchImpl: mockFetch,
+      },
+    );
+    assert.equal(pathRes.terminationBehavior, 'terminate');
+
+    // Immediately after /compact (CHECKPOINT after last PLANNER_RESPONSE) must NOT treat pre-compact 280K as current ctx
+    const cpConvId = '33333333-3333-4333-8333-333333333333';
+    const cpTranscript = makeConversationFixture(root, cpConvId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: staleAt, content: '<USER_REQUEST>\ninit\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: staleAt, model: 'gemini-3-pro', input_tokens: 20_000, cache_read_tokens: 280_000, output_tokens: 500, content: 'big' },
+      { step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', created_at: staleAt, input_tokens: 20_000, cache_read_tokens: 280_000, output_tokens: 4_000, content: 'compact summary' },
+      { step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ncontinue\n</USER_REQUEST>' },
+    ]);
+    const cpTail = readTranscriptTail(cpTranscript);
+    assert.equal(cpTail?.postCompactPending, true);
+    assert.ok((cpTail?.currentCtxTokens || 0) < 50_000);
+    assert.deepEqual(
+      await evaluatePreInvocation(
+        { conversationId: cpConvId, rootConversationId: cpConvId, transcriptPath: cpTranscript, lastUserInput: 'continue', invocationNum: 0 },
+        { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style dir, skips handoff cleanly when claude-mem missing/unmatched, and honors 10m one-shot pass', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-cold-'));
+  try {
+    const convId = '44444444-4444-4444-8444-444444444444';
+    const pluginDataDir = join(root, 'plugin_data');
+    const handoffsDir = join(root, 'agy-handoffs');
+    const memSettings = join(root, 'claude-mem-settings.json');
+    writeFileSync(memSettings, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: '127.0.0.1', CLAUDE_MEM_WORKER_PORT: 37701 }));
+
+    const now = Date.parse('2026-12-08T12:00:00Z');
+    const oldAt = new Date(now - 45 * 60_000).toISOString(); // 45m > default 30m
+    const nowIso = new Date(now).toISOString();
+
+    const transcriptPath = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\n实现缓存保护\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 270_000, output_tokens: 600, content: '已完成方案设计' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\n继续写单元测试\n</USER_REQUEST>' },
+    ]);
+
+    const seenUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('/api/summaries')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              // Foreign session item must be filtered out client-side
+              { id: 1, session_id: 'other-session-id', request: 'WRONG SESSION' },
+              {
+                id: 2,
+                session_id: convId,
+                project: 'agy-context',
+                request: '实现 Cache Guard 缓存保护',
+                completed: '完成 hook 与洞察卡片',
+                next_steps: '补充单元测试',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 10,
+              content_session_id: convId,
+              project: 'agy-context',
+              type: 'change',
+              title: '新增 CacheSurvivalCard',
+              subtitle: '支持 5-60 分钟手动阈值',
+              files_modified: ['src/client/components/CacheSurvivalCard.tsx'],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    // First send -> hard block (>250K tier recommends new session handoff)
+    const first = await evaluatePreInvocation(
+      {
+        conversationId: convId,
+        rootConversationId: convId,
+        transcriptPath,
+        workspacePaths: ['/Users/li/code/ai/agy-context'],
+        lastUserInput: '继续写单元测试',
+        invocationNum: 0,
+      },
+      {
+        now,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        claudeMemSettingsPath: memSettings,
+        fetchImpl: mockFetch,
+      },
+    );
+    assert.equal(first.terminationBehavior, 'terminate');
+    const msg = first.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(msg.startsWith('[Cache Guard] 建议用交接稿开新会话（上下文 280K/500K · 56%，空闲 45 分钟）'), `got: ${msg}`);
+    assert.ok(!msg.includes('0 token') && !msg.includes('已暂缓'));
+    assert.ok(msg.includes('[推荐] 开新会话直接复制：'));
+    assert.ok(msg.includes(`请先阅读 ${join(handoffsDir, '44444444.md')} 了解此前进展，然后继续处理当前任务。`));
+    assert.ok(seenUrls.some((u) => u.includes(`/api/summaries?contentSessionId=${convId}`)));
+
+    const handoffPath = join(handoffsDir, '44444444.md');
+    assert.ok(existsSync(handoffPath));
+    assert.equal(statSync(handoffsDir).mode & 0o777, 0o700, 'handoffs dir must be 0700');
+    assert.equal(statSync(handoffPath).mode & 0o777, 0o600, 'handoff file must be 0600');
+    const handoffText = readFileSync(handoffPath, 'utf-8');
+    assert.ok(handoffText.includes('实现 Cache Guard 缓存保护'));
+    assert.ok(handoffText.includes('新增 CacheSurvivalCard'));
+    assert.ok(handoffText.includes('claude-mem-search'));
+    assert.ok(!handoffText.includes('transcript.jsonl'), 'handoff must not leak transcript.jsonl path');
+    assert.ok(!handoffText.includes('WRONG SESSION'), 'foreign session summary must be excluded');
+    assert.ok(handoffText.includes('继续写单元测试'));
+
+    // Second send within 10 minutes (even with slightly edited text) -> auto pass-through & consume ticket
+    const second = await evaluatePreInvocation(
+      {
+        conversationId: convId,
+        rootConversationId: convId,
+        transcriptPath,
+        lastUserInput: '继续写单元测试吧',
+        invocationNum: 0,
+      },
+      {
+        now: now + 2 * 60_000,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        claudeMemSettingsPath: memSettings,
+        fetchImpl: mockFetch,
+      },
+    );
+    assert.deepEqual(second, {});
+
+    // When claude-mem is NOT installed: zero HTTP calls, no handoff written, clean copy with no claude-mem mention
+    const convNoMem = '55555555-5555-4555-8555-555555555555';
+    const noMemTranscript = makeConversationFixture(root, convNoMem, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\n排查构建问题\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 170_000, output_tokens: 300, content: '已定位 esbuild 入口配置' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\n改一下脚本\n</USER_REQUEST>' },
+    ]);
+    let fetchCalled = 0;
+    const guardFetch: typeof fetch = async () => {
+      fetchCalled++;
+      throw new Error('should not be called when claude-mem is not installed');
+    };
+    const midRes = await evaluatePreInvocation(
+      {
+        conversationId: convNoMem,
+        rootConversationId: convNoMem,
+        transcriptPath: noMemTranscript,
+        cwd: '/Users/li/code/ai/agy-context',
+        lastUserInput: '改一下脚本',
+        invocationNum: 0,
+      },
+      {
+        now,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        claudeMemSettingsPath: join(root, 'nonexistent-claude-mem.json'),
+        fetchImpl: guardFetch,
+      },
+    );
+    assert.equal(fetchCalled, 0, 'must not probe localhost when claude-mem settings.json does not exist');
+    assert.equal(midRes.terminationBehavior, 'terminate');
+    const midMsg = midRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(midMsg.startsWith('[Cache Guard] 建议重发继续，或开新会话（上下文 180K/500K · 36%，空闲 45 分钟）'), `got: ${midMsg}`);
+    assert.ok(midMsg.includes('- [推荐] 继续当前会话：10 分钟内重发本消息即可'));
+    assert.ok(!midMsg.includes('claude-mem'), 'must not mention claude-mem when not installed');
+    assert.equal(existsSync(join(handoffsDir, '55555555.md')), false, 'must not write fallback handoff file');
+
+    // High context (>250K) when claude-mem is down -> no fallback file, recommends new session or /compact
+    const convHighNoMem = '55555556-5555-4555-8555-555555555556';
+    const highNoMemTranscript = makeConversationFixture(root, convHighNoMem, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\nbig\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 270_000, output_tokens: 300, content: 'done' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nnext\n</USER_REQUEST>' },
+    ]);
+    const failFetch: typeof fetch = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    const highNoMemRes = await evaluatePreInvocation(
+      {
+        conversationId: convHighNoMem,
+        rootConversationId: convHighNoMem,
+        transcriptPath: highNoMemTranscript,
+        lastUserInput: 'next',
+        invocationNum: 0,
+      },
+      {
+        now,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        claudeMemSettingsPath: memSettings,
+        fetchImpl: failFetch,
+      },
+    );
+    const highNoMemMsg = highNoMemRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(highNoMemMsg.startsWith('[Cache Guard] 建议开新会话或先 /compact（上下文 280K/500K · 56%，空闲 45 分钟）'), `got: ${highNoMemMsg}`);
+    assert.ok(highNoMemMsg.includes('[推荐]'));
+    assert.equal(existsSync(join(handoffsDir, '55555556.md')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Scenarios 2 & 3 (PostInvocation): skips intermediate tool loops, fires action-first notices after final reply, deduplicates per epoch/step, and respects softReminders=false & CLI guard', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-soft-'));
+  try {
+    const convId = '66666666-6666-4666-8666-666666666666';
+    const pluginDataDir = join(root, 'plugin_data');
+    const handoffsDir = join(root, 'agy-handoffs');
+    const now = Date.parse('2026-12-08T12:00:00Z');
+    const warmAt = new Date(now - 5 * 60_000).toISOString();
+    const nowIso = new Date(now).toISOString();
+
+    // 0. Intermediate tool step (trailing GENERIC after tool-calling PLANNER_RESPONSE) -> PostInvocation must skip
+    const transcriptPath = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 255_000, output_tokens: 200, tool_calls: [{ name: 'read_file' }], content: '' },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: nowIso, content: 'file content' },
+    ]);
+    assert.deepEqual(
+      await evaluateHookEvent(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'hi', invocationNum: 0 },
+        { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // 0b. Below 50% compaction budget on 1M model (e.g. 192K / 500K = 38%) -> must NOT fire early
+    makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 187_000, output_tokens: 300, content: 'answer' },
+    ]);
+    assert.deepEqual(
+      await evaluateHookEvent(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'hi', invocationNum: 0 },
+        { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // 1. Final reply completes crossing 50% of 500K budget (260K / 500K = 52%) -> fires once with concise ratio copy
+    makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 255_000, output_tokens: 200, tool_calls: [{ name: 'read_file' }], content: '' },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: nowIso, content: 'file content' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 255_000, output_tokens: 300, content: 'final answer' },
+    ]);
+
+    const r1 = await evaluateHookEvent(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'hi', invocationNum: 1 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.equal(r1.terminationBehavior, undefined);
+    const m1 = r1.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(m1.startsWith('[Cache Guard] 建议 /compact'), `expected concise action-first notice, got: ${m1}`);
+    assert.ok(m1.includes('260K/500K · 52%'), `expected budget ratio in notice, got: ${m1}`);
+    assert.ok(m1.includes('落文档或新开会话'));
+
+    // Same epoch still below 75% (300K / 500K = 60%) on next turn -> must NOT remind again
+    makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 255_000, output_tokens: 300, content: 'final answer' },
+      { step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nnext\n</USER_REQUEST>' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 295_000, output_tokens: 100, content: 'ok' },
+    ]);
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next', invocationNum: 0 },
+        { now: now + 60_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Same epoch crosses 75% (380K / 500K = 76%) AND user uploaded an image -> single merged notice
+    makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      {
+        step_index: 6,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: nowIso,
+        media: [{ mime_type: 'image/png', uri: '/tmp/a.png' }],
+        content: '<USER_REQUEST>\nlook\n</USER_REQUEST>',
+      },
+      { step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 8_000, cache_read_tokens: 372_000, output_tokens: 200, content: 'looked' },
+    ]);
+    const r3 = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'look', invocationNum: 0 },
+      { now: now + 120_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.equal(r3.terminationBehavior, undefined);
+    assert.equal(r3.injectSteps?.length, 1);
+    const m3 = r3.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(m3.startsWith('[Cache Guard] 建议 /compact'));
+    assert.ok(m3.includes('380K/500K · 76%'));
+    assert.ok(m3.includes('含 1 张图'));
+
+    // Re-evaluating same user step does not repeat image notice
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'look', invocationNum: 0 },
+        { now: now + 125_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Independent switches: enabled = false (cold intercept off) with softReminders = true still fires reminder
+    const convIndep = '66666666-6666-4666-8666-666666666668';
+    const indepTranscript = makeConversationFixture(root, convIndep, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\nclaude check\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'claude-sonnet-4-5', input_tokens: 5_000, cache_read_tokens: 75_000, output_tokens: 200, content: 'ok' },
+    ]);
+    // 200K model budget is ~143K -> 80K is ~56% (>= 50%), fires even when cold intercept is off
+    const rIndep = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convIndep, rootConversationId: convIndep, transcriptPath: indepTranscript, lastUserInput: 'claude check', invocationNum: 0 },
+      {
+        now: now + 150_000,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: false, softReminders: true },
+      },
+    );
+    const mIndep = rIndep.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(mIndep.startsWith('[Cache Guard] 建议 /compact'), `expected independent reminder on 200K model, got: ${mIndep}`);
+    assert.ok(mIndep.includes('80K/143K · 56%'), `expected 200K model budget ratio, got: ${mIndep}`);
+
+    // softReminders = false skips soft reminders
+    const convOff = '66666666-6666-4666-8666-666666666667';
+    const offTranscript = makeConversationFixture(root, convOff, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, media: [{ mime_type: 'image/png' }], content: '<USER_REQUEST>\nlook\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 8_000, cache_read_tokens: 280_000, output_tokens: 200, content: 'ok' },
+    ]);
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convOff, rootConversationId: convOff, transcriptPath: offTranscript, lastUserInput: 'look', invocationNum: 0 },
+        {
+          now: now + 180_000,
+          pluginDataDir,
+          handoffsDir,
+          configFilePath: join(pluginDataDir, 'cache-guard.json'),
+          configOverrides: { softReminders: false },
+        },
+      ),
+      {},
+    );
+
+    // Non-interactive CLI path skips soft reminders
+    const cliConv = '77777777-7777-4777-8777-777777777777';
+    const cliTranscript = makeConversationFixture(
+      root,
+      cliConv,
+      [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, media: [{ mime_type: 'image/png' }], content: '<USER_REQUEST>\nimg\n</USER_REQUEST>' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 265_000, output_tokens: 200, content: 'ok' },
+      ],
+      { cli: true },
+    );
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: cliConv, rootConversationId: cliConv, transcriptPath: cliTranscript, lastUserInput: 'img', invocationNum: 0 },
+        { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // Prior image in epoch triggers once when context later crosses 120K
+    const imgConv = '88888888-8888-4888-8888-888888888888';
+    const imgTranscript = makeConversationFixture(root, imgConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, media: [{ mime_type: 'image/png' }], content: '<USER_REQUEST>\nimg\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: warmAt, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 40_000, output_tokens: 200, content: 'ok' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nfollow up\n</USER_REQUEST>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 125_000, output_tokens: 200, content: 'done' },
+    ]);
+    const rImg1 = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: imgConv, rootConversationId: imgConv, transcriptPath: imgTranscript, lastUserInput: 'follow up', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    const imgMsg = rImg1.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(imgMsg.startsWith('[Cache Guard] 建议 /compact'));
+    assert.ok(imgMsg.includes('130K/500K · 26%'));
+    assert.ok(imgMsg.includes('含历史图片易失缓存'));
+    // Second turn in same epoch does not repeat
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: imgConv, rootConversationId: imgConv, transcriptPath: imgTranscript, lastUserInput: 'follow up 2', invocationNum: 0 },
+        { now: now + 60_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Review regressions: symlink handoff dir guard, GC safety, claude-mem host/ID matching, straddling checkpoint, BOM, pendingPass expiry, mediaEpoch when enabled=false, and legacy hotNotifiedThresholds migration', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-reg-'));
+  try {
+    const pluginDataDir = join(root, 'plugin_data');
+    const guardRootDir = join(pluginDataDir, 'cache-guard');
+    const handoffsDir = join(root, 'handoffs');
+    const now = Date.parse('2026-12-08T12:00:00Z');
+
+    // 1. Symlink handoffsDir must be rejected
+    const realTarget = join(root, 'real-target');
+    mkdirSync(realTarget, { recursive: true });
+    const symlinkDir = join(root, 'symlink-handoffs');
+    symlinkSync(realTarget, symlinkDir);
+    assert.equal(ensureSecureHandoffsDir(symlinkDir), null);
+    assert.equal(ensureSecureHandoffsDir(handoffsDir), handoffsDir);
+    assert.equal(statSync(handoffsDir).mode & 0o777, 0o700);
+
+    // 2. GC prunes >14d files, keeps fresh files, and ignores symlinks
+    const staleFile = join(handoffsDir, 'old12345.md');
+    const freshFile = join(handoffsDir, 'new12345.md');
+    const symInside = join(handoffsDir, 'sym12345.md');
+    const outsideVictim = join(root, 'victim.txt');
+    writeFileSync(staleFile, 'old');
+    writeFileSync(freshFile, 'fresh');
+    writeFileSync(outsideVictim, 'keep');
+    symlinkSync(outsideVictim, symInside);
+    const twentyDaysAgo = new Date(now - 20 * 24 * 60 * 60_000);
+    utimesSync(staleFile, twentyDaysAgo, twentyDaysAgo);
+    utimesSync(outsideVictim, twentyDaysAgo, twentyDaysAgo);
+    maybePruneGuardDir(guardRootDir, now, 14 * 24 * 60 * 60_000, 24 * 60 * 60_000, handoffsDir);
+    assert.equal(existsSync(staleFile), false);
+    assert.equal(existsSync(freshFile), true);
+    assert.equal(existsSync(outsideVictim), true);
+
+    // 3. readClaudeMemEndpoint rejects non-loopback hosts and formats IPv6 ::1 cleanly; session filter checks both ID fields
+    const nonLoopSettings = join(root, 'non-loop.json');
+    writeFileSync(nonLoopSettings, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: 'evil.example.com', CLAUDE_MEM_WORKER_PORT: 37777 }));
+    assert.deepEqual(readClaudeMemEndpoint(nonLoopSettings), { host: '127.0.0.1', port: 37777 });
+
+    const ipv6Settings = join(root, 'ipv6.json');
+    writeFileSync(ipv6Settings, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: '::1', CLAUDE_MEM_WORKER_PORT: 38888 }));
+    assert.deepEqual(readClaudeMemEndpoint(ipv6Settings), { host: '::1', port: 38888 });
+    const convDual = '99999999-9999-4999-8999-999999999999';
+    const seenIpv6: string[] = [];
+    const dualData = await fetchClaudeMemSessionData(convDual, { host: '::1', port: 38888 }, 1000, async (input) => {
+      const url = String(input);
+      seenIpv6.push(url);
+      if (url.includes('/api/summaries')) {
+        return new Response(
+          JSON.stringify({
+            items: [{ id: 1, session_id: 'internal-mem-id', content_session_id: convDual, request: 'matched via content_session_id' }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    });
+    assert.ok(seenIpv6.every((u) => u.startsWith('http://[::1]:38888/')));
+    assert.equal(dualData?.summaries.length, 1);
+
+    // 4. tailReader: CHECKPOINT straddling 256KB boundary is still discovered (no blind spot) + UTF-8 BOM at offset 0
+    const convStraddle = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const logsDir = join(root, '.gemini', 'antigravity', 'brain', convStraddle, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+    const fillerLine = JSON.stringify({
+      step_index: 50,
+      type: 'GENERIC',
+      source: 'MODEL',
+      status: 'DONE',
+      created_at: '2026-12-08T10:05:00Z',
+      content: 'y'.repeat(16_000),
+    });
+    const endPlanner = JSON.stringify({
+      step_index: 70,
+      type: 'PLANNER_RESPONSE',
+      source: 'MODEL',
+      status: 'DONE',
+      created_at: '2026-12-08T11:00:00Z',
+      model: 'gemini-3-pro',
+      input_tokens: 10_000,
+      cache_read_tokens: 60_000,
+      output_tokens: 100,
+      content: 'ok',
+    });
+    const endUser = JSON.stringify({
+      step_index: 71,
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      status: 'DONE',
+      created_at: '2026-12-08T11:59:00Z',
+      content: '<USER_REQUEST>\nhi\n</USER_REQUEST>',
+    });
+    // Place cpLine so that `tailStartOffset = st.size - 262144` falls right inside cpLine before `"CHECKPOINT"`
+    const tailBody = `${Array.from({ length: 16 }, () => fillerLine).join('\n')}\n${endPlanner}\n${endUser}\n`;
+    const tailBodyBytes = Buffer.byteLength(tailBody, 'utf-8');
+    // Pad prefix so tailStartOffset cuts into the start of cpLine before its `"CHECKPOINT"` token
+    const padNeed = Math.max(0, 262_144 - tailBodyBytes);
+    const prefix = ' '.repeat(Math.max(10, 4096)) + '\n';
+    const adjustedCp = JSON.stringify({
+      step_index: 42,
+      pad: 'p'.repeat(Math.max(0, padNeed > 20 ? 12 : 0)),
+      type: 'CHECKPOINT',
+      source: 'SYSTEM',
+      status: 'DONE',
+      created_at: '2026-12-08T10:00:00Z',
+      output_tokens: 3000,
+      content: 'x'.repeat(200),
+    });
+    // Guarantee `tailStartOffset` lands strictly inside `adjustedCp` before `"CHECKPOINT"`
+    const afterCpBytes = Buffer.byteLength(`\n${tailBody}`, 'utf-8');
+    const cpBuf = Buffer.from(adjustedCp, 'utf-8');
+    const needleIdx = cpBuf.indexOf('"CHECKPOINT"');
+    const desiredTailAfterNeedle = 262_144 - Math.max(1, needleIdx - 2);
+    const padFiller =
+      afterCpBytes < desiredTailAfterNeedle
+        ? JSON.stringify({ step_index: 69, type: 'GENERIC', status: 'DONE', content: 'z'.repeat(desiredTailAfterNeedle - afterCpBytes - 60) }) + '\n'
+        : '';
+    writeFileSync(fullPath, `${prefix}${adjustedCp}\n${padFiller}${tailBody}`, 'utf-8');
+    const straddleTail = readTranscriptTail(join(logsDir, 'transcript.jsonl'));
+    assert.equal(straddleTail?.epochId, 42, 'CHECKPOINT straddling tailStartOffset must still be found');
+
+    // UTF-8 BOM on step 0 does not break single-step transcript parsing
+    const bomConv = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const bomDir = join(root, '.gemini', 'antigravity', 'brain', bomConv, '.system_generated', 'logs');
+    mkdirSync(bomDir, { recursive: true });
+    writeFileSync(
+      join(bomDir, 'transcript_full.jsonl'),
+      '\uFEFF' + JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-08T12:00:00Z', content: '<USER_REQUEST>\nbom\n</USER_REQUEST>' }) + '\n',
+      'utf-8',
+    );
+    const bomTail = readTranscriptTail(join(bomDir, 'transcript.jsonl'));
+    assert.equal(bomTail?.isNewUserTurn, true);
+
+    // 5. PreInvocation still records mediaEpoch when enabled=false & softReminders=true; pendingPass expires after 10m
+    const mediaConv = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const oldAt = new Date(now - 50 * 60_000).toISOString();
+    const nowIso = new Date(now).toISOString();
+    const mediaTranscript = makeConversationFixture(root, mediaConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\ninit\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 200_000, output_tokens: 100, content: 'ok' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, media: [{ mime_type: 'image/png' }], content: '<USER_REQUEST>\nimg\n</USER_REQUEST>' },
+    ]);
+    await evaluatePreInvocation(
+      { conversationId: mediaConv, rootConversationId: mediaConv, transcriptPath: mediaTranscript, lastUserInput: 'img', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: false, softReminders: true } },
+    );
+    assert.equal(loadSessionState(guardRootDir, mediaConv, now).mediaEpoch, 0);
+
+    // pendingPass > 10m expires and blocks again
+    const expConv = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const expTranscript = makeConversationFixture(root, expConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\ninit\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 200_000, output_tokens: 100, content: 'ok' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ngo\n</USER_REQUEST>' },
+    ]);
+    const expBlock1 = await evaluatePreInvocation(
+      { conversationId: expConv, rootConversationId: expConv, transcriptPath: expTranscript, lastUserInput: 'go', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, claudeMemSettingsPath: join(root, 'none.json'), configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.equal(expBlock1.terminationBehavior, 'terminate');
+    const expBlock2 = await evaluatePreInvocation(
+      { conversationId: expConv, rootConversationId: expConv, transcriptPath: expTranscript, lastUserInput: 'go', invocationNum: 0 },
+      { now: now + 11 * 60_000, pluginDataDir, handoffsDir, claudeMemSettingsPath: join(root, 'none.json'), configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.equal(expBlock2.terminationBehavior, 'terminate', 'pass ticket must expire after 10m');
+
+    // 6. Legacy token-value hotNotifiedThresholds ([180000, 280000]) migrates to ratio keys without re-firing 50%
+    const legConv = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const legTranscript = makeConversationFixture(root, legConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 270_000, output_tokens: 100, content: 'ok' },
+    ]);
+    saveSessionState(
+      guardRootDir,
+      legConv,
+      { version: 1, updatedAt: now, hotNotifiedEpoch: 0, hotNotifiedThresholds: [180_000, 280_000] },
+      now,
+      14 * 24 * 60 * 60_000,
+      24 * 60 * 60_000,
+      handoffsDir,
+    );
+    const legRes = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: legConv, rootConversationId: legConv, transcriptPath: legTranscript, lastUserInput: 'hi', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.deepEqual(legRes, {}, 'legacy 280K >= 50% of 500K must not re-fire 50% reminder');
+    assert.deepEqual(loadSessionState(guardRootDir, legConv, now).hotNotifiedThresholds, [50]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

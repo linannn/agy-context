@@ -1,4 +1,5 @@
 import type {
+  CacheGuardSettings,
   FleetSnapshot,
   InsightsPreset,
   InsightsSnapshot,
@@ -168,4 +169,15 @@ export function fetchUiPrefs(signal?: AbortSignal): Promise<UiPrefs> {
 
 export function saveUiPrefs(patch: { selectedQuotaBucketIds: readonly string[] }, signal?: AbortSignal): Promise<UiPrefs> {
   return apiPost<UiPrefs>('/api/prefs/save', { selectedQuotaBucketIds: [...patch.selectedQuotaBucketIds] }, signal);
+}
+
+export function fetchCacheGuardSettings(signal?: AbortSignal): Promise<CacheGuardSettings> {
+  return apiGet<CacheGuardSettings>('/api/cache-guard', signal);
+}
+
+export function saveCacheGuardSettings(
+  patch: Partial<CacheGuardSettings>,
+  signal?: AbortSignal,
+): Promise<CacheGuardSettings> {
+  return apiPost<CacheGuardSettings>('/api/cache-guard/save', { ...patch }, signal);
 }

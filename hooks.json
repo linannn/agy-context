@@ -1,0 +1,18 @@
+{
+  "agy-context-cache-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/cache-guard.mjs",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/cache-guard.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

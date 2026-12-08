@@ -4,6 +4,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
   BilledCategory,
+  CacheSurvivalBucketKey,
+  CacheSurvivalModelFamily,
+  CacheSurvivalModelGroup,
+  CacheSurvivalSummary,
   CategoryBreakdownMap,
   InsightsCategorySessionRef,
   InsightsDailyPoint,
@@ -13,6 +17,16 @@ import type {
   InsightsSnapshot,
   InsightsTallyRow,
 } from '../shared/types.ts';
+import {
+  buildSurvivalBucketStats,
+  CACHE_SURVIVAL_ALIVE_RATIO,
+  CACHE_SURVIVAL_BUCKET_KEY_SET,
+  CACHE_SURVIVAL_FAMILIES,
+  CACHE_SURVIVAL_FAMILY_LABEL,
+  CACHE_SURVIVAL_MIN_PREV_CTX,
+  cacheSurvivalBucketForGapMs,
+  inferCacheSurvivalFamily,
+} from '../shared/cacheSurvival.ts';
 import { distributeInteger, RING_ORDER } from '../shared/categories.ts';
 import { toLocalDateKey } from '../shared/format.ts';
 import { getAllCachedConvMeta, peekCachedConvMeta } from './conversationService.ts';
@@ -46,6 +60,9 @@ interface IndexedModelStats {
   calls: number;
 }
 
+/** Sparse map: modelFamily -> bucketKey -> [total, alive(>=20%), zero(==0)]. */
+type IndexedCacheSurvivalMap = Record<string, Record<string, [number, number, number]>>;
+
 interface IndexedDayData extends IndexedHourData {
   inputTokens: number;
   cacheReadTokens: number;
@@ -67,6 +84,7 @@ interface IndexedDayData extends IndexedHourData {
   cmds: Record<string, number>;
   cmdDurationMs: Record<string, number>;
   models: Record<string, IndexedModelStats>;
+  cacheSurvival?: IndexedCacheSurvivalMap;
 }
 
 interface IndexedSessionSummary {
@@ -113,10 +131,11 @@ interface IndexedSessionSummary {
   cmds: Record<string, number>;
   cmdDurationMs?: Record<string, number>;
   models?: Record<string, IndexedModelStats>;
+  cacheSurvival?: IndexedCacheSurvivalMap;
 }
 
 interface DiskCachePayload {
-  version: 7;
+  version: 8;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -172,6 +191,7 @@ function emptyDayData(): IndexedDayData {
     cmds: Object.create(null) as Record<string, number>,
     cmdDurationMs: Object.create(null) as Record<string, number>,
     models: Object.create(null) as Record<string, IndexedModelStats>,
+    cacheSurvival: Object.create(null) as IndexedCacheSurvivalMap,
   };
 }
 
@@ -247,6 +267,73 @@ function sanitizeBilledSlices(raw: unknown): Record<BilledCategory, number> | nu
   return out;
 }
 
+const CACHE_SURVIVAL_FAMILY_SET = new Set<string>(CACHE_SURVIVAL_FAMILIES);
+
+function sanitizeCacheSurvivalMap(raw: unknown, allowMissing = false): IndexedCacheSurvivalMap | null {
+  if (raw === undefined) return allowMissing ? (Object.create(null) as IndexedCacheSurvivalMap) : null;
+  if (!isPlainObj(raw)) return null;
+  const out = Object.create(null) as IndexedCacheSurvivalMap;
+  for (const [fam, bucketsRaw] of Object.entries(raw)) {
+    if (isUnsafeObjectKey(fam) || !CACHE_SURVIVAL_FAMILY_SET.has(fam) || !isPlainObj(bucketsRaw)) {
+      return null;
+    }
+    const famMap = Object.create(null) as Record<string, [number, number, number]>;
+    for (const [bKey, tuple] of Object.entries(bucketsRaw)) {
+      if (isUnsafeObjectKey(bKey) || !CACHE_SURVIVAL_BUCKET_KEY_SET.has(bKey) || !Array.isArray(tuple) || tuple.length !== 3) {
+        return null;
+      }
+      const [tot, alive, zero] = tuple;
+      if (
+        !isFiniteNum(tot) ||
+        !isFiniteNum(alive) ||
+        !isFiniteNum(zero) ||
+        !Number.isInteger(tot) ||
+        !Number.isInteger(alive) ||
+        !Number.isInteger(zero) ||
+        tot < 0 ||
+        alive < 0 ||
+        zero < 0 ||
+        alive > tot ||
+        zero > tot ||
+        alive + zero > tot
+      ) {
+        return null;
+      }
+      if (tot > 0) {
+        famMap[bKey] = [tot, alive, zero];
+      }
+    }
+    if (Object.keys(famMap).length > 0) {
+      out[fam] = famMap;
+    }
+  }
+  return out;
+}
+
+function addSurvivalTuple(
+  target: IndexedCacheSurvivalMap,
+  family: CacheSurvivalModelFamily,
+  bucket: CacheSurvivalBucketKey,
+  totalDelta: number,
+  aliveDelta: number,
+  zeroDelta: number,
+): void {
+  if (totalDelta <= 0) return;
+  let famMap = Object.prototype.hasOwnProperty.call(target, family) ? target[family] : undefined;
+  if (!famMap) {
+    famMap = Object.create(null) as Record<string, [number, number, number]>;
+    target[family] = famMap;
+  }
+  const cur = Object.prototype.hasOwnProperty.call(famMap, bucket) ? famMap[bucket] : undefined;
+  if (cur) {
+    cur[0] += totalDelta;
+    cur[1] += aliveDelta;
+    cur[2] += zeroDelta;
+  } else {
+    famMap[bucket] = [totalDelta, aliveDelta, zeroDelta];
+  }
+}
+
 function sanitizeBreakdown(raw: unknown): CategoryBreakdownMap | null {
   if (!isPlainObj(raw)) return null;
   const out = {} as CategoryBreakdownMap;
@@ -258,7 +345,11 @@ function sanitizeBreakdown(raw: unknown): CategoryBreakdownMap | null {
   return out;
 }
 
-function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSessionSummary | null {
+function sanitizeLoadedSession(
+  expectedId: string,
+  raw: unknown,
+  allowMissingSurvival = false,
+): IndexedSessionSummary | null {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
   if (
@@ -344,7 +435,18 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
     const dayModels = sanitizeModelsMap(d.models);
-    if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels) {
+    const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
+    if (
+      !daySlices ||
+      !daySkills ||
+      !daySkillTokens ||
+      !dayTools ||
+      !dayToolTokens ||
+      !dayCmds ||
+      !dayCmdDurationMs ||
+      !dayModels ||
+      !daySurvival
+    ) {
       return null;
     }
     daily[day] = {
@@ -371,6 +473,7 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
       cmds: dayCmds,
       cmdDurationMs: dayCmdDurationMs,
       models: dayModels,
+      cacheSurvival: daySurvival,
     };
   }
 
@@ -383,7 +486,8 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
   }
 
   const models = sanitizeModelsMap(raw.models);
-  if (!models) return null;
+  const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
+  if (!models || !cacheSurvival) return null;
 
   const deletedAt = typeof raw.deletedAt === 'number' && raw.deletedAt > 0 ? raw.deletedAt : undefined;
 
@@ -431,12 +535,13 @@ function sanitizeLoadedSession(expectedId: string, raw: unknown): IndexedSession
     cmds,
     cmdDurationMs,
     models,
+    cacheSurvival,
   };
 }
 
-function cacheFilePath(): string {
+function cacheFilePath(version: 7 | 8 = 8): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
-  return join(dir, 'insights-cache.v7.json');
+  return join(dir, `insights-cache.v${version}.json`);
 }
 
 function toLocalHourKey(ts: number): string {
@@ -458,16 +563,34 @@ function weekStartOf(dayStr: string): string {
 function loadDiskCacheOnce(): void {
   if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath();
+  const p = cacheFilePath(8);
   try {
-    if (!existsSync(p)) return;
-    const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-    if (parsed?.version === 7 && isPlainObj(parsed.sessions)) {
-      for (const [id, entry] of Object.entries(parsed.sessions)) {
-        if (isUnsafeObjectKey(id)) continue;
-        const clean = sanitizeLoadedSession(id, entry);
-        if (clean) indexMap.set(id, clean);
+    if (existsSync(p)) {
+      const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
+      if (parsed?.version === 8 && isPlainObj(parsed.sessions)) {
+        for (const [id, entry] of Object.entries(parsed.sessions)) {
+          if (isUnsafeObjectKey(id)) continue;
+          const clean = sanitizeLoadedSession(id, entry);
+          if (clean) indexMap.set(id, clean);
+        }
       }
+      return;
+    }
+    // Preserve deleted-session ledger when upgrading from v7 -> v8; live sessions rebuild via backfill
+    const legacyPath = cacheFilePath(7);
+    if (!existsSync(legacyPath)) return;
+    const legacy = JSON.parse(readFileSync(legacyPath, 'utf-8')) as { version?: number; sessions?: unknown };
+    if (legacy?.version === 7 && isPlainObj(legacy.sessions)) {
+      let migrated = 0;
+      for (const [id, entry] of Object.entries(legacy.sessions)) {
+        if (isUnsafeObjectKey(id)) continue;
+        const clean = sanitizeLoadedSession(id, entry, true);
+        if (clean && clean.deletedAt && clean.deletedAt > 0) {
+          indexMap.set(id, clean);
+          migrated++;
+        }
+      }
+      if (migrated > 0) saveDiskCache();
     }
   } catch {
     // ignore corrupted cache
@@ -526,7 +649,7 @@ function flushDiskCache(targetPath?: string): void {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 7, sessions });
+    const payload = JSON.stringify({ version: 8, sessions });
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -662,6 +785,7 @@ function buildIndexedSummaryFromSnap(
   let epochAnsW = 0;
   let epochCallW = 0;
   const sessionSlices = emptyBilledSlices();
+  const sessionSurvival = Object.create(null) as IndexedCacheSurvivalMap;
   const daySpan = new Map<string, { min: number; max: number }>();
   const trackDayTs = (day: string, ts: number): void => {
     if (!day || !Number.isFinite(ts) || ts <= 0) return;
@@ -673,12 +797,49 @@ function buildIndexedSummaryFromSnap(
     }
   };
 
+  let cpCursor = 0;
+  let survPrevTime = 0;
+  let survPrevCtx = 0;
+  let survPrevModel = '';
+
   for (const r of snap.requests) {
+    while (cpCursor < snap.checkpoints.length && snap.checkpoints[cpCursor].stepIndex < r.seq) {
+      survPrevTime = snap.checkpoints[cpCursor].time || 0;
+      survPrevCtx = 0;
+      survPrevModel = '';
+      cpCursor++;
+    }
+
     const ts = r.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
     if (!day) continue;
     trackDayTs(day, ts);
     const cur = getDay(day);
+
+    if (
+      r.total > 0 &&
+      r.time > 0 &&
+      survPrevTime > 0 &&
+      survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX &&
+      r.model &&
+      r.model === survPrevModel &&
+      r.time >= survPrevTime
+    ) {
+      const bKey = cacheSurvivalBucketForGapMs(r.time - survPrevTime);
+      if (bKey) {
+        const fam = inferCacheSurvivalFamily(r.model);
+        const alive = r.cacheReadTokens / r.total >= CACHE_SURVIVAL_ALIVE_RATIO ? 1 : 0;
+        const zero = r.cacheReadTokens === 0 ? 1 : 0;
+        if (!cur.cacheSurvival) cur.cacheSurvival = Object.create(null) as IndexedCacheSurvivalMap;
+        addSurvivalTuple(cur.cacheSurvival, fam, bKey, 1, alive, zero);
+        addSurvivalTuple(sessionSurvival, fam, bKey, 1, alive, zero);
+      }
+    }
+    if (r.total > 0 && r.time > 0) {
+      survPrevTime = r.time;
+      survPrevCtx = r.total;
+      survPrevModel = r.model || '';
+    }
     const reqBilled = r.total + r.outputTokens;
     cur.billedTokens += reqBilled;
     cur.inputTokens += r.inputTokens;
@@ -955,6 +1116,7 @@ function buildIndexedSummaryFromSnap(
     cmds,
     cmdDurationMs,
     models,
+    cacheSurvival: sessionSurvival,
   };
 }
 
@@ -1506,6 +1668,35 @@ export function buildInsightsSnapshot(
   const cmdMap = new Map<string, { name: string; count: number; sessions: number; durationMs: number }>();
   const modelMap = new Map<string, { model: string; shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }>();
   const catSessionsMap = new Map<BilledCategory, InsightsCategorySessionRef[]>();
+  const survivalByFamily = Object.create(null) as IndexedCacheSurvivalMap;
+  const survivalAll = Object.create(null) as Record<string, [number, number, number]>;
+  let survivalTotal = 0;
+
+  const mergeCacheSurvival = (src: IndexedCacheSurvivalMap | undefined): void => {
+    if (!src) return;
+    for (const [fam, bMap] of Object.entries(src)) {
+      if (isUnsafeObjectKey(fam) || !CACHE_SURVIVAL_FAMILY_SET.has(fam) || !isPlainObj(bMap)) continue;
+      for (const [bKey, tuple] of Object.entries(bMap)) {
+        if (isUnsafeObjectKey(bKey) || !CACHE_SURVIVAL_BUCKET_KEY_SET.has(bKey) || !Array.isArray(tuple) || tuple.length !== 3) {
+          continue;
+        }
+        const tot = Number(tuple[0]) || 0;
+        const alive = Number(tuple[1]) || 0;
+        const zero = Number(tuple[2]) || 0;
+        if (tot <= 0) continue;
+        survivalTotal += tot;
+        addSurvivalTuple(survivalByFamily, fam as CacheSurvivalModelFamily, bKey as CacheSurvivalBucketKey, tot, alive, zero);
+        const curAll = Object.prototype.hasOwnProperty.call(survivalAll, bKey) ? survivalAll[bKey] : undefined;
+        if (curAll) {
+          curAll[0] += tot;
+          curAll[1] += alive;
+          curAll[2] += zero;
+        } else {
+          survivalAll[bKey] = [tot, alive, zero];
+        }
+      }
+    }
+  };
 
   const sessions: InsightsSessionCard[] = [];
 
@@ -1602,6 +1793,7 @@ export function buildInsightsSnapshot(
           sliceTotals[key] += sv;
         }
         mergeModels(d.models);
+        mergeCacheSurvival(d.cacheSurvival);
         for (const [name, cnt] of Object.entries(d.skills)) {
           if (isUnsafeObjectKey(name)) continue;
           const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
@@ -1666,6 +1858,7 @@ export function buildInsightsSnapshot(
         sliceTotals[key] += sv;
       }
       mergeModels(s.models);
+      mergeCacheSurvival(s.cacheSurvival);
       for (const [name, cnt] of Object.entries(s.skills)) {
         if (isUnsafeObjectKey(name)) continue;
         const e = skillMap.get(name) || { name, count: 0, sessions: 0, tokens: 0 };
@@ -1817,6 +2010,29 @@ export function buildInsightsSnapshot(
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
   }
 
+  const survivalByModel: CacheSurvivalModelGroup[] = [];
+  for (const fam of CACHE_SURVIVAL_FAMILIES) {
+    const famMap = Object.prototype.hasOwnProperty.call(survivalByFamily, fam) ? survivalByFamily[fam] : undefined;
+    if (!famMap) continue;
+    let famTotal = 0;
+    for (const tuple of Object.values(famMap)) famTotal += tuple[0];
+    if (famTotal <= 0) continue;
+    survivalByModel.push({
+      family: fam,
+      label: CACHE_SURVIVAL_FAMILY_LABEL[fam],
+      total: famTotal,
+      buckets: buildSurvivalBucketStats(famMap),
+    });
+  }
+  survivalByModel.sort((a, b) => b.total - a.total);
+  const cacheSurvival: CacheSurvivalSummary = {
+    minPrevCtxTokens: CACHE_SURVIVAL_MIN_PREV_CTX,
+    aliveThresholdPct: Math.round(CACHE_SURVIVAL_ALIVE_RATIO * 100),
+    total: survivalTotal,
+    all: buildSurvivalBucketStats(survivalAll),
+    byModel: survivalByModel,
+  };
+
   if (cacheDirty) saveDiskCache();
 
   const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
@@ -1874,6 +2090,7 @@ export function buildInsightsSnapshot(
     cmdDurationTally,
     models,
     categoryTopSessions,
+    cacheSurvival,
     sessions,
   };
 }

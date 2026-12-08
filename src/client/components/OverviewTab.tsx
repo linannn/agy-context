@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import type { ContextCategory, SessionSnapshot } from '../../shared/types.ts';
+import type { CacheGuardSettings, ContextCategory, SessionSnapshot } from '../../shared/types.ts';
+import { CACHE_GUARD_COLD_MIN_TOKENS } from '../../shared/cacheSurvival.ts';
 import {
   CATS,
   CONTEXT_SPIKE_THRESHOLD,
@@ -85,21 +86,27 @@ const MODEL_PALETTE = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ec4899'];
 export function OverviewTab(props: {
   snap: SessionSnapshot;
   windowCap: number;
+  cacheGuard: CacheGuardSettings;
+  nowMs: number;
   onJumpStep: (stepIndex: number) => void;
   onJumpSpike: (stepIndex: number) => void;
   onJumpCategory: (cat: OverviewBucketKey) => void;
   onJumpRule: (rulePath: string) => void;
   onOpenFleet: () => void;
+  onOpenCacheGuard: () => void;
   onToast: (msg: string) => void;
 }) {
   const {
     snap,
     windowCap,
+    cacheGuard,
+    nowMs,
     onJumpStep,
     onJumpSpike,
     onJumpCategory,
     onJumpRule,
     onOpenFleet,
+    onOpenCacheGuard,
     onToast,
   } = props;
   const [hoverCat, setHoverCat] = useState<OverviewBucketKey | null>(null);
@@ -107,7 +114,6 @@ export function OverviewTab(props: {
   const [hoverIo, setHoverIo] = useState<string | null>(null);
   const [gridOpenConvId, setGridOpenConvId] = useState<string | null>(null);
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
-  const [breakdownOpen, setBreakdownOpen] = useState(true);
   const [modelsOpen, setModelsOpen] = useState(true);
 
   useEffect(() => {
@@ -131,6 +137,92 @@ export function OverviewTab(props: {
   const remainToCompact = Math.max(0, effectiveBudget - used);
   const rawPct = (used / effectiveBudget) * 100;
   const barDenom = Math.max(used, effectiveBudget);
+
+  const cacheGuardPill = useMemo(() => {
+    const thresholdMin = cacheGuard.coldIdleMinutes;
+    const thresholdMs = thresholdMin * 60_000;
+    const coldMinLabel = fmtCompact(CACHE_GUARD_COLD_MIN_TOKENS);
+    const lastAct = s.lastActivityTime || 0;
+    const idleMs = lastAct > 0 ? Math.max(0, nowMs - lastAct) : 0;
+    const idleMin = Math.floor(idleMs / 60_000);
+    const idleLabel =
+      idleMin < 60
+        ? `${idleMin}m`
+        : idleMin % 60 > 0
+          ? `${Math.floor(idleMin / 60)}h${idleMin % 60}m`
+          : `${Math.floor(idleMin / 60)}h`;
+
+    if (!cacheGuard.enabled) {
+      return {
+        tone: 'off' as const,
+        label: cacheGuard.softReminders ? '冷拦截关' : '缓存保护关',
+        tipHead: cacheGuard.softReminders ? '冷缓存拦截已关闭（压缩提醒仍开启）' : '缓存保护已关闭',
+        tipBody: `开启冷缓存拦截后，空闲超 ${thresholdMin}m 且上下文 ≥ ${coldMinLabel} 时发前暂缓`,
+        tipFoot: '点击前往「洞察」开启与配置 →',
+      };
+    }
+    if (s.running) {
+      return {
+        tone: 'warm' as const,
+        label: '缓存保护中',
+        tipHead: `冷缓存拦截已开启（${thresholdMin}m）`,
+        tipBody: '当前会话执行中，缓存保持活跃',
+        tipFoot: '点击前往「洞察」配置与查看统计 →',
+      };
+    }
+    if (isEstimated) {
+      return {
+        tone: 'warm' as const,
+        label: '已压缩 · 可续聊',
+        tipHead: '刚完成 /compact，适合继续对话',
+        tipBody: `当前预估 ~${fmtCompact(used)}，旧上下文已清理，下轮将重建缓存且不拦截`,
+        tipFoot: '点击前往「洞察」配置与查看统计 →',
+      };
+    }
+    if (lastAct <= 0) {
+      return {
+        tone: 'warm' as const,
+        label: '缓存保护就绪',
+        tipHead: `冷缓存拦截已开启（${thresholdMin}m）`,
+        tipBody: '发送首条消息后开始计算空闲时长',
+        tipFoot: '点击前往「洞察」配置与查看统计 →',
+      };
+    }
+    if (idleMs > thresholdMs) {
+      if (used >= CACHE_GUARD_COLD_MIN_TOKENS) {
+        return {
+          tone: 'cold' as const,
+          label: `缓存已冷 ${idleLabel}`,
+          tipHead: `缓存可能已失效（空闲 ${idleLabel} / 拦截线 ${thresholdMin}m）`,
+          tipBody: `当前上下文 ${fmtCompact(used)} ≥ ${coldMinLabel}，下次发送将先暂缓并生成交接稿`,
+          tipFoot: '点击前往「洞察」调整拦截线或查看统计 →',
+        };
+      }
+      return {
+        tone: 'idle' as const,
+        label: `低占用 · 空闲 ${idleLabel}`,
+        tipHead: `空闲已超拦截线（${idleLabel} / ${thresholdMin}m）`,
+        tipBody: `当前上下文 ${fmtCompact(used)} < ${coldMinLabel}，冷读代价低，可直接续聊不拦截`,
+        tipFoot: '点击前往「洞察」查看各时长有效存活 →',
+      };
+    }
+    return {
+      tone: 'warm' as const,
+      label: `缓存热 ${idleLabel}`,
+      tipHead: `缓存预计仍热（空闲 ${idleLabel} / 拦截线 ${thresholdMin}m）`,
+      tipBody: '空闲未超拦截线，发送新消息可直接复用缓存',
+      tipFoot: '点击前往「洞察」配置与查看统计 →',
+    };
+  }, [
+    cacheGuard.enabled,
+    cacheGuard.softReminders,
+    cacheGuard.coldIdleMinutes,
+    s.lastActivityTime,
+    s.running,
+    nowMs,
+    isEstimated,
+    used,
+  ]);
 
   const localRef = snap.localConfigRef;
   const rulesList = localRef?.rules || [];
@@ -437,13 +529,33 @@ export function OverviewTab(props: {
               {gridOpen ? '▴' : '▾'}
             </span>
           </button>
-          <span className="ci-card-sub">
-            20×5 · 每格 ≈ {fmtCompact(Math.round(effectiveBudget / TOTAL_CELLS))} (1%)
+
+          <span className="ci-cg-pill-wrap">
+            <button
+              type="button"
+              className={`ci-cg-pill tone-${cacheGuardPill.tone}`}
+              aria-describedby="ci-cg-tip"
+              onClick={onOpenCacheGuard}
+            >
+              <span className={`ci-cg-dot tone-${cacheGuardPill.tone}`} aria-hidden="true" />
+              <span>{cacheGuardPill.label}</span>
+              <span className="ci-cg-arrow" aria-hidden="true">›</span>
+            </button>
+            <div id="ci-cg-tip" className="ci-cg-popover" role="tooltip">
+              <div className="ci-cg-pop-head">{cacheGuardPill.tipHead}</div>
+              <div className="ci-cg-pop-body">{cacheGuardPill.tipBody}</div>
+              <div className="ci-cg-pop-foot">{cacheGuardPill.tipFoot}</div>
+            </div>
           </span>
         </div>
 
         {gridOpen ? (
           <div className="ci-hero-grid-drawer">
+            <div className="ci-hero-grid-meta">
+              <span className="ci-card-sub">
+                20×5 · 每格 ≈ {fmtCompact(Math.round(effectiveBudget / TOTAL_CELLS))} (1%)
+              </span>
+            </div>
             <div
               className="ci-ctx-grid"
               role="img"
@@ -547,42 +659,35 @@ export function OverviewTab(props: {
             {snap.timing.activeMs > 0 ? fmtDuration(snap.timing.activeMs) : '—'}
           </span>
           <span className="ci-kpi-sub">
-            {snap.timing.tps > 0 ? `${snap.timing.tps.toFixed(0)} tok/s` : `共 ${c.steps} 次调用`}
+            {snap.timing.tps > 0 ? `${snap.timing.tps.toFixed(0)} tok/s` : `共 ${fmtCompact(c.steps)} 次调用`}
             {llmTimeShare > 0 ? ` · 推理占 ${llmTimeShare}%` : ''}
           </span>
         </div>
-        <div className="ci-kpi-card" title={`共 ${c.totalSteps} 步 · 活跃 ${c.activeSteps} 步 · ${c.turns} 轮用户对话`}>
+        <div className="ci-kpi-card" title={`共 ${fmtNum(c.totalSteps)} 步 · 活跃 ${fmtNum(c.activeSteps)} 步 · ${fmtNum(c.turns)} 轮用户对话`}>
           <span className="ci-label-sm">请求 / 压缩</span>
           <span className="ci-kpi-val">
-            {c.steps} / {c.compactions}
+            {fmtCompact(c.steps)} / {fmtCompact(c.compactions)}
           </span>
           <span className="ci-kpi-sub">
-            活跃 {c.activeSteps} 步 · {c.turns} 轮
+            活跃 {fmtCompact(c.activeSteps)} 步 · {fmtCompact(c.turns)} 轮
           </span>
         </div>
         <div
           className="ci-kpi-card"
-          title={`工具调用 ${c.toolCalls} 次 · 读文件 ${c.fileReads} · 写文件 ${c.fileWrites} · 搜索 ${c.fileSearches} · 终端命令 ${c.commands}`}
+          title={`工具调用 ${fmtNum(c.toolCalls)} 次 · 读文件 ${fmtNum(c.fileReads)} · 写文件 ${fmtNum(c.fileWrites)} · 搜索 ${fmtNum(c.fileSearches)} · 终端命令 ${fmtNum(c.commands)}`}
         >
           <span className="ci-label-sm">工具调用</span>
-          <span className="ci-kpi-val">{c.toolCalls} 次</span>
+          <span className="ci-kpi-val">{fmtCompact(c.toolCalls)} 次</span>
           <span className="ci-kpi-sub">
-            读 {c.fileReads} · 写 {c.fileWrites} · 终端命令 {c.commands}
+            读 {fmtCompact(c.fileReads)} · 写 {fmtCompact(c.fileWrites)} · 命令 {fmtCompact(c.commands)}
           </span>
         </div>
       </section>
 
       {/* 3. Active Context Category Breakdown Donut + Sorted Share List (100% of used context) */}
       <section className="ci-card">
-        <button
-          type="button"
-          className="ci-fold-head"
-          aria-expanded={breakdownOpen}
-          onClick={() => setBreakdownOpen((v) => !v)}
-        >
-          <span className={`ci-chevron ${breakdownOpen ? 'open' : ''}`}>▸</span>
+        <div className="ci-card-head">
           <h2 className="ci-card-title">上下文分类占比</h2>
-          <span className="spacer" />
           <span
             className="ci-card-sub"
             title={
@@ -593,74 +698,79 @@ export function OverviewTab(props: {
           >
             按占比排序 · {isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}
           </span>
-        </button>
-        {breakdownOpen ? (
-          <>
-            {usedSortedParts.length === 0 ? (
-              <div className="ci-card-sub">暂无活跃上下文分类数据</div>
-            ) : (
-              <div className="ci-donut-wrap">
-                <div className="lc-donut-row">
-                  <Donut
-                    size={104}
-                    centerBold={isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}
-                    centerSub={isEstimated ? '压缩后预估' : '已用上下文'}
-                    slices={usedSortedParts.map((p) => ({
-                      key: p.key,
-                      color: p.color,
-                      value: p.value,
-                      label: BUCKET_LABEL[p.key],
-                      shortLabel: BUCKET_SHORT[p.key],
-                      formatted: fmtCompact(p.value),
-                    }))}
-                    hoverKey={hoverCat}
-                    onHoverKey={(k) => {
-                      setHoverFree(false);
-                      setHoverCat(k as OverviewBucketKey | null);
-                    }}
-                    onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
-                  />
-                  <SliceList
-                    total={usedBreakdownTotal}
-                    hoverKey={hoverCat}
-                    onHoverKey={(k) => {
-                      setHoverFree(false);
-                      setHoverCat(k as OverviewBucketKey | null);
-                    }}
-                    onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
-                    items={usedSortedParts.map((p) => {
-                      const aPct = usedBreakdownTotal > 0 ? (p.value / usedBreakdownTotal) * 100 : 0;
-                      const bPct = (p.value / effectiveBudget) * 100;
-                      const actionHint =
-                        p.key === 'system'
-                          ? rulesList.length > 0
-                            ? '点击查看本地 Rules'
-                            : '反推估算基线'
-                          : '点击跳检视';
-                      return {
-                        key: p.key,
-                        label: BUCKET_LABEL[p.key],
-                        color: p.color,
-                        value: p.value,
-                        formatted: fmtCompact(p.value),
-                        title: `${BUCKET_LABEL[p.key]} [${BUCKET_TAG[p.key]}]: ${fmtNum(p.value)} tokens（占已用 ${fmtPct(aPct)} · 占压缩阈值 ${fmtPct(bPct)}，${actionHint}）`,
-                      };
-                    })}
-                  />
-                </div>
-              </div>
-            )}
-            {isEstimated ? (
-              <div className="ci-pending-note">
-                刚完成 /compact，当前按「上轮系统底座 + 压缩摘要」预估；发送下条消息后将自动校准为实测值。
-              </div>
-            ) : null}
-            {s.hasPendingTail && s.pendingTailEstTokens > 0 ? (
-              <div className="ci-pending-note" title={`约 ${fmtNum(s.pendingTailEstTokens)} tokens`}>
-                另有未发送尾部步骤约 ~{fmtCompact(s.pendingTailEstTokens)}（将在下次模型调用时计入）。
-              </div>
-            ) : null}
-          </>
+        </div>
+        {usedSortedParts.length === 0 ? (
+          <div className="ci-card-sub">暂无活跃上下文分类数据</div>
+        ) : (
+          <div className="ci-donut-wrap">
+            <div className="lc-donut-row">
+              <Donut
+                size={104}
+                centerBold={isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}
+                centerSub={isEstimated ? '压缩后预估' : '已用上下文'}
+                slices={usedSortedParts.map((p) => ({
+                  key: p.key,
+                  color: p.color,
+                  value: p.value,
+                  label: BUCKET_LABEL[p.key],
+                  shortLabel: BUCKET_SHORT[p.key],
+                  formatted: fmtCompact(p.value),
+                }))}
+                hoverKey={hoverCat}
+                onHoverKey={(k) => {
+                  setHoverFree(false);
+                  setHoverCat(k as OverviewBucketKey | null);
+                }}
+                onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
+              />
+              <SliceList
+                total={usedBreakdownTotal}
+                hoverKey={hoverCat}
+                onHoverKey={(k) => {
+                  setHoverFree(false);
+                  setHoverCat(k as OverviewBucketKey | null);
+                }}
+                onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey)}
+                items={usedSortedParts.map((p) => {
+                  const aPct = usedBreakdownTotal > 0 ? (p.value / usedBreakdownTotal) * 100 : 0;
+                  const bPct = (p.value / effectiveBudget) * 100;
+                  const actionHint =
+                    p.key === 'system'
+                      ? rulesList.length > 0
+                        ? '点击查看本地 Rules'
+                        : '反推估算基线'
+                      : '点击跳检视';
+                  return {
+                    key: p.key,
+                    label: BUCKET_LABEL[p.key],
+                    color: p.color,
+                    value: p.value,
+                    formatted: fmtCompact(p.value),
+                    title: `${BUCKET_LABEL[p.key]} [${BUCKET_TAG[p.key]}]: ${fmtNum(p.value)} tokens（占已用 ${fmtPct(aPct)} · 占压缩阈值 ${fmtPct(bPct)}，${actionHint}）`,
+                  };
+                })}
+              />
+            </div>
+          </div>
+        )}
+        {isEstimated || (s.hasPendingTail && s.pendingTailEstTokens > 0) ? (
+          <div
+            className="ci-pending-note"
+            title={[
+              isEstimated ? '刚完成 /compact，按「上轮系统底座 + 压缩摘要」预估，下次模型请求后自动校准为实测值' : '',
+              s.hasPendingTail && s.pendingTailEstTokens > 0
+                ? `另有未发送尾部步骤约 ${fmtNum(s.pendingTailEstTokens)} tokens，将在下次模型调用时计入`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('；')}
+          >
+            {isEstimated && s.hasPendingTail && s.pendingTailEstTokens > 0
+              ? `压缩后预估（下轮校准）· 待发 ~${fmtCompact(s.pendingTailEstTokens)}`
+              : isEstimated
+                ? '压缩后预估，下轮请求校准'
+                : `待发增量 ~${fmtCompact(s.pendingTailEstTokens)}，下轮计入`}
+          </div>
         ) : null}
       </section>
 

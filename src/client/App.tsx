@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  CacheGuardSettings,
   FleetSnapshot,
   InsightsPreset,
   InsightsSnapshot,
@@ -7,15 +8,19 @@ import type {
   SessionSnapshot,
   UsageSnapshot,
 } from '../shared/types.ts';
+import { DEFAULT_CACHE_GUARD_SETTINGS, sanitizeCacheGuardSettings } from '../shared/cacheSurvival.ts';
+import { fmtCompact, fmtNum } from '../shared/format.ts';
 import {
   ApiError,
   currentHostConversationId,
+  fetchCacheGuardSettings,
   fetchFleet,
   fetchInsights,
   fetchRecent,
   fetchSession,
   fetchUiPrefs,
   fetchUsage,
+  saveCacheGuardSettings,
   saveUiPrefs,
 } from './api.ts';
 import { initHostThemeSync } from './settings.ts';
@@ -86,6 +91,51 @@ export function App() {
   const quotaPrefPendingRef = useRef<string[] | null>(null);
   const quotaPrefSavingRef = useRef(false);
 
+  const [cacheGuard, setCacheGuard] = useState<CacheGuardSettings>(() => ({ ...DEFAULT_CACHE_GUARD_SETTINGS }));
+  const cacheGuardRef = useRef<CacheGuardSettings>({ ...DEFAULT_CACHE_GUARD_SETTINGS });
+  const cacheGuardDirtyRef = useRef(false);
+  const cacheGuardPendingRef = useRef<CacheGuardSettings | null>(null);
+  const cacheGuardSavingRef = useRef(false);
+  const cacheGuardSaveSeqRef = useRef(0);
+  const [scrollCacheGuardNonce, setScrollCacheGuardNonce] = useState(0);
+
+  const flushCacheGuardSave = useCallback(() => {
+    if (cacheGuardSavingRef.current) return;
+    const next = cacheGuardPendingRef.current;
+    if (!next) return;
+    cacheGuardPendingRef.current = null;
+    cacheGuardSavingRef.current = true;
+    const seq = ++cacheGuardSaveSeqRef.current;
+    void saveCacheGuardSettings(next)
+      .then((saved) => {
+        if (seq === cacheGuardSaveSeqRef.current && !cacheGuardPendingRef.current) {
+          cacheGuardRef.current = saved;
+          setCacheGuard(saved);
+        }
+      })
+      .catch(() => {
+        // keep optimistic UI state if save transiently fails
+      })
+      .finally(() => {
+        cacheGuardSavingRef.current = false;
+        if (cacheGuardPendingRef.current) {
+          flushCacheGuardSave();
+        }
+      });
+  }, []);
+
+  const handleUpdateCacheGuard = useCallback(
+    (patch: Partial<CacheGuardSettings>) => {
+      cacheGuardDirtyRef.current = true;
+      const next = sanitizeCacheGuardSettings(patch, cacheGuardRef.current);
+      cacheGuardRef.current = next;
+      setCacheGuard(next);
+      cacheGuardPendingRef.current = next;
+      flushCacheGuardSave();
+    },
+    [flushCacheGuardSave],
+  );
+
   const flushQuotaPrefSave = useCallback(() => {
     if (quotaPrefSavingRef.current) return;
     const next = quotaPrefPendingRef.current;
@@ -134,10 +184,36 @@ export function App() {
       .catch(() => {
         // ignore prefs hydration errors
       });
+    void fetchCacheGuardSettings()
+      .then((cfg) => {
+        if (!alive || cacheGuardDirtyRef.current) return;
+        const clean = sanitizeCacheGuardSettings(cfg);
+        cacheGuardRef.current = clean;
+        setCacheGuard(clean);
+      })
+      .catch(() => {
+        // ignore cache guard config hydration errors
+      });
     return () => {
       alive = false;
     };
   }, [flushQuotaPrefSave]);
+
+  useEffect(() => {
+    if (tab !== 'insights') {
+      if (scrollCacheGuardNonce !== 0) setScrollCacheGuardNonce(0);
+      return;
+    }
+    if (scrollCacheGuardNonce === 0 || !insights) return;
+    const raf = requestAnimationFrame(() => {
+      const el = document.getElementById('ci-cache-guard-card');
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setScrollCacheGuardNonce(0);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [tab, insights, scrollCacheGuardNonce]);
 
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
@@ -506,7 +582,6 @@ export function App() {
   }, [loadUsageNow]);
 
   useEffect(() => {
-    if (!usage?.available) return;
     setQuotaNow(Date.now());
     const syncNow = () => {
       if (document.hidden) return;
@@ -514,7 +589,7 @@ export function App() {
       setQuotaNow(now);
       const cur = usageRef.current;
       if (
-        cur &&
+        cur?.available &&
         now - cur.fetchedAt >= 5 * 60_000 &&
         now - usageLastAutoRefreshRef.current >= 5 * 60_000 &&
         !usageInFlightRef.current
@@ -566,8 +641,14 @@ export function App() {
   const switchTab = useCallback((next: ActiveTab) => {
     if (next === 'inspector') setInspectorJump(null);
     if (next === 'timeline') setTimelineJump(null);
+    if (next !== 'insights') setScrollCacheGuardNonce(0);
     setTab(next);
     requestAnimationFrame(scrollPageToTop);
+  }, []);
+
+  const handleOpenCacheGuard = useCallback(() => {
+    setTab('insights');
+    setScrollCacheGuardNonce((n) => n + 1);
   }, []);
 
   const handleJumpCompactions = useCallback(() => {
@@ -976,7 +1057,9 @@ export function App() {
           >
             时间线
             {displaySnap?.found && displaySnap.requests.length > 0 ? (
-              <span className="ci-tab-count">{displaySnap.requests.length}</span>
+              <span className="ci-tab-count" title={`${fmtNum(displaySnap.requests.length)} 次模型请求`}>
+                {fmtCompact(displaySnap.requests.length)}
+              </span>
             ) : null}
           </button>
           <button
@@ -987,7 +1070,11 @@ export function App() {
             onClick={() => switchTab('hotspots')}
           >
             热点
-            {hotspotCount > 0 ? <span className="ci-tab-count">{hotspotCount}</span> : null}
+            {hotspotCount > 0 ? (
+              <span className="ci-tab-count" title={`${fmtNum(hotspotCount)} 个热点`}>
+                {fmtCompact(hotspotCount)}
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -998,7 +1085,9 @@ export function App() {
           >
             检视
             {displaySnap?.found && displaySnap.counts.totalSteps > 0 ? (
-              <span className="ci-tab-count">{displaySnap.counts.totalSteps}</span>
+              <span className="ci-tab-count" title={`共 ${fmtNum(displaySnap.counts.totalSteps)} 步`}>
+                {fmtCompact(displaySnap.counts.totalSteps)}
+              </span>
             ) : null}
           </button>
 
@@ -1012,7 +1101,11 @@ export function App() {
             onClick={() => switchTab('fleet')}
           >
             多代理
-            {fleetCount > 0 ? <span className="ci-tab-count">{fleetCount}</span> : null}
+            {fleetCount > 0 ? (
+              <span className="ci-tab-count" title={`${fmtNum(fleetCount)} 个代理`}>
+                {fmtCompact(fleetCount)}
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -1064,6 +1157,8 @@ export function App() {
             quotaNow={quotaNow}
             selectedQuotaIds={selectedQuotaIds}
             onChangeSelectedQuotaIds={handleChangeSelectedQuotaIds}
+            cacheGuard={cacheGuard}
+            onUpdateCacheGuard={handleUpdateCacheGuard}
             preset={insightsPreset}
             onPresetChange={setInsightsPreset}
             onRefresh={() => {
@@ -1079,11 +1174,14 @@ export function App() {
             <OverviewTab
               snap={displaySnap}
               windowCap={effectiveWindow}
+              cacheGuard={cacheGuard}
+              nowMs={quotaNow}
               onJumpStep={handleJumpStep}
               onJumpSpike={handleJumpSpike}
               onJumpCategory={handleJumpCategory}
               onJumpRule={handleJumpRule}
               onOpenFleet={() => switchTab('fleet')}
+              onOpenCacheGuard={handleOpenCacheGuard}
               onToast={showToast}
             />
           ) : tab === 'timeline' ? (

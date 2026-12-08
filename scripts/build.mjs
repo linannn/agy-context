@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sidecarDir = resolve(root, 'sidecars/context_panel');
+const hooksDir = resolve(root, 'hooks');
 const isDev = process.argv.includes('--dev');
 
 // Clean legacy dist/ dir & obsolete charts.js inside sidecar folder so assets stay tidy
@@ -44,6 +45,17 @@ await Promise.all([
     minify: false,
     sourcemap: false,
   }),
+  build({
+    entryPoints: [resolve(root, 'src/hook/cacheGuard.ts')],
+    outfile: resolve(hooksDir, 'cache-guard.mjs'),
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: 'node20',
+    external: ['node:*'],
+    minify: false,
+    sourcemap: false,
+  }),
 ]);
 
-console.log('[agy-context] Build succeeded -> sidecars/context_panel/{main.mjs,app.js,styles.css}');
+console.log('[agy-context] Build succeeded -> sidecars/context_panel/{main.mjs,app.js,styles.css}, hooks/cache-guard.mjs');

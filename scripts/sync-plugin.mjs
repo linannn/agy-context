@@ -12,6 +12,8 @@ if (target === root) {
 
 const required = [
   'plugin.json',
+  'hooks.json',
+  'hooks/cache-guard.mjs',
   'assets/logo.svg',
   'sidecars/context_panel/sidecar.json',
   'sidecars/context_panel/package.json',
@@ -29,13 +31,16 @@ for (const rel of required) {
 }
 
 mkdirSync(join(target, 'assets'), { recursive: true });
+mkdirSync(join(target, 'hooks'), { recursive: true });
 mkdirSync(join(target, 'sidecars', 'context_panel'), { recursive: true });
 
-// Remove legacy files / obsolete dist folder or charts.js from target if present
+// Remove legacy files / obsolete dist folder, charts.js, or temporary probe hook from target if present
 for (const legacy of ['dist', 'parser.mjs', 'parser.test.mjs', 'charts.js']) {
   const lp = join(target, 'sidecars', 'context_panel', legacy);
   if (existsSync(lp)) rmSync(lp, { recursive: true, force: true });
 }
+const probeHook = join(target, 'hooks', 'probe.mjs');
+if (existsSync(probeHook)) rmSync(probeHook, { force: true });
 
 for (const rel of required) {
   cpSync(resolve(root, rel), join(target, rel));

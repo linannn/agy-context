@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type {
+  CacheGuardSettings,
   InsightsPreset,
   InsightsSnapshot,
   InsightsTallyRow,
@@ -9,6 +10,7 @@ import { nameColor, partsOf } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct, fmtRelativeTime } from '../../shared/format.ts';
 import { currentHostConversationId, openHostConversation } from '../api.ts';
 import { catLabelOf, makeT, type Locale } from '../i18n.ts';
+import { CacheSurvivalCard } from './CacheSurvivalCard.tsx';
 import { InsightsHeatmap } from './InsightsHeatmap.tsx';
 import { InsightsStatsBand } from './InsightsStatsBand.tsx';
 import { InsightsTrendChart } from './InsightsTrendChart.tsx';
@@ -27,6 +29,8 @@ export function InsightsView(props: {
   quotaNow?: number;
   selectedQuotaIds?: readonly string[];
   onChangeSelectedQuotaIds?: (next: string[]) => void;
+  cacheGuard: CacheGuardSettings;
+  onUpdateCacheGuard: (patch: Partial<CacheGuardSettings>) => void;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
   onRefresh: () => void;
@@ -44,6 +48,8 @@ export function InsightsView(props: {
     quotaNow,
     selectedQuotaIds = [],
     onChangeSelectedQuotaIds = () => {},
+    cacheGuard,
+    onUpdateCacheGuard,
     preset,
     onPresetChange,
     onRefresh,
@@ -246,26 +252,33 @@ export function InsightsView(props: {
         locale={locale}
       />
 
+      {/* Cache Guard Settings & Cross-Session Cache Survival Card */}
+      <CacheSurvivalCard
+        survival={data.cacheSurvival}
+        settings={cacheGuard}
+        onUpdateSettings={onUpdateCacheGuard}
+      />
+
       {/* Band 1: Left-aligned 6 KPIs | Merged Dual-Axis Trend & 8-Week Heatmap Card */}
       <div className="lc-ov-first">
         <div className="lc-ov-kpis">
-          <div className="lc-ov-kpi">
+          <div className="lc-ov-kpi" title={`共 ${fmtNum(k.sessions)} 个会话`}>
             <span className="lc-ov-kpi-label">{t('insights.sessions')}</span>
-            <span className="lc-ov-kpi-val">{fmtNum(k.sessions)}</span>
+            <span className="lc-ov-kpi-val">{fmtCompact(k.sessions)}</span>
             <span className="lc-ov-kpi-sub">
-              活跃 {k.activeSessions} · 归档 {k.archivedSessions}
-              {k.deletedSessions > 0 ? ` · 已删 ${k.deletedSessions}` : ''}
+              活跃 {fmtCompact(k.activeSessions)} · 归档 {fmtCompact(k.archivedSessions)}
+              {k.deletedSessions > 0 ? ` · 已删 ${fmtCompact(k.deletedSessions)}` : ''}
             </span>
           </div>
           <div
             className="lc-ov-kpi"
-            title={`总消耗 ${fmtNum(k.billedTokens)} tok（新输入 ${fmtNum(k.inputTokens)} + Cache ${fmtNum(k.cacheReadTokens)} + 输出 ${fmtNum(k.outputTokens)}）`}
+            title={`总消耗 ${fmtNum(k.billedTokens)} tok（新输入 ${fmtNum(k.inputTokens)} + Cache ${fmtNum(k.cacheReadTokens)} + 输出 ${fmtNum(k.outputTokens)}）· ${fmtNum(k.totalTurns)} 轮对话`}
           >
             <span className="lc-ov-kpi-label">{t('insights.billed')}</span>
             <span className="lc-ov-kpi-val">{fmtCompact(k.billedTokens)}</span>
-            <span className="lc-ov-kpi-sub">{fmtNum(k.totalTurns)} 轮对话</span>
+            <span className="lc-ov-kpi-sub">{fmtCompact(k.totalTurns)} 轮对话</span>
           </div>
-          <div className="lc-ov-kpi">
+          <div className="lc-ov-kpi" title={`累计命中率 · 共 ${fmtNum(k.llmCalls)} 次请求`}>
             <span className="lc-ov-kpi-label">{t('insights.cacheHit')}</span>
             <span
               className="lc-ov-kpi-val"
@@ -280,9 +293,9 @@ export function InsightsView(props: {
             >
               {fmtPct(k.cacheHitRate * 100)}
             </span>
-            <span className="lc-ov-kpi-sub">{fmtNum(k.llmCalls)} 次请求</span>
+            <span className="lc-ov-kpi-sub">{fmtCompact(k.llmCalls)} 次请求</span>
           </div>
-          <div className="lc-ov-kpi">
+          <div className="lc-ov-kpi" title={`共 ${fmtNum(k.toolCalls)} 次工具调用`}>
             <span className="lc-ov-kpi-label">{t('insights.toolCalls')}</span>
             <span className="lc-ov-kpi-val">{fmtCompact(k.toolCalls)}</span>
             <span className="lc-ov-kpi-sub">{fmtDuration(k.toolBusyMs)}</span>
@@ -292,9 +305,9 @@ export function InsightsView(props: {
             <span className="lc-ov-kpi-val">{fmtDuration(k.activeMs)}</span>
             <span className="lc-ov-kpi-sub">{data.timing.tps > 0 ? `${data.timing.tps} tok/s` : '—'}</span>
           </div>
-          <div className="lc-ov-kpi">
+          <div className="lc-ov-kpi" title={`共 ${fmtNum(k.compactions)} 次压缩`}>
             <span className="lc-ov-kpi-label">{t('insights.compactions')}</span>
-            <span className="lc-ov-kpi-val">{fmtNum(k.compactions)}</span>
+            <span className="lc-ov-kpi-val">{fmtCompact(k.compactions)}</span>
             <span className="lc-ov-kpi-sub">次压缩</span>
           </div>
         </div>
@@ -378,7 +391,7 @@ export function InsightsView(props: {
             setPage(1);
           }}
           valueOf={(r) => r.tokens || 0}
-          formatRight={(r) => `${fmtCompact(r.tokens || 0)} · ${r.sessions} 会话`}
+          formatRight={(r) => `${fmtCompact(r.tokens || 0)} · ${fmtCompact(r.sessions)} 会话`}
         />
         <TallyTile
           title={t('insights.skills')}
@@ -389,7 +402,7 @@ export function InsightsView(props: {
             setPage(1);
           }}
           valueOf={(r) => r.count}
-          formatRight={(r) => `${r.count} 次`}
+          formatRight={(r) => `${fmtCompact(r.count)} 次`}
         />
         <TallyTile
           title={t('insights.tools')}
@@ -400,7 +413,7 @@ export function InsightsView(props: {
             setPage(1);
           }}
           valueOf={(r) => r.count}
-          formatRight={(r) => `${r.count} 次`}
+          formatRight={(r) => `${fmtCompact(r.count)} 次`}
         />
         <TallyTile
           title={t('insights.commands')}
@@ -411,7 +424,7 @@ export function InsightsView(props: {
             setPage(1);
           }}
           valueOf={(r) => r.count}
-          formatRight={(r) => `${r.count} 次`}
+          formatRight={(r) => `${fmtCompact(r.count)} 次`}
         />
       </div>
 
@@ -429,7 +442,7 @@ export function InsightsView(props: {
                     : undefined
                 }
               >
-                {filteredSessions.length}
+                {fmtCompact(filteredSessions.length)}
                 {k.deletedSessions > 0 ? ` 现存` : ''}
               </span>
             </div>
@@ -549,7 +562,7 @@ export function InsightsView(props: {
               }}
             >
               <span className="lc-chip-text">全部</span>
-              <span className="lc-chip-tail">{data.sessions.length}</span>
+              <span className="lc-chip-tail">{fmtCompact(data.sessions.length)}</span>
             </button>
             {liveProjectChips.slice(0, 10).map((p) => (
               <button
@@ -563,7 +576,7 @@ export function InsightsView(props: {
                 }}
               >
                 <span className="lc-chip-text">{p.name}</span>
-                <span className="lc-chip-tail">{p.count}</span>
+                <span className="lc-chip-tail">{fmtCompact(p.count)}</span>
               </button>
             ))}
           </div>
@@ -615,7 +628,7 @@ export function InsightsView(props: {
                         <b style={{ color: 'var(--lc-fg)' }}>{s.shortModel}</b> · {fmtRelativeTime(s.updatedAt, locale)}
                       </div>
                       <div>
-                        {s.turns} 轮 · {s.steps} 步 · 命中 {fmtPct(s.cacheHitRate * 100)}
+                        {fmtCompact(s.turns)} 轮 · {fmtCompact(s.steps)} 步 · 命中 {fmtPct(s.cacheHitRate * 100)}
                       </div>
                       <div
                         title={`新输入 ${fmtNum(s.inputTokens)} + Cache ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`}

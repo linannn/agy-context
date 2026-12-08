@@ -1021,12 +1021,12 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v7 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
+    // Seed malformed v8 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v7.json'),
+      join(cacheDir, 'insights-cache.v8.json'),
       JSON.stringify({
-        version: 7,
+        version: 8,
         sessions: {
           bad: { id: 'bad', mtime: 1 },
           badDeletedAt: {
@@ -1240,6 +1240,10 @@ test('P1-7, P2-2, P2-3 & P3-2: worker swarm refresh, commandParser, fileOpsParse
 
   // P3-2: formatter & treemap boundaries
   assert.equal(fmtCompact(999_600), '1M');
+  assert.equal(fmtCompact(24_580_000), '24.6M');
+  assert.equal(fmtCompact(125_400_000), '125M');
+  assert.equal(fmtCompact(999_500_000), '1B');
+  assert.equal(fmtCompact(1_240_000_000), '1.2B');
   assert.equal(fmtCompact(999.6), '1k');
   assert.equal(fmtCompact(-0.1), '0');
   assert.equal(fmtPct(0.05, 0), '<1%');
@@ -2175,10 +2179,10 @@ test('Insights v6 preserves core stats for deleted sessions while excluding them
       assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
     }
 
-    // Verify persisted v7 cache marks c1 deleted and redacts prompt text
+    // Verify persisted v8 cache marks c1 deleted and redacts prompt text
     await flushInsightsDiskCacheForTests();
-    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v7.json'), 'utf-8'));
-    assert.equal(rawCache.version, 7);
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v8.json'), 'utf-8'));
+    assert.equal(rawCache.version, 8);
     assert.ok(rawCache.sessions[c1].deletedAt > 0);
     assert.equal(rawCache.sessions[c1].lastUser, '');
     assert.equal(rawCache.sessions[c1].firstSnippet, '');
@@ -3049,7 +3053,7 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const afterRemove = await buildFleetSnapshot([root], workerId);
     assert.equal(afterRemove.source, 'none', 'removed worker must drop swarm on cache-invalidated rebuild');
 
-    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v7.json
+    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v8.json
     const cacheDir = join(root, 'cache');
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
     resetInsightsStateForTests();
@@ -3062,9 +3066,9 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const ins = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(ins.kpis.sessions >= 1);
     await flushInsightsDiskCacheForTests();
-    const v7Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v7.json'), 'utf-8'));
-    assert.equal(v7Raw.version, 7);
-    assert.ok(v7Raw.sessions[doneSubId], 'v7 cache should index live sessions freshly');
+    const v8Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v8.json'), 'utf-8'));
+    assert.equal(v8Raw.version, 8);
+    assert.ok(v8Raw.sessions[doneSubId], 'v8 cache should index live sessions freshly');
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -3339,6 +3343,190 @@ test('UI prefs persist selectedQuotaBucketIds across sidecar restarts and saniti
   } finally {
     await flushUiPrefsForTests();
     resetUiPrefsForTests();
+    if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cache Guard notices are excluded from session error counts and token attribution; Insights v8 tracks cache survival & migrates v7 deleted sessions', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-cache-survival-'));
+  const cacheDir = join(root, 'cache');
+  const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+  try {
+    const convId = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const deletedId = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const now = Date.now();
+    const t0 = new Date(now - 90 * 60_000).toISOString();
+    const t1 = new Date(now - 88 * 60_000).toISOString(); // +2m (0-3m, alive)
+    const t2 = new Date(now - 76 * 60_000).toISOString(); // +12m (10-20m, alive)
+    const t3 = new Date(now - 10 * 60_000).toISOString(); // +66m (>60m, dead zero)
+    const tCp = new Date(now - 9 * 60_000).toISOString(); // checkpoint resets prevCtx
+    const t4 = new Date(now - 8 * 60_000).toISOString(); // after checkpoint, must NOT be counted as survival sample
+
+    const lines = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t0, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t0, model: 'gemini-3-pro', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 200, content: 'ok' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t1, content: '<USER_REQUEST>\nnext\n</USER_REQUEST>' },
+      { step_index: 3, type: 'ERROR_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', created_at: t1, error: '[Cache Guard] 当前缓存仍热，建议趁热 /compact' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t1, model: 'gemini-3-pro', input_tokens: 4_000, cache_read_tokens: 58_000, output_tokens: 150, content: 'ok2' },
+      { step_index: 5, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t2, content: '<USER_REQUEST>\nnext2\n</USER_REQUEST>' },
+      { step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t2, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 60_000, output_tokens: 100, content: 'ok3' },
+      { step_index: 7, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t3, content: '<USER_REQUEST>\nafter 1h\n</USER_REQUEST>' },
+      { step_index: 8, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t3, model: 'gemini-3-pro', input_tokens: 67_000, cache_read_tokens: 0, output_tokens: 100, content: 'cold' },
+      { step_index: 9, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', created_at: tCp, input_tokens: 67_000, cache_read_tokens: 0, output_tokens: 2_000, content: 'summary' },
+      { step_index: 10, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t4, content: '<USER_REQUEST>\npost cp\n</USER_REQUEST>' },
+      { step_index: 11, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t4, model: 'gemini-3-pro', input_tokens: 25_000, cache_read_tokens: 0, output_tokens: 100, content: 'fresh' },
+      // Trailing PostInvocation Cache Guard notice must NOT flip hasPendingTail or add pendingTailEstTokens
+      { step_index: 12, type: 'ERROR_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', created_at: t4, error: '[Cache Guard] 建议 /compact（上下文 260K/500K · 52%）' },
+    ];
+    writeFileSync(join(logsDir, 'transcript_full.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    // 1. Verify [Cache Guard] ERROR_MESSAGE does not count as error, steal attributed tokens, or trigger false hasPendingTail
+    const snap = analyzeConversation(root, convId, { includeLocalConfig: false });
+    assert.ok(snap);
+    assert.equal(snap.counts.errors, 0, '[Cache Guard] SYSTEM_SDK ERROR_MESSAGE must not increment session error count');
+    const cgNode = snap.nodes.find((n) => n.seq === 3);
+    assert.ok(cgNode);
+    assert.equal(cgNode.label, 'Cache Guard');
+    assert.equal(cgNode.hasError, undefined);
+    assert.equal(cgNode.estTokens, 0);
+    assert.equal(cgNode.tokens, 0, '[Cache Guard] notice must not steal attributed prompt tokens');
+    const trailingCgNode = snap.nodes.find((n) => n.seq === 12);
+    assert.ok(trailingCgNode);
+    assert.equal(trailingCgNode.tokens, 0);
+    assert.equal(snap.summary.hasPendingTail, false, 'trailing PostInvocation [Cache Guard] notice must not trigger false hasPendingTail');
+    assert.equal(snap.summary.pendingTailEstTokens, 0);
+    const curSum = Object.values(snap.current).reduce((a, b) => a + b, 0);
+    assert.equal(curSum, snap.summary.currentPromptTokens);
+    const cgEv = snap.events.find((e) => e.seq === 3);
+    assert.equal(cgEv?.kind, 'inject');
+    assert.equal(snap.summary.lastActivityTime, Date.parse(t4));
+
+    // 2. Seed a v7 cache with one deleted session + one live stale session -> v8 should migrate ONLY deleted session and rebuild live session
+    mkdirSync(cacheDir, { recursive: true });
+    const dayKey = new Date(now).toISOString().slice(0, 10);
+    writeFileSync(
+      join(cacheDir, 'insights-cache.v7.json'),
+      JSON.stringify({
+        version: 7,
+        sessions: {
+          [deletedId]: {
+            id: deletedId,
+            mtime: now - 10_000,
+            size: 100,
+            createdAt: now - 10_000,
+            updatedAt: now - 10_000,
+            model: 'gemini-3-pro',
+            shortModel: 'Pro',
+            turns: 1,
+            steps: 1,
+            billedTokens: 5000,
+            inputTokens: 4000,
+            cacheReadTokens: 0,
+            outputTokens: 1000,
+            currentPromptTokens: 4000,
+            contextWindow: 1_000_000,
+            cacheHitRate: 0,
+            compactions: 0,
+            activeMs: 1000,
+            llmMs: 1000,
+            toolBusyMs: 0,
+            overheadMs: 0,
+            idleCarvedMs: 0,
+            wallMs: 1000,
+            llmCalls: 1,
+            toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 4000, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 1000 },
+            lastUser: '',
+            firstSnippet: '',
+            deletedAt: now - 5_000,
+            daily: {
+              [dayKey]: {
+                billedTokens: 5000, inputTokens: 4000, cacheReadTokens: 0, outputTokens: 1000,
+                turns: 1, userTurns: 1, toolCalls: 0, llmCalls: 1, compactions: 0,
+                activeMs: 1000, llmMs: 1000, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 1000,
+                billedSlices: { system: 4000, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 1000 },
+                skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+              },
+            },
+            hourly: {},
+            skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+          },
+          [convId]: {
+            id: convId,
+            mtime: 9999999999999,
+            size: 1,
+            createdAt: now,
+            updatedAt: now,
+            model: 'old',
+            shortModel: 'old',
+            turns: 0,
+            steps: 0,
+            billedTokens: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            currentPromptTokens: 0,
+            contextWindow: 1_000_000,
+            cacheHitRate: 0,
+            compactions: 0,
+            activeMs: 0, llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 0, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 0, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: '',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+          },
+        },
+      }),
+    );
+
+    const ins = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(ins.kpis.deletedSessions, 1, 'v7 deleted session ledger must survive v7->v8 upgrade');
+    assert.equal(ins.kpis.activeSessions, 1, 'live session must be freshly indexed in v8');
+    assert.ok(ins.cacheSurvival);
+    assert.equal(ins.cacheSurvival.total, 3, 'should count 3 same-model prevCtx>=50K intervals and skip post-checkpoint step');
+    const b0 = ins.cacheSurvival.all.find((b) => b.key === '0-3m');
+    const b10 = ins.cacheSurvival.all.find((b) => b.key === '10-20m');
+    const b60 = ins.cacheSurvival.all.find((b) => b.key === '>60m');
+    assert.equal(b0?.total, 1);
+    assert.equal(b0?.alive, 1);
+    assert.equal(b10?.total, 1);
+    assert.equal(b10?.alive, 1);
+    assert.equal(b60?.total, 1);
+    assert.equal(b60?.alive, 0);
+    assert.equal(b60?.zero, 1);
+    assert.equal(ins.cacheSurvival.byModel.length, 1);
+    assert.equal(ins.cacheSurvival.byModel[0].family, 'gemini');
+
+    // Verify v8 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
+    await flushInsightsDiskCacheForTests();
+    const v8Path = join(cacheDir, 'insights-cache.v8.json');
+    const v8Disk = JSON.parse(readFileSync(v8Path, 'utf-8'));
+    assert.equal(v8Disk.version, 8);
+    assert.ok(v8Disk.sessions[deletedId]?.deletedAt > 0);
+    assert.ok(v8Disk.sessions[convId]?.cacheSurvival?.gemini);
+
+    // Corrupt a cached tuple with alive + zero > total and negative value -> reload must reject & rebuild clean stats
+    v8Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
+    v8Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
+    writeFileSync(v8Path, JSON.stringify(v8Disk));
+    resetInsightsStateForTests();
+    const rebuilt = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(rebuilt.kpis.deletedSessions, 0, 'corrupted deleted session tuple must be rejected');
+    assert.equal(rebuilt.cacheSurvival?.total, 3, 'corrupted live session tuple must be rebuilt cleanly');
+    assert.equal(rebuilt.cacheSurvival?.all.find((b) => b.key === '0-3m')?.total, 1);
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
     if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
     rmSync(root, { recursive: true, force: true });

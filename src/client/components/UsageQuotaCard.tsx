@@ -194,12 +194,14 @@ export function UsageQuotaCard(props: {
         </div>
       ) : null}
 
-      <div className={`lc-quota-groups ${visibleGroups.length === 1 ? 'single' : ''}`}>
+      <div className="lc-quota-groups">
         {visibleGroups.map((group) => (
           <div key={group.name} className="lc-quota-group">
-            <div className="lc-quota-group-head" title={group.description || group.name}>
-              <span className="lc-quota-group-name">{group.name}</span>
-            </div>
+            {visibleGroups.length > 1 || allGroups.length > 1 ? (
+              <div className="lc-quota-group-head" title={group.description || group.name}>
+                <span className="lc-quota-group-name">{shortGroupLabel(group.name)}</span>
+              </div>
+            ) : null}
             <div className="lc-quota-buckets">
               {group.buckets.map((bucket) => {
                 const pct = Math.round(bucket.remainingFraction * 100);
@@ -208,21 +210,18 @@ export function UsageQuotaCard(props: {
                 return (
                   <div
                     key={bucket.id}
-                    className="lc-quota-bucket"
-                    title={bucket.description || `${bucketFullLabel(bucket)}剩余 ${pct}%`}
+                    className="lc-quota-row"
+                    title={bucket.description || `${group.name} · ${bucketFullLabel(bucket)}剩余 ${pct}%${resetText ? `（${resetText}）` : ''}`}
                   >
-                    <div className="lc-quota-row">
-                      <span className="lc-quota-label">{bucketFullLabel(bucket)}</span>
-                      <span className={`lc-quota-pct tone-${tone}`}>{pct}%</span>
-                      <span className="spacer" />
-                      {resetText ? <span className="lc-quota-reset">{resetText}</span> : null}
-                    </div>
+                    <span className="lc-quota-label">{bucketFullLabel(bucket)}</span>
+                    <span className={`lc-quota-pct tone-${tone}`}>{pct}%</span>
                     <div className="lc-quota-track" aria-hidden="true">
                       <span
                         className={`lc-quota-fill tone-${tone}`}
                         style={{ width: `${Math.max(0, Math.min(100, pct))}%` }}
                       />
                     </div>
+                    <span className="lc-quota-reset">{resetText || '—'}</span>
                   </div>
                 );
               })}

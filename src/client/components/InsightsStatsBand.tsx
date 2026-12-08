@@ -329,7 +329,7 @@ export function InsightsStatsBand(props: {
                         </span>
                         <span className="lc-drill-val">
                           {fmtDuration(m.llmMs)}
-                          {m.tps > 0 ? ` · ${m.tps} tok/s` : ` · ${m.calls} 次`}
+                          {m.tps > 0 ? ` · ${m.tps} tok/s` : ` · ${fmtCompact(m.calls)} 次`}
                         </span>
                       </div>
                     );
@@ -359,7 +359,7 @@ export function InsightsStatsBand(props: {
                               />
                             </span>
                             <span className="lc-drill-val">
-                              {fmtDuration(c.durationMs || 0)} · {c.count} 次
+                              {fmtDuration(c.durationMs || 0)} · {fmtCompact(c.count)} 次
                             </span>
                           </button>
                         );
@@ -383,7 +383,7 @@ export function InsightsStatsBand(props: {
                               style={{ width: `${Math.max(4, (tl.count / maxC) * 100).toFixed(1)}%`, background: TIMING_COLOR.tools }}
                             />
                           </span>
-                          <span className="lc-drill-val">{tl.count} 次</span>
+                          <span className="lc-drill-val">{fmtCompact(tl.count)} 次</span>
                         </button>
                       );
                     })}
@@ -394,7 +394,7 @@ export function InsightsStatsBand(props: {
               ) : (
                 <div className="lc-card-sub">
                   活跃总耗时 {fmtDuration(data.timing.activeMs)} · 已剔除空闲等待 {fmtDuration(data.timing.idleCarvedMs)} ·
-                  共 {fmtNum(data.timing.llmCalls)} 次模型调用、{fmtNum(data.timing.toolCalls)} 次工具调用
+                  共 {fmtCompact(data.timing.llmCalls)} 次模型调用、{fmtCompact(data.timing.toolCalls)} 次工具调用
                 </div>
               )}
             </div>

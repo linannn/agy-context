@@ -450,7 +450,7 @@ html, body, #root {
 .ci-tabs {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 11px;
   margin-top: 2px;
   overflow-x: auto;
   scrollbar-width: none;
@@ -459,16 +459,16 @@ html, body, #root {
 .ci-tab-sep {
   flex: none;
   width: 1px;
-  height: 13px;
-  background: var(--ci-line);
-  margin: 0 -2px;
+  height: 14px;
+  background: color-mix(in srgb, var(--ci-fg) 26%, transparent);
+  margin: 0 2px;
 }
 .ci-tab {
   position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
   height: 32px;
   padding: 0;
   border: 0;
@@ -491,9 +491,11 @@ html, body, #root {
 }
 .ci-tab.active::after { background: var(--ci-primary); }
 .ci-tab-count {
-  font-size: var(--text-2xs);
+  font-size: 10px;
+  line-height: 1;
   color: var(--ci-fg-muted);
   font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
 }
 
 /* Main Content */
