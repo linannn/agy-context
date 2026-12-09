@@ -246,6 +246,9 @@ export function refreshConversationList(force = false): Promise<void> {
         listState.loaded = false;
       }
       for (const id of nextTopLevel) topLevelIds.add(id);
+    } else if (rpcFailed) {
+      // First-page RPC failure means cached topLevelIds may miss newly created local conversations
+      listState.loaded = false;
     }
   })().finally(() => {
     listState.inFlight = null;

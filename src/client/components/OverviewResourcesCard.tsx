@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { ContextCategory, RuleScope, SessionSnapshot } from '../../shared/types.ts';
+import { nodeEffectiveTokens } from '../../shared/assemble.ts';
 import { fmtCompact, fmtDuration, fmtNum } from '../../shared/format.ts';
 import { openHostConversation, openWorkspaceFile } from '../api.ts';
 
@@ -74,7 +75,7 @@ export function OverviewResourcesCard(props: {
       if (!n.inActiveWindow || n.cat !== 'skill' || !n.skill) continue;
       const cur = map.get(n.skill) || { name: n.skill, count: 0, tokens: 0, path: pathByName.get(n.skill) };
       cur.count += 1;
-      cur.tokens += n.tokens || n.estTokens;
+      cur.tokens += nodeEffectiveTokens(n);
       map.set(n.skill, cur);
     }
     return [...map.values()].sort((a, b) => b.tokens - a.tokens || b.count - a.count);
@@ -90,7 +91,7 @@ export function OverviewResourcesCard(props: {
           : n.tool || n.mcpServer;
       const cur = map.get(name) || { name, count: 0, tokens: 0, errors: 0 };
       cur.count += 1;
-      cur.tokens += n.tokens || n.estTokens;
+      cur.tokens += nodeEffectiveTokens(n);
       if (n.hasError) cur.errors += 1;
       map.set(name, cur);
     }
@@ -333,6 +334,8 @@ export function OverviewResourcesCard(props: {
                           <span className="ci-diff-del">
                             {cmd.status === 'killed' ? '已终止' : `exit ${cmd.exitCode ?? '?'}`}
                           </span>
+                        ) : cmd.status === 'unknown' ? (
+                          <span className="ci-card-sub">状态未知</span>
                         ) : null}
                         <span>
                           {cmd.durationMs > 0 ? `${fmtDuration(cmd.durationMs)} · ` : ''}

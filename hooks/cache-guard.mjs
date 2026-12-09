@@ -306,6 +306,9 @@ function loadSessionState(guardRootDir, convId, now = Date.now()) {
     if (typeof raw.hotLastSeenPlannerStep === "number" && Number.isFinite(raw.hotLastSeenPlannerStep) && raw.hotLastSeenPlannerStep >= 0) {
       state.hotLastSeenPlannerStep = Math.floor(raw.hotLastSeenPlannerStep);
     }
+    if (typeof raw.hotLastSeenUserStep === "number" && Number.isFinite(raw.hotLastSeenUserStep) && raw.hotLastSeenUserStep >= 0) {
+      state.hotLastSeenUserStep = Math.floor(raw.hotLastSeenUserStep);
+    }
     if (typeof raw.hotTurnsSinceNotify === "number" && Number.isFinite(raw.hotTurnsSinceNotify) && raw.hotTurnsSinceNotify >= 0) {
       state.hotTurnsSinceNotify = Math.floor(raw.hotTurnsSinceNotify);
     }
@@ -1019,6 +1022,7 @@ async function evaluatePostInvocation(payload, deps = {}) {
     state.hotNotifiedEpoch = tail.epochId;
     state.hotNotifiedThresholds = [];
     delete state.hotLastSeenPlannerStep;
+    delete state.hotLastSeenUserStep;
     delete state.hotTurnsSinceNotify;
     stateDirty = true;
   }
@@ -1047,7 +1051,10 @@ async function evaluatePostInvocation(payload, deps = {}) {
     const plannerStep = tail.lastPlanner.stepIndex;
     const isNewStep = state.hotLastSeenPlannerStep !== plannerStep;
     if (isNewStep) {
+      const userStep = tail.currentUserStepIndex;
+      const isNewExplicitUserTurn = userStep >= 0 && state.hotLastSeenUserStep !== userStep;
       state.hotLastSeenPlannerStep = plannerStep;
+      if (userStep >= 0) state.hotLastSeenUserStep = userStep;
       stateDirty = true;
       const newlyCrossed = sortedRatios.map((ratio) => ({ ratio, pctKey: Math.round(ratio * 100) })).filter((item) => ctxRatio >= item.ratio && !notifiedSet.has(item.pctKey));
       if (newlyCrossed.length > 0) {
@@ -1060,7 +1067,7 @@ async function evaluatePostInvocation(payload, deps = {}) {
       } else if (newlyCrossed.length > 0) {
         hotLevel = "warn";
         state.hotTurnsSinceNotify = 0;
-      } else {
+      } else if (isNewExplicitUserTurn) {
         const repeatTurns = Math.max(1, Math.floor(config.hotWarnRepeatTurns));
         const nextTurns = (state.hotTurnsSinceNotify ?? 0) + 1;
         if (nextTurns >= repeatTurns) {
@@ -1072,9 +1079,10 @@ async function evaluatePostInvocation(payload, deps = {}) {
       }
     }
   } else if (warnRatio !== void 0 && ctxRatio < warnRatio) {
-    if (state.hotNotifiedThresholds && state.hotNotifiedThresholds.length > 0 || state.hotTurnsSinceNotify !== void 0) {
+    if (state.hotNotifiedThresholds && state.hotNotifiedThresholds.length > 0 || state.hotTurnsSinceNotify !== void 0 || state.hotLastSeenUserStep !== void 0) {
       state.hotNotifiedThresholds = [];
       delete state.hotTurnsSinceNotify;
+      delete state.hotLastSeenUserStep;
       stateDirty = true;
     }
   }

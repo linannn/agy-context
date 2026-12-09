@@ -1,6 +1,40 @@
 import type { CategoryBreakdownMap, ContextCategory, RequestRecord, StepDeltaCategory, StepDeltaResponse, SurfaceNode } from './types.ts';
 import { emptyBreakdown } from './categories.ts';
 
+export interface InspectorExactFilter {
+  kind: 'tool' | 'skill' | 'inject';
+  name: string;
+}
+
+/**
+ * Single source of truth for a SurfaceNode's display/ranking tokens:
+ * pending steps (not yet sent to an LLM request) use their text estimate;
+ * already-sent steps use their conserved attribution (including legitimate 0).
+ */
+export function nodeEffectiveTokens(n: Pick<SurfaceNode, 'pending' | 'tokens' | 'estTokens'>): number {
+  return n.pending ? n.estTokens : n.tokens;
+}
+
+export function hotspotToolGroupOf(n: Pick<SurfaceNode, 'skill' | 'tool' | 'label'>): InspectorExactFilter {
+  if (n.skill) return { kind: 'skill', name: n.skill };
+  return { kind: 'tool', name: n.tool || n.label || 'Tool' };
+}
+
+export function matchesInspectorExactFilter(
+  n: Pick<SurfaceNode, 'type' | 'cat' | 'form' | 'skill' | 'tool' | 'label'>,
+  filter: InspectorExactFilter,
+): boolean {
+  if (filter.kind === 'skill') {
+    return n.skill === filter.name;
+  }
+  if (filter.kind === 'inject') {
+    return n.cat === 'inject' && (n.form || n.label) === filter.name;
+  }
+  if (n.skill) return false;
+  if (n.type !== 'GENERIC' && n.cat !== 'tool') return false;
+  return (n.tool || n.label || 'Tool') === filter.name;
+}
+
 export interface AssembledView {
   live: boolean;
   seq: number | null;

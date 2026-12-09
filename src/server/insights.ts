@@ -819,13 +819,18 @@ export function summarizeSessionSubagentUsage(
   let totalCacheRead = 0;
   let totalOutput = 0;
 
-  let scanned = 0;
-  const MAX_SCAN = 48;
-  while (queue.length > 0 && scanned < MAX_SCAN) {
+  let scannedChildren = 0;
+  const MAX_SCAN = 256;
+  let truncated = false;
+  while (queue.length > 0) {
     const cur = queue.shift()!;
     if (visited.has(cur.id)) continue;
+    if (cur.id !== rootId && scannedChildren >= MAX_SCAN) {
+      truncated = true;
+      break;
+    }
     visited.add(cur.id);
-    scanned++;
+    if (cur.id !== rootId) scannedChildren++;
 
     const curAppData = locateAppData(cur.id);
     const curSnap =
@@ -919,6 +924,7 @@ export function summarizeSessionSubagentUsage(
     cacheReadTokens: totalCacheRead,
     outputTokens: totalOutput,
     items,
+    ...(truncated ? { truncated: true } : {}),
   };
 }
 

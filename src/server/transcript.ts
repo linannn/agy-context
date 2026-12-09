@@ -46,6 +46,7 @@ import {
   UUID_RE,
 } from './transcriptIO.ts';
 import {
+  collectWorkspaceDirs,
   getLocalConfigRef,
   inferWorkspaceRoots,
   LOCAL_CONFIG_TTL_MS,
@@ -1592,6 +1593,7 @@ export function buildContextSnapshot(
     [...m.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens || a.name.localeCompare(b.name));
 
   const workspaceRoots = inferWorkspaceRoots(fileOps, commands);
+  const activeWorkspaceDirs = collectWorkspaceDirs(fileOps, commands);
   const primaryWorkspaceRoot = workspaceRoots[0];
   if (project && primaryWorkspaceRoot) registerProjectName(project, primaryWorkspaceRoot, true);
 
@@ -1680,7 +1682,7 @@ export function buildContextSnapshot(
     skillTally: sortTally(skillGroups),
     mcpTally: sortTally(mcpGroups),
     subagents,
-    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots, forceLocalConfig) : null,
+    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots, forceLocalConfig, activeWorkspaceDirs) : null,
   };
 }
 
@@ -1741,6 +1743,7 @@ export function analyzeConversation(
               localConfigRef: getLocalConfigRef(
                 inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands),
                 options.forceLocalConfig === true,
+                collectWorkspaceDirs(hit.snapshot.fileOps, hit.snapshot.commands),
               ),
             }
           : {}),

@@ -9,6 +9,7 @@ import type {
   UsageSnapshot,
 } from '../shared/types.ts';
 import { DEFAULT_CACHE_GUARD_SETTINGS, sanitizeCacheGuardSettings } from '../shared/cacheSurvival.ts';
+import type { InspectorExactFilter } from '../shared/assemble.ts';
 import { fmtCompact, fmtNum } from '../shared/format.ts';
 import {
   ApiError,
@@ -74,6 +75,7 @@ export function App() {
   const [sessionError, setSessionError] = useState<{ convId: string; status?: number; message: string } | null>(null);
 
   const [inspectorJump, setInspectorJump] = useState<InspectorJump | null>(null);
+  const [inspectorRefreshNonce, setInspectorRefreshNonce] = useState(0);
   const [timelineJump, setTimelineJump] = useState<TimelineJump | null>(null);
   const jumpNonceRef = useRef(0);
 
@@ -747,9 +749,15 @@ export function App() {
     setInspectorJump({ rulePath, nonce: ++jumpNonceRef.current });
   }, []);
 
-  const handleFilterTool = useCallback((toolName: string) => {
+  const handleFilterTool = useCallback((filter: InspectorExactFilter) => {
     setTab('inspector');
-    setInspectorJump({ filter: 'all', search: toolName, scope: 'active', nonce: ++jumpNonceRef.current });
+    setInspectorJump({
+      filter: filter.kind,
+      exactFilter: filter,
+      search: '',
+      scope: 'active',
+      nonce: ++jumpNonceRef.current,
+    });
     requestAnimationFrame(scrollPageToTop);
   }, []);
 
@@ -945,6 +953,7 @@ export function App() {
                   void loadInsightsNow(true);
                   void loadUsageNow(true);
                 } else {
+                  setInspectorRefreshNonce((n) => n + 1);
                   void pollSession(true);
                   void loadUsageNow(false);
                 }
@@ -1238,6 +1247,7 @@ export function App() {
             <InspectorTab
               snap={displaySnap}
               jump={inspectorJump}
+              refreshNonce={inspectorRefreshNonce}
               onConsumeJump={handleConsumeInspectorJump}
               onToast={showToast}
             />

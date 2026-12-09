@@ -220,6 +220,7 @@ export async function evaluatePostInvocation(
     state.hotNotifiedEpoch = tail.epochId;
     state.hotNotifiedThresholds = [];
     delete state.hotLastSeenPlannerStep;
+    delete state.hotLastSeenUserStep;
     delete state.hotTurnsSinceNotify;
     stateDirty = true;
   }
@@ -250,7 +251,10 @@ export async function evaluatePostInvocation(
     const plannerStep = tail.lastPlanner.stepIndex;
     const isNewStep = state.hotLastSeenPlannerStep !== plannerStep;
     if (isNewStep) {
+      const userStep = tail.currentUserStepIndex;
+      const isNewExplicitUserTurn = userStep >= 0 && state.hotLastSeenUserStep !== userStep;
       state.hotLastSeenPlannerStep = plannerStep;
+      if (userStep >= 0) state.hotLastSeenUserStep = userStep;
       stateDirty = true;
 
       const newlyCrossed = sortedRatios
@@ -267,7 +271,7 @@ export async function evaluatePostInvocation(
       } else if (newlyCrossed.length > 0) {
         hotLevel = 'warn';
         state.hotTurnsSinceNotify = 0;
-      } else {
+      } else if (isNewExplicitUserTurn) {
         const repeatTurns = Math.max(1, Math.floor(config.hotWarnRepeatTurns));
         const nextTurns = (state.hotTurnsSinceNotify ?? 0) + 1;
         if (nextTurns >= repeatTurns) {
@@ -279,9 +283,14 @@ export async function evaluatePostInvocation(
       }
     }
   } else if (warnRatio !== undefined && ctxRatio < warnRatio) {
-    if ((state.hotNotifiedThresholds && state.hotNotifiedThresholds.length > 0) || state.hotTurnsSinceNotify !== undefined) {
+    if (
+      (state.hotNotifiedThresholds && state.hotNotifiedThresholds.length > 0) ||
+      state.hotTurnsSinceNotify !== undefined ||
+      state.hotLastSeenUserStep !== undefined
+    ) {
       state.hotNotifiedThresholds = [];
       delete state.hotTurnsSinceNotify;
+      delete state.hotLastSeenUserStep;
       stateDirty = true;
     }
   }

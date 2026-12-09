@@ -96,17 +96,18 @@ export function mapOf(
         continue;
       }
 
+      const toolName = n.tool || n.label || 'Tool';
       const gkey =
         cat === 'skill'
           ? `skill:${n.skill || 'skill'}`
           : cat === 'tool'
-            ? `tool:${n.tool || 'tool'}`
+            ? `tool:${toolName}`
             : `inject:${n.form || n.type}`;
       const label =
         cat === 'skill'
           ? n.skill || 'Skill'
           : cat === 'tool'
-            ? n.tool || 'tool'
+            ? toolName
             : n.form || n.label;
 
       const acc = groups.get(gkey);

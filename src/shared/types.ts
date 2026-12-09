@@ -219,7 +219,7 @@ export interface FileOpRecord {
   inActiveWindow: boolean;
 }
 
-export type CommandStatus = 'completed' | 'failed' | 'running' | 'killed';
+export type CommandStatus = 'completed' | 'failed' | 'running' | 'killed' | 'unknown';
 
 export interface CommandRecord {
   seq: number;
@@ -420,6 +420,7 @@ export interface SubagentUsageSummary {
   cacheReadTokens: number;
   outputTokens: number;
   items: SubagentUsageItem[];
+  truncated?: boolean;
 }
 
 export interface SessionSnapshot {
@@ -553,7 +554,7 @@ export interface FleetTask {
   subject: string;
   ownerId: string;
   ownerName: string;
-  status: 'in_progress' | 'pending' | 'done' | 'failed';
+  status: 'in_progress' | 'pending' | 'blocked' | 'done' | 'failed';
   kind: 'subagent' | 'workstream' | 'step';
   description?: string;
   reply?: string;

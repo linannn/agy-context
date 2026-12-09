@@ -1199,6 +1199,51 @@ test('PostInvocation handles mid-turn CHECKPOINT, non-explicit USER_INPUT bounda
       wakeSecond.injectSteps?.[0]?.errorMessage?.userMessage,
       '[Cache Guard] 上下文已达 395K/500K · 79%，建议尽快 /compact 或新开会话',
     );
+
+    // 5. At 54% tier, 4 reactive subagent SYSTEM_MESSAGE wakeups on the SAME explicit user turn must NOT consume repeat-turn interval
+    const repeatConv = '1111aaaa-2222-4333-8444-555555555505';
+    const repeatRows: Array<Record<string, unknown>> = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ndelegate work\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 260_000, output_tokens: 100, content: 'dispatched' },
+    ];
+    let repeatPath = makeConversationFixture(root, repeatConv, repeatRows);
+    const firstWarn = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: repeatConv, rootConversationId: repeatConv, transcriptPath: repeatPath, lastUserInput: 'delegate work', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.ok(firstWarn.injectSteps?.[0]?.errorMessage?.userMessage?.includes('54%'), 'first 54% explicit turn should warn');
+
+    let nextIdx = 2;
+    for (let w = 1; w <= 4; w++) {
+      repeatRows.push(
+        { step_index: nextIdx++, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: nowIso, content: `[Message] subagent ${w} finished` },
+        { step_index: nextIdx++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 260_000, output_tokens: 100, content: `noted subagent ${w}` },
+      );
+      repeatPath = makeConversationFixture(root, repeatConv, repeatRows);
+      const res = await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: repeatConv, rootConversationId: repeatConv, transcriptPath: repeatPath, lastUserInput: 'delegate work', invocationNum: 0 },
+        { now: now + w * 10_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      );
+      assert.deepEqual(res, {}, `reactive wakeup #${w} on same explicit user turn must stay silent`);
+    }
+
+    // 4 genuinely new explicit user turns at 54% -> silent on turns 1..3, warns on turn 4
+    for (let u = 1; u <= 4; u++) {
+      repeatRows.push(
+        { step_index: nextIdx++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: `<USER_REQUEST>\nexplicit turn ${u}\n</USER_REQUEST>` },
+        { step_index: nextIdx++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 260_000, output_tokens: 100, content: `reply ${u}` },
+      );
+      repeatPath = makeConversationFixture(root, repeatConv, repeatRows);
+      const res = await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: repeatConv, rootConversationId: repeatConv, transcriptPath: repeatPath, lastUserInput: `explicit turn ${u}`, invocationNum: 0 },
+        { now: now + 60_000 + u * 10_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      );
+      if (u < 4) {
+        assert.deepEqual(res, {}, `explicit user turn #${u} before repeat interval must stay silent`);
+      } else {
+        assert.ok(res.injectSteps?.[0]?.errorMessage?.userMessage?.includes('54%'), '4th explicit user turn must re-warn');
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -6,7 +6,12 @@ import type {
   SessionSnapshot,
   SurfaceNode,
 } from '../../shared/types.ts';
-import { computeStepDelta } from '../../shared/assemble.ts';
+import {
+  computeStepDelta,
+  matchesInspectorExactFilter,
+  nodeEffectiveTokens,
+  type InspectorExactFilter,
+} from '../../shared/assemble.ts';
 import { CATS } from '../../shared/categories.ts';
 import { fmtCompact, fmtNum, fmtTime } from '../../shared/format.ts';
 import { fetchRuleDetail, fetchStepDetail, openWorkspaceFile } from '../api.ts';
@@ -33,6 +38,7 @@ export interface InspectorJump {
   sort?: 'order-desc' | 'order-asc' | 'tokens-desc';
   rulePath?: string;
   filter?: InspectorFilterType;
+  exactFilter?: InspectorExactFilter | null;
   search?: string;
   scope?: 'active' | 'all';
   nonce: number;
@@ -59,14 +65,16 @@ const PILLS: Array<{ key: InspectorFilterType; label: string }> = [
 export function InspectorTab(props: {
   snap: SessionSnapshot;
   jump: InspectorJump | null;
+  refreshNonce?: number;
   onConsumeJump?: () => void;
   onToast: (msg: string) => void;
 }) {
-  const { snap, jump, onConsumeJump, onToast } = props;
+  const { snap, jump, refreshNonce = 0, onConsumeJump, onToast } = props;
 
   const [scope, setScope] = useState<'active' | 'all'>('active');
   const [sort, setSort] = useState<'order-desc' | 'order-asc' | 'tokens-desc'>('order-desc');
   const [filterType, setFilterType] = useState<InspectorFilterType>('all');
+  const [exactFilter, setExactFilter] = useState<InspectorExactFilter | null>(null);
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [expandedState, setExpandedState] = useState<{ convId: string; map: Map<number, LoadedDetail> }>(() => ({
@@ -114,6 +122,7 @@ export function InspectorTab(props: {
     setScope('active');
     setSort('order-desc');
     setFilterType('all');
+    setExactFilter(null);
     setSearch('');
     setLimit(PAGE_SIZE);
     setDeltaMode(false);
@@ -190,10 +199,10 @@ export function InspectorTab(props: {
   );
 
   const loadRule = useCallback(
-    async (rulePath: string, forceOpen = false) => {
+    async (rulePath: string, forceOpen = false, forceReload = false) => {
       const convId = snap.conversationId;
       const existing = expandedRulesRef.current.get(rulePath);
-      if (!forceOpen && existing) {
+      if (!forceOpen && !forceReload && existing) {
         ruleReqSeqRef.current.delete(rulePath);
         const nextSnap = new Map(expandedRulesRef.current);
         nextSnap.delete(rulePath);
@@ -206,12 +215,17 @@ export function InspectorTab(props: {
         });
         return;
       }
-      if (existing?.data && !existing.loading) {
+      if (!forceReload && existing?.data && !existing.loading) {
         return;
       }
+      const keepMode = existing?.renderMode || 'md';
       const reqSeq = ++nextReqSeqRef.current;
       ruleReqSeqRef.current.set(rulePath, reqSeq);
-      const loadingEntry: LoadedRuleDetail = { loading: true, renderMode: 'md' };
+      const loadingEntry: LoadedRuleDetail = {
+        loading: true,
+        ...(existing?.data ? { data: existing.data } : {}),
+        renderMode: keepMode,
+      };
       const nextSnap = new Map(expandedRulesRef.current);
       nextSnap.set(rulePath, loadingEntry);
       expandedRulesRef.current = nextSnap;
@@ -223,7 +237,7 @@ export function InspectorTab(props: {
       try {
         const data = await fetchRuleDetail(convId, rulePath);
         if (convIdRef.current !== convId || ruleReqSeqRef.current.get(rulePath) !== reqSeq) return;
-        const doneEntry: LoadedRuleDetail = { loading: false, data, renderMode: 'md' };
+        const doneEntry: LoadedRuleDetail = { loading: false, data, renderMode: keepMode };
         if (expandedRulesRef.current.has(rulePath)) {
           const updated = new Map(expandedRulesRef.current);
           updated.set(rulePath, doneEntry);
@@ -240,7 +254,7 @@ export function InspectorTab(props: {
         const errEntry: LoadedRuleDetail = {
           loading: false,
           error: err instanceof Error ? err.message : String(err),
-          renderMode: 'md',
+          renderMode: keepMode,
         };
         if (expandedRulesRef.current.has(rulePath)) {
           const updated = new Map(expandedRulesRef.current);
@@ -258,6 +272,47 @@ export function InspectorTab(props: {
     [snap.conversationId],
   );
 
+  // Reload already-expanded rules whenever rule metadata changes on disk or the user triggers a manual refresh
+  const lastRuleRefreshNonceRef = useRef(refreshNonce);
+  useEffect(() => {
+    const manualRefreshed = refreshNonce !== lastRuleRefreshNonceRef.current;
+    lastRuleRefreshNonceRef.current = refreshNonce;
+    const expanded = expandedRulesRef.current;
+    if (expanded.size === 0) return;
+
+    const byPath = new Map(rulesList.map((r) => [r.path, r]));
+    const removedPaths: string[] = [];
+    for (const [rulePath, entry] of expanded.entries()) {
+      const latest = byPath.get(rulePath);
+      if (!latest) {
+        removedPaths.push(rulePath);
+        continue;
+      }
+      const changed =
+        !entry.loading &&
+        Boolean(entry.data) &&
+        (latest.bytes !== entry.data!.bytes || latest.estTokens !== entry.data!.estTokens);
+      if (manualRefreshed || changed) {
+        void loadRule(rulePath, true, true);
+      }
+    }
+    if (removedPaths.length > 0) {
+      const convId = snap.conversationId;
+      const nextSnap = new Map(expandedRulesRef.current);
+      for (const p of removedPaths) {
+        ruleReqSeqRef.current.delete(p);
+        nextSnap.delete(p);
+      }
+      expandedRulesRef.current = nextSnap;
+      setExpandedRulesState((prev) => {
+        if (prev.convId !== convId) return prev;
+        const next = new Map(prev.map);
+        for (const p of removedPaths) next.delete(p);
+        return { convId, map: next };
+      });
+    }
+  }, [rulesList, refreshNonce, snap.conversationId, loadRule]);
+
   // Handle cross-tab jump requests once per jump nonce (avoid re-triggering on live polls or tab revisits)
   useEffect(() => {
     if (!jump || jump.nonce === lastJumpNonceRef.current) return;
@@ -265,6 +320,7 @@ export function InspectorTab(props: {
     onConsumeJump?.();
     if (jump.rulePath) {
       setFilterType('rules');
+      setExactFilter(null);
       setSearch('');
       setDeltaMode(false);
       loadRule(jump.rulePath, true);
@@ -295,11 +351,12 @@ export function InspectorTab(props: {
         const delta = computeStepDelta(snap.nodes, reqs, snap.current, jump.deltaSeq, baseSeq);
         const addedNodes = snap.nodes.filter((n) => delta.addedSeqs.includes(n.seq));
         const topAdded = addedNodes.reduce<SurfaceNode | null>(
-          (best, n) => ((n.tokens || n.estTokens) > (best ? best.tokens || best.estTokens : -1) ? n : best),
+          (best, n) => (nodeEffectiveTokens(n) > (best ? nodeEffectiveTokens(best) : -1) ? n : best),
           null,
         );
         setScope('all');
         setFilterType('all');
+        setExactFilter(null);
         setSearch('');
         setSort(jump.sort || 'tokens-desc');
         setDeltaBaseKind(baseKind);
@@ -316,6 +373,7 @@ export function InspectorTab(props: {
       // Fallback if deltaSeq is not a request step
       setScope('all');
       setFilterType('all');
+      setExactFilter(null);
       setSearch('');
       setDeltaMode(false);
       setLimit((prev) => Math.max(prev, snap.nodes.length));
@@ -327,6 +385,13 @@ export function InspectorTab(props: {
     }
     if (jump.scope) setScope(jump.scope);
     if (jump.sort) setSort(jump.sort);
+    if (jump.exactFilter !== undefined) {
+      setExactFilter(jump.exactFilter);
+      setDeltaMode(false);
+      setLimit(PAGE_SIZE);
+    } else if (jump.filter !== undefined || jump.search !== undefined || jump.seq !== undefined) {
+      setExactFilter(null);
+    }
     if (jump.filter !== undefined) {
       setFilterType(jump.filter);
       setDeltaMode(false);
@@ -341,6 +406,7 @@ export function InspectorTab(props: {
       const targetNode = snap.nodes.find((n) => n.seq === jump.seq);
       if (targetNode && !targetNode.inActiveWindow) setScope('all');
       setFilterType('all');
+      setExactFilter(null);
       setSearch('');
       setDeltaMode(false);
       setLimit((prev) => Math.max(prev, snap.nodes.length));
@@ -402,7 +468,9 @@ export function InspectorTab(props: {
       } else if (scope === 'active' && !n.inActiveWindow) {
         return false;
       }
-      if (filterType === 'error') {
+      if (exactFilter) {
+        if (!matchesInspectorExactFilter(n, exactFilter)) return false;
+      } else if (filterType === 'error') {
         if (!n.hasError) return false;
       } else if (filterType !== 'all') {
         if (n.cat !== filterType) return false;
@@ -417,10 +485,10 @@ export function InspectorTab(props: {
     if (sort === 'order-desc') {
       list = [...list].sort((a, b) => b.seq - a.seq);
     } else if (sort === 'tokens-desc') {
-      list = [...list].sort((a, b) => (b.tokens || b.estTokens) - (a.tokens || a.estTokens) || b.seq - a.seq);
+      list = [...list].sort((a, b) => nodeEffectiveTokens(b) - nodeEffectiveTokens(a) || b.seq - a.seq);
     }
     return list;
-  }, [snap.nodes, scope, filterType, search, sort, deltaInfo]);
+  }, [snap.nodes, scope, filterType, exactFilter, search, sort, deltaInfo]);
 
   const visible = matchingNodes.slice(0, limit);
   const showRulesBanner =
@@ -539,6 +607,7 @@ export function InspectorTab(props: {
               className={`ci-pill ${filterType === p.key ? 'on' : ''}`}
               onClick={() => {
                 setFilterType(p.key);
+                setExactFilter(null);
                 if (p.key === 'rules') setDeltaMode(false);
                 setLimit(PAGE_SIZE);
               }}
@@ -547,6 +616,19 @@ export function InspectorTab(props: {
               {p.key === 'rules' && rulesList.length > 0 ? ` (${rulesList.length})` : ''}
             </button>
           ))}
+          {exactFilter ? (
+            <button
+              type="button"
+              className="ci-pill on mono"
+              title="点击清除精准工具/Skill 筛选"
+              onClick={() => {
+                setExactFilter(null);
+                setLimit(PAGE_SIZE);
+              }}
+            >
+              {exactFilter.kind === 'skill' ? 'Skill' : exactFilter.kind === 'inject' ? '注入' : '工具'}：{exactFilter.name} ×
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -650,14 +732,8 @@ export function InspectorTab(props: {
                       : undefined;
                   const isAdded = deltaInfo?.addedSet.has(n.seq);
                   const isRemoved = deltaInfo?.removedSet.has(n.seq);
-                  const exactTok = n.pending ? n.estTokens : n.tokens || n.estTokens;
-                  const tokText = n.pending
-                    ? `~${fmtCompact(n.estTokens)} (待发)`
-                    : n.tokens > 0
-                      ? fmtCompact(n.tokens)
-                      : n.estTokens > 0
-                        ? `~${fmtCompact(n.estTokens)}`
-                        : '0';
+                  const exactTok = nodeEffectiveTokens(n);
+                  const tokText = n.pending ? `~${fmtCompact(n.estTokens)} (待发)` : fmtCompact(n.tokens);
                   const showHistTag = !n.inActiveWindow && (!isChrono || deltaMode);
                   return (
                     <div

@@ -909,7 +909,7 @@ export function OverviewTab(props: {
           const subHitPct = subPrompt > 0 ? (su.cacheReadTokens / subPrompt) * 100 : 0;
           const maxSub = Math.max(1, su.items[0]?.billedTokens || 1);
           const subSplitTip: TipSpec = {
-            head: `${su.count} 个子代理 · ${fmtCompact(subBilled)} (${fmtPct(subPct, 1)})`,
+            head: `${su.count}${su.truncated ? '+' : ''} 个子代理 · ${fmtCompact(subBilled)} (${fmtPct(subPct, 1)})`,
             rows: [
               {
                 label: '新输入',
@@ -992,7 +992,10 @@ export function OverviewTab(props: {
                   {...tip<HTMLSpanElement>(subSplitTip, { onMouseEnter: () => setHoverSubSplit('sub') })}
                 >
                   <i style={{ background: 'var(--color-violet-500)' }} />
-                  <span>{su.count} 子代理</span>
+                  <span>
+                    {su.count}
+                    {su.truncated ? '+' : ''} 子代理
+                  </span>
                   <strong>{fmtCompact(subBilled)}</strong>
                   <em>{fmtPct(subPct, 1)}</em>
                 </span>

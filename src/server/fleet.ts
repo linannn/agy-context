@@ -418,10 +418,12 @@ function deriveStatus(
   lastAssistantKind?: string,
   lastTool?: string,
   lastStatus?: string,
+  isSwarmMember = false,
 ): FleetAgentStatus {
   if (killed) return 'killed';
   if (runState === 'RUN_STATE_RUNNING') return 'running';
   if (hasError) return 'failed';
+  if (isSwarmMember) return 'waiting';
   if (lastType === 'PLANNER_RESPONSE' && lastAssistantKind !== 'tool') return 'done';
   if (lastType === 'GENERIC' && lastTool === 'send_message' && lastStatus === 'DONE') return 'done';
   return 'idle';
@@ -612,11 +614,13 @@ export async function buildFleetSnapshot(
     appDataById.set(id, found);
     return found;
   };
-  let scanned = 0;
-  while (queue.length > 0 && scanned < 48) {
+  let scannedChildren = 0;
+  const MAX_FLEET_SCAN = 256;
+  while (queue.length > 0) {
     const id = queue.shift()!;
     if (visitedSnaps.has(id)) continue;
-    scanned++;
+    if (id !== rootId && scannedChildren >= MAX_FLEET_SCAN) break;
+    if (id !== rootId) scannedChildren++;
     const appData = getAppData(id);
     const snap = appData ? analyzeConversation(appData, id, { includeLocalConfig: false }) : null;
     visitedSnaps.set(id, snap);
@@ -709,6 +713,7 @@ export async function buildFleetSnapshot(
         lastNode?.assistantKind,
         lastNode?.tool,
         lastNode?.status,
+        swarmMemberIds.has(id),
       ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),
@@ -944,9 +949,11 @@ export async function buildFleetSnapshot(
             ? 'in_progress'
             : rawState === 'done'
               ? 'done'
-              : rawState === 'failed' || rawState === 'blocked'
-                ? 'failed'
-                : 'pending';
+              : rawState === 'blocked'
+                ? 'blocked'
+                : rawState === 'failed'
+                  ? 'failed'
+                  : 'pending';
         const rawId =
           typeof rawWs.id === 'string' && rawWs.id.trim()
             ? rawWs.id.trim()

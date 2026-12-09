@@ -216,9 +216,14 @@ export function TimelineTab(props: {
   }, [snap.requests]);
 
   const focusedReq = useMemo(
-    () => (pinnedSeq !== null ? snap.requests.find((r) => r.seq === pinnedSeq) || null : null),
-    [snap.requests, pinnedSeq],
+    () => (pinnedSeq !== null ? filteredRequests.find((r) => r.seq === pinnedSeq) || null : null),
+    [filteredRequests, pinnedSeq],
   );
+  useEffect(() => {
+    if (pinnedSeq !== null && !filteredRequests.some((r) => r.seq === pinnedSeq)) {
+      setPinnedSeq(null);
+    }
+  }, [filteredRequests, pinnedSeq]);
   const focusedEffDelta = useMemo(() => {
     if (!focusedReq) return 0;
     const prevTot = prevTotalBySeq.get(focusedReq.seq);

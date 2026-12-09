@@ -44,6 +44,7 @@ import {
   resolveProjectDisplay,
   resolveTranscriptPath,
 } from './transcript.ts';
+import { collectWorkspaceDirs } from './workspaceConfig.ts';
 import { peekConversationSubagentInfo } from './transcriptIO.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -115,7 +116,7 @@ async function buildRecentList(
   await ensureConversationList(forceRefresh);
   const topReady = isTopLevelListLoaded();
 
-  const discovered = listRecentConversations(appDataDirs, 120);
+  const discovered = listRecentConversations(appDataDirs, 0);
   const filtered: Array<{
     id: string;
     appData: string;
@@ -285,10 +286,10 @@ app.api(
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ''}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
     const cfgTag = cfgRef
-      ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(',')}`
+      ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}:${r.estTokens}`).join(',')}`
       : '';
     const subTag = subagentUsage
-      ? `${subagentUsage.count}:${subagentUsage.billedTokens}:${subagentUsage.inputTokens}:${subagentUsage.cacheReadTokens}:${subagentUsage.outputTokens}:${subagentUsage.items.map((it) => `${it.id}:${it.billedTokens}:${it.inputTokens}:${it.cacheReadTokens}:${it.outputTokens}:${it.shortModel}:${it.label}:${it.deleted ? 1 : 0}`).join(',')}`
+      ? `${subagentUsage.count}:${subagentUsage.truncated ? 1 : 0}:${subagentUsage.billedTokens}:${subagentUsage.inputTokens}:${subagentUsage.cacheReadTokens}:${subagentUsage.outputTokens}:${subagentUsage.items.map((it) => `${it.id}:${it.billedTokens}:${it.inputTokens}:${it.cacheReadTokens}:${it.outputTokens}:${it.shortModel}:${it.label}:${it.deleted ? 1 : 0}`).join(',')}`
       : '';
     const rawEtag = `${snap.etag}|${title}|${running ? '1' : '0'}|${hasFleet ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}|${subTag}`;
     const etag = createHash('sha256').update(rawEtag).digest('hex').slice(0, 32);
@@ -352,15 +353,17 @@ app.api(
     if (!rulePath) return jsonError(400, 'Missing rule path');
     const conv = String(data.conversationId || app.config.conversationId || '').trim();
     let workspaceRoots: string[] = [];
+    let activeWorkspaceDirs: string[] = [];
     if (conv && ID_RE.test(conv)) {
       const appDataDirs = findAppDataDirs();
       const appData = locateConversationAppData(appDataDirs, conv);
       if (appData) {
         const snap = analyzeConversation(appData, conv);
         workspaceRoots = snap?.localConfigRef?.workspaceRoots || [];
+        if (snap) activeWorkspaceDirs = collectWorkspaceDirs(snap.fileOps, snap.commands);
       }
     }
-    const detail = loadRuleDetail(rulePath, workspaceRoots);
+    const detail = loadRuleDetail(rulePath, workspaceRoots, activeWorkspaceDirs);
     if (!detail) return jsonError(404, 'Rule file not found or not allowed');
     return detail;
   },

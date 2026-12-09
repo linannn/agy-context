@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionSnapshot } from '../../shared/types.ts';
-import { assembleAt } from '../../shared/assemble.ts';
+import {
+  assembleAt,
+  hotspotToolGroupOf,
+  nodeEffectiveTokens,
+  type InspectorExactFilter,
+} from '../../shared/assemble.ts';
 import { CATS } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
 import { mapOf, squarify } from '../../shared/treemap.ts';
@@ -13,7 +18,7 @@ function isPathLikeLabel(text: string): boolean {
 export function HotspotsTab(props: {
   snap: SessionSnapshot;
   onJumpStep: (stepIndex: number) => void;
-  onFilterTool: (toolName: string) => void;
+  onFilterTool: (filter: InspectorExactFilter) => void;
 }) {
   const { snap, onJumpStep, onFilterTool } = props;
   const [viewMode, setViewMode] = useState<'list' | 'treemap'>('list');
@@ -45,14 +50,25 @@ export function HotspotsTab(props: {
     );
     const groupMap = new Map<
       string,
-      { name: string; count: number; errors: number; tokens: number; estTokens: number; effTokens: number; allEstimated: boolean }
+      {
+        name: string;
+        filter: InspectorExactFilter;
+        count: number;
+        errors: number;
+        tokens: number;
+        estTokens: number;
+        effTokens: number;
+        allEstimated: boolean;
+      }
     >();
     let totalTok = 0;
 
     for (const n of activeToolNodes) {
-      const name = n.skill ? `skill:${n.skill}` : n.tool || n.label || 'Tool';
+      const filter = hotspotToolGroupOf(n);
+      const name = filter.kind === 'skill' ? `skill:${filter.name}` : filter.name;
       const cur = groupMap.get(name) || {
         name,
+        filter,
         count: 0,
         errors: 0,
         tokens: 0,
@@ -60,13 +76,13 @@ export function HotspotsTab(props: {
         effTokens: 0,
         allEstimated: true,
       };
-      const eff = n.tokens > 0 ? n.tokens : n.estTokens;
+      const eff = nodeEffectiveTokens(n);
       cur.count += 1;
       if (n.hasError) cur.errors += 1;
       cur.tokens += n.tokens;
       cur.estTokens += n.estTokens;
       cur.effTokens += eff;
-      if (n.tokens > 0) cur.allEstimated = false;
+      if (!n.pending) cur.allEstimated = false;
       totalTok += eff;
       groupMap.set(name, cur);
     }
@@ -76,7 +92,7 @@ export function HotspotsTab(props: {
     );
 
     const tops = [...activeToolNodes]
-      .sort((a, b) => (b.tokens || b.estTokens) - (a.tokens || a.estTokens) || b.seq - a.seq)
+      .sort((a, b) => nodeEffectiveTokens(b) - nodeEffectiveTokens(a) || b.seq - a.seq)
       .slice(0, 30);
 
     return { toolGroups: groups, totalToolTokens: Math.max(1, totalTok), topCalls: tops };
@@ -281,7 +297,15 @@ export function HotspotsTab(props: {
                               onBlur={() => setHoverLeaf(null)}
                               onClick={() => {
                                 if (seqNum !== null) onJumpStep(seqNum);
-                                else if (leaf.query) onFilterTool(leaf.query);
+                                else if (leaf.query) {
+                                  const kind: InspectorExactFilter['kind'] =
+                                    catItem.cat === 'skill'
+                                      ? 'skill'
+                                      : catItem.cat === 'inject'
+                                        ? 'inject'
+                                        : 'tool';
+                                  onFilterTool({ kind, name: leaf.query });
+                                }
                               }}
                             >
                               {leafContent}
@@ -330,7 +354,7 @@ export function HotspotsTab(props: {
                         key={g.name}
                         type="button"
                         className="ci-hs-group-row"
-                        onClick={() => onFilterTool(g.name.replace(/^skill:/, ''))}
+                        onClick={() => onFilterTool(g.filter)}
                       >
                         <div className="ci-hs-group-head">
                           <span className="mono">
@@ -407,10 +431,10 @@ export function HotspotsTab(props: {
                         Step #{n.seq} · {n.preview || '—'}
                       </span>
                     </div>
-                    <div className="ci-hs-nums" title={`${fmtNum(n.tokens || n.estTokens)} tokens`}>
+                    <div className="ci-hs-nums" title={`${fmtNum(nodeEffectiveTokens(n))} tokens`}>
                       <div>
                         <strong>
-                          {n.pending ? `~${fmtCompact(n.estTokens)} (待发)` : fmtCompact(n.tokens || n.estTokens)}
+                          {n.pending ? `~${fmtCompact(n.estTokens)} (待发)` : fmtCompact(n.tokens)}
                         </strong>
                       </div>
                       <div className="ci-card-sub">{fmtCompact(n.chars)} chars</div>
@@ -463,7 +487,9 @@ export function HotspotsTab(props: {
                           ? ' · 已终止'
                           : cmd.status === 'failed'
                             ? ` · 退出码 ${cmd.exitCode ?? '?'}`
-                            : ''}
+                            : cmd.status === 'unknown'
+                              ? ' · 状态未知'
+                              : ''}
                         {cmd.durationMs > 0 ? ` · ${fmtDuration(cmd.durationMs)}` : ''}
                       </span>
                     </div>

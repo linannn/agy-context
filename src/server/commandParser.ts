@@ -239,6 +239,126 @@ function unwrapMcpFastArgs(
   return { effTool: toolName, effArgs: args };
 }
 
+interface ParsedFastCheckOutcome {
+  name: string;
+  status: CommandStatus;
+  exitCode?: number;
+  durationMs?: number;
+  hasStderr: boolean;
+}
+
+function parseFastFailBadge(badge: string): { status: CommandStatus; exitCode?: number } {
+  const upper = badge.trim().toUpperCase();
+  if (upper === 'PASS') return { status: 'completed', exitCode: 0 };
+  if (upper === 'TIMEOUT') return { status: 'killed', exitCode: undefined };
+  if (upper === 'ERROR') return { status: 'failed', exitCode: undefined };
+  if (upper.startsWith('FAIL')) {
+    const exitM = /\bexit\s+(-?\d+)\b/i.exec(badge);
+    if (exitM) {
+      const code = Number.parseInt(exitM[1], 10);
+      return { status: 'failed', exitCode: Number.isFinite(code) ? code : undefined };
+    }
+    if (/\bsignal\b/i.test(badge) || /\bSIG[A-Z0-9]+\b/.test(badge)) {
+      return { status: 'killed', exitCode: undefined };
+    }
+    return { status: 'failed', exitCode: undefined };
+  }
+  return { status: 'unknown', exitCode: undefined };
+}
+
+function parseFastRunChecksOutput(output: string): {
+  byName: Map<string, ParsedFastCheckOutcome[]>;
+  ordered: ParsedFastCheckOutcome[];
+  allPassedSummary: boolean;
+} {
+  const byName = new Map<string, ParsedFastCheckOutcome[]>();
+  const ordered: ParsedFastCheckOutcome[] = [];
+  if (!output) return { byName, ordered, allPassedSummary: false };
+
+  const push = (entry: ParsedFastCheckOutcome): void => {
+    ordered.push(entry);
+    const list = byName.get(entry.name);
+    if (list) list.push(entry);
+    else byName.set(entry.name, [entry]);
+  };
+
+  let allPassedSummary = false;
+  let seenSummary = false;
+  for (const rawLine of output.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // Summary line (only honor the leading Checks: header before any check block, never spoofed stdout)
+    if (!seenSummary && ordered.length === 0 && line.startsWith('Checks:')) {
+      seenSummary = true;
+      const sumM = /^Checks:\s*(\d+)\/(\d+)\s+passed\b/i.exec(line);
+      if (sumM && sumM[1] === sumM[2] && !/\bfailed\b|\bnot run\b/i.test(line)) {
+        allPassedSummary = true;
+      }
+      continue;
+    }
+
+    // Compact PASS: "- [PASS 123ms] name (`cmd`): ...", shrunk "- [PASS 123ms] name: ...", or bare "- [PASS 123ms] name"
+    const compactPass = /^- \[PASS\s+(\d+)ms\]\s+(.+?)(?:\s+\(`|:\s|$)/.exec(line);
+    if (compactPass) {
+      const name = compactPass[2].trim();
+      const dur = Number.parseInt(compactPass[1], 10);
+      push({
+        name,
+        status: 'completed',
+        exitCode: 0,
+        durationMs: Number.isFinite(dur) ? dur : undefined,
+        hasStderr: false,
+      });
+      continue;
+    }
+
+    // Compact FAIL/TIMEOUT/ERROR: "## [FAIL (exit 7) 123ms] name" or "## [TIMEOUT 5000ms] name"
+    const compactFail = /^## \[(FAIL(?:\s*\([^)]*\))?|TIMEOUT|ERROR)\s+(\d+)ms\]\s+(.+)$/.exec(line);
+    if (compactFail) {
+      const parsed = parseFastFailBadge(compactFail[1]);
+      const dur = Number.parseInt(compactFail[2], 10);
+      push({
+        name: compactFail[3].trim(),
+        status: parsed.status,
+        exitCode: parsed.exitCode,
+        durationMs: Number.isFinite(dur) ? dur : undefined,
+        hasStderr: parsed.status === 'failed' || parsed.status === 'killed',
+      });
+      continue;
+    }
+
+    // Full mode: "## [PASS] name (123ms)" or "## [FAIL (exit 7)] name (123ms)"
+    const fullHeader = /^## \[(PASS|FAIL(?:\s*\([^)]*\))?|TIMEOUT|ERROR)\]\s+(.+?)\s+\((\d+)ms\)$/.exec(line);
+    if (fullHeader) {
+      const parsed = parseFastFailBadge(fullHeader[1]);
+      const dur = Number.parseInt(fullHeader[3], 10);
+      push({
+        name: fullHeader[2].trim(),
+        status: parsed.status,
+        exitCode: parsed.exitCode,
+        durationMs: Number.isFinite(dur) ? dur : undefined,
+        hasStderr: parsed.status === 'failed' || parsed.status === 'killed',
+      });
+      continue;
+    }
+
+    // Not run: "## [NOT RUN] name"
+    const notRun = /^## \[NOT RUN\]\s+(.+)$/.exec(line);
+    if (notRun) {
+      push({
+        name: notRun[1].trim(),
+        status: 'unknown',
+        exitCode: undefined,
+        durationMs: 0,
+        hasStderr: false,
+      });
+    }
+  }
+
+  return { byName, ordered, allPassedSummary };
+}
+
 export function extractCommandRecords(input: {
   seq: number;
   turn: number;
@@ -327,11 +447,64 @@ export function extractCommandRecords(input: {
     const validCount = Math.max(1, list.filter((it) => typeof it?.command === 'string' && it.command.trim()).length);
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
+    const outerErr = status === 'ERROR' || Boolean(error);
+    const parsedBatch = parseFastRunChecksOutput(output);
+    const consumed = new Set<ParsedFastCheckOutcome>();
+    const takeOutcome = (expectedName: string): ParsedFastCheckOutcome | undefined => {
+      const bucket = parsedBatch.byName.get(expectedName);
+      if (bucket) {
+        while (bucket.length > 0) {
+          const cand = bucket.shift()!;
+          if (!consumed.has(cand)) {
+            consumed.add(cand);
+            return cand;
+          }
+        }
+      }
+      // Fallback for truncated long header names ending with "..."
+      for (const cand of parsedBatch.ordered) {
+        if (consumed.has(cand)) continue;
+        if (cand.name.length > 3 && cand.name.endsWith('...') && expectedName.startsWith(cand.name.slice(0, -3))) {
+          consumed.add(cand);
+          return cand;
+        }
+      }
+      return undefined;
+    };
+
     const out: CommandRecord[] = [];
-    for (const item of list) {
+    for (let idx = 0; idx < list.length; idx++) {
+      const item = list[idx];
       const cmd = typeof item?.command === 'string' ? item.command.trim() : '';
       if (!cmd) continue;
-      const isErr = status === 'ERROR' || Boolean(error);
+      const explicitName = typeof item.name === 'string' ? item.name.trim() : '';
+      const expectedName = explicitName || `check-${idx + 1}`;
+      const matched = takeOutcome(expectedName);
+      let cmdStatus: CommandStatus;
+      let cmdExitCode: number | undefined;
+      let cmdDur: number;
+      let cmdHasStderr: boolean;
+      if (matched) {
+        cmdStatus = matched.status;
+        cmdExitCode = matched.exitCode;
+        cmdDur = matched.durationMs !== undefined ? matched.durationMs : perDur;
+        cmdHasStderr = matched.hasStderr;
+      } else if (outerErr) {
+        cmdStatus = 'failed';
+        cmdExitCode = undefined;
+        cmdDur = perDur;
+        cmdHasStderr = true;
+      } else if (parsedBatch.allPassedSummary) {
+        cmdStatus = 'completed';
+        cmdExitCode = 0;
+        cmdDur = perDur;
+        cmdHasStderr = false;
+      } else {
+        cmdStatus = 'unknown';
+        cmdExitCode = undefined;
+        cmdDur = perDur;
+        cmdHasStderr = false;
+      }
       out.push({
         seq,
         turn,
@@ -341,18 +514,18 @@ export function extractCommandRecords(input: {
         cmd,
         firstLine: firstLineOf(cmd),
         program: extractProgram(cmd),
-        summary: typeof item.name === 'string' ? item.name : undefined,
+        summary: explicitName || undefined,
         cwd: typeof item.cwd === 'string' ? item.cwd : typeof effArgs.cwd === 'string' ? effArgs.cwd : undefined,
-        status: isErr ? 'failed' : 'completed',
-        exitCode: isErr ? 1 : 0,
-        durationMs: perDur,
+        status: cmdStatus,
+        exitCode: cmdExitCode,
+        durationMs: cmdDur,
         background: false,
         bypassSandbox: false,
         lineCount: lineCountOf(cmd),
         tokens: perTok,
         chars: Math.round(chars / validCount),
         truncated: /\[\s*truncated|output truncated|truncated at \d+/i.test(output),
-        hasStderr: isErr,
+        hasStderr: cmdHasStderr,
         inActiveWindow,
       });
     }

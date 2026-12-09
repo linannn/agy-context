@@ -15,9 +15,10 @@ import { type TipSpec, useTip } from './Tooltip.tsx';
 const MAX_VISIBLE_FINISHED_SUBS = 2; // Default visible cap for non-running subagents
 const MIN_FOLD_GROUP = 2; // Collapse into a summary node only when >= 2 agents fold
 
-const TASK_STATUS_LABEL: Record<'in_progress' | 'pending' | 'done' | 'failed', string> = {
+const TASK_STATUS_LABEL: Record<'in_progress' | 'pending' | 'blocked' | 'done' | 'failed', string> = {
   in_progress: '进行中',
   pending: '等待中',
+  blocked: '已阻塞',
   done: '已完成',
   failed: '失败',
 };
@@ -130,7 +131,7 @@ export function FleetView(props: {
       const protectedIds = new Set<string>();
       const nonRunningSubs: FleetAgent[] = [];
       for (const a of agents) {
-        if (a.isRoot || a.isSelf || a.status === 'running' || a.id === protectSelectedId) {
+        if (a.isRoot || a.isSelf || a.status === 'running' || a.status === 'waiting' || a.id === protectSelectedId) {
           protectedIds.add(a.id);
         } else {
           nonRunningSubs.push(a);

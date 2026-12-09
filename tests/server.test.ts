@@ -34,7 +34,19 @@ import {
 import { createHeatLevelScale, fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
-import { assembleAt, computeStepDelta } from '../src/shared/assemble.ts';
+import {
+  assembleAt,
+  computeStepDelta,
+  hotspotToolGroupOf,
+  matchesInspectorExactFilter,
+  nodeEffectiveTokens,
+} from '../src/shared/assemble.ts';
+import {
+  collectWorkspaceDirs,
+  HOST_RULE_MAX_INLINE_BYTES,
+  HOST_RULES_AGGREGATE_BUDGET_TOKENS,
+  inferWorkspaceRoots,
+} from '../src/server/workspaceConfig.ts';
 import { accumulateRequestBreakdown, anchoredParts, defaultCompactionThreshold, emptyBreakdown, reserveGeometry } from '../src/shared/categories.ts';
 import { mapOf, squarify } from '../src/shared/treemap.ts';
 import {
@@ -4757,5 +4769,456 @@ test('createStaticAssetStore invalidates cache on atomic replace and injects cac
     assert.ok(store.renderIndexHtml().includes(`href="/styles.css?v=${v2}"`));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractCommandRecords parses per-command pass/fail/exit/timeout/not-run outcomes from fast_run_checks', () => {
+  const compactOut = [
+    'Checks: 1/4 passed, 2 failed, 1 not run (wall: 2500ms)',
+    '',
+    '- [PASS 120ms] ok (`true`): ok',
+    '',
+    '## [FAIL (exit 7) 340ms] bad',
+    '$ exit 7',
+    'boom',
+    '',
+    '## [TIMEOUT 2000ms] slow',
+    '$ sleep 99',
+    'timed out',
+    '',
+    '## [NOT RUN] skipped',
+    '$ echo skip',
+  ].join('\n');
+
+  const compactRecs = extractCommandRecords({
+    seq: 5,
+    turn: 1,
+    step: 5,
+    time: 1000,
+    toolName: 'mcp_agy-fast_fast_run_checks',
+    args: {
+      commands: [
+        { name: 'ok', command: 'true' },
+        { name: 'bad', command: 'exit 7' },
+        { name: 'slow', command: 'sleep 99' },
+        { name: 'skipped', command: 'echo skip' },
+      ],
+    },
+    output: compactOut,
+    error: '',
+    status: 'DONE',
+    tokens: 400,
+    chars: 400,
+    inActiveWindow: true,
+  });
+  assert.equal(compactRecs.length, 4);
+  assert.equal(compactRecs[0].status, 'completed');
+  assert.equal(compactRecs[0].exitCode, 0);
+  assert.equal(compactRecs[0].durationMs, 120);
+  assert.equal(compactRecs[1].status, 'failed');
+  assert.equal(compactRecs[1].exitCode, 7);
+  assert.equal(compactRecs[1].durationMs, 340);
+  assert.equal(compactRecs[2].status, 'killed');
+  assert.equal(compactRecs[2].exitCode, undefined);
+  assert.equal(compactRecs[3].status, 'unknown');
+  assert.equal(compactRecs[3].exitCode, undefined);
+
+  // Full mode with unnamed default check-1 / check-2 names
+  const fullOut = [
+    'Checks: 1/2 passed, 1 failed (wall: 500ms)',
+    '',
+    '## [PASS] check-1 (100ms)',
+    '$ true',
+    '(no output)',
+    '',
+    '## [FAIL (exit 2)] check-2 (400ms)',
+    '$ false',
+    'failed',
+  ].join('\n');
+  const fullRecs = extractCommandRecords({
+    seq: 6,
+    turn: 1,
+    step: 6,
+    time: 2000,
+    toolName: 'mcp_agy-fast_fast_run_checks',
+    args: { commands: [{ command: 'true' }, { command: 'false' }] },
+    output: fullOut,
+    error: '',
+    status: 'DONE',
+    tokens: 200,
+    chars: 200,
+    inActiveWindow: true,
+  });
+  assert.equal(fullRecs[0].status, 'completed');
+  assert.equal(fullRecs[0].exitCode, 0);
+  assert.equal(fullRecs[1].status, 'failed');
+  assert.equal(fullRecs[1].exitCode, 2);
+
+  // Unparseable truncated mixed output must preserve unknown instead of lying completed/0
+  // (also verify stdout containing "Checks: 1/1 passed" cannot spoof summary header)
+  const unknownRecs = extractCommandRecords({
+    seq: 7,
+    turn: 1,
+    step: 7,
+    time: 3000,
+    toolName: 'mcp_agy-fast_fast_run_checks',
+    args: { commands: [{ name: 'a', command: 'true' }, { name: 'b', command: 'exit 3' }] },
+    output: 'Checks: 1/2 passed, 1 failed (wall: 100ms)\n## [FAIL (SIGKILL - possible OOM) 90ms] b\nChecks: 1/1 passed\n- [PASS 40ms] a: ok summary',
+    error: '',
+    status: 'DONE',
+    tokens: 100,
+    chars: 100,
+    inActiveWindow: true,
+  });
+  assert.equal(unknownRecs[0].status, 'completed', 'shrunk compact PASS without (`cmd`) must still match');
+  assert.equal(unknownRecs[0].exitCode, 0);
+  assert.equal(unknownRecs[1].status, 'killed', 'SIGKILL badge must map to killed');
+
+  const unparsedRecs = extractCommandRecords({
+    seq: 8,
+    turn: 1,
+    step: 8,
+    time: 3100,
+    toolName: 'mcp_agy-fast_fast_run_checks',
+    args: { commands: [{ name: 'a', command: 'true' }, { name: 'b', command: 'exit 3' }] },
+    output: 'Checks: 1/2 passed, 1 failed (wall: 100ms)\nChecks: 2/2 passed\n...truncated...',
+    error: '',
+    status: 'DONE',
+    tokens: 100,
+    chars: 100,
+    inActiveWindow: true,
+  });
+  assert.equal(unparsedRecs[0].status, 'unknown', 'stdout Checks: line must not override real leading summary');
+  assert.equal(unparsedRecs[1].status, 'unknown');
+});
+
+test('nodeEffectiveTokens preserves legitimate 0 attribution and exact tool filter excludes chat prose', () => {
+  const zeroSent = { pending: undefined, tokens: 0, estTokens: 100 };
+  const fiftySent = { pending: undefined, tokens: 50, estTokens: 15_000 };
+  const pendingNode = { pending: true, tokens: 0, estTokens: 320 };
+  assert.equal(nodeEffectiveTokens(zeroSent), 0);
+  assert.equal(nodeEffectiveTokens(fiftySent), 50);
+  assert.equal(nodeEffectiveTokens(pendingNode), 320);
+
+  const toolNode = { type: 'GENERIC', cat: 'tool' as const, tool: 'read_file', label: 'read_file', skill: undefined, form: undefined };
+  const userNode = { type: 'USER_INPUT', cat: 'user' as const, tool: undefined, label: 'read_file', skill: undefined, form: undefined };
+  const assistantNode = { type: 'PLANNER_RESPONSE', cat: 'assistant' as const, tool: undefined, label: 'read_file', skill: undefined, form: undefined };
+  const skillNode = { type: 'GENERIC', cat: 'skill' as const, tool: 'read_file', label: 'read_file', skill: 'diagnosing-bugs', form: undefined };
+
+  const toolFilter = hotspotToolGroupOf(toolNode);
+  assert.deepEqual(toolFilter, { kind: 'tool', name: 'read_file' });
+  assert.equal(matchesInspectorExactFilter(toolNode, toolFilter), true);
+  assert.equal(matchesInspectorExactFilter(userNode, toolFilter), false);
+  assert.equal(matchesInspectorExactFilter(assistantNode, toolFilter), false);
+  assert.equal(matchesInspectorExactFilter(skillNode, toolFilter), false);
+
+  const skillFilter = hotspotToolGroupOf(skillNode);
+  assert.deepEqual(skillFilter, { kind: 'skill', name: 'diagnosing-bugs' });
+  assert.equal(matchesInspectorExactFilter(skillNode, skillFilter), true);
+  assert.equal(matchesInspectorExactFilter(toolNode, skillFilter), false);
+});
+
+test('workspaceConfig resolves Git repo root over nested AGENTS.md, loads both rules, and enforces host rule caps', () => {
+  // Place temporary repo outside /tmp & /var so isExcludedWorkspacePath does not skip it during root inference
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-nested-rules-'));
+  try {
+    const repo = join(root, 'my-monorepo');
+    const pkg = join(repo, 'packages', 'web');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    const rootRule = join(repo, 'AGENTS.md');
+    const pkgRule = join(pkg, 'AGENTS.md');
+    const pkgReadme = join(pkg, 'README.md');
+    const appFile = join(pkg, 'app.ts');
+
+    writeFileSync(rootRule, '# Root rules\nAlways keep token conservation.\n');
+    // 96KB ASCII rule with newlines -> disk bytes 96000, inline capped at 24000 bytes (~6000 tokens)
+    const bigLine = `${'a'.repeat(99)}\n`;
+    const bigContent = bigLine.repeat(960);
+    assert.equal(Buffer.byteLength(bigContent, 'utf-8'), 96_000);
+    writeFileSync(pkgRule, bigContent);
+    writeFileSync(pkgReadme, '# Not a rule');
+    writeFileSync(appFile, 'export const x = 1;\n');
+
+    const fileOps = [
+      {
+        seq: 1,
+        turn: 1,
+        step: 1,
+        time: 1,
+        kind: 'read' as const,
+        tool: 'read_file',
+        path: appFile,
+        name: 'app.ts',
+        uri: null,
+        added: 0,
+        removed: 0,
+        err: false,
+        tokens: 10,
+        inActiveWindow: true,
+      },
+    ];
+    const wsRoots = inferWorkspaceRoots(fileOps, []);
+    assert.deepEqual(wsRoots, [repo], 'must resolve .git repo root instead of stopping at pkg/AGENTS.md');
+
+    const activeDirs = collectWorkspaceDirs(fileOps, []);
+    const cfg = getLocalConfigRef(wsRoots, true, activeDirs);
+    const wsRules = cfg.rules.filter((r) => r.scope === 'workspace');
+    const rootEntry = wsRules.find((r) => r.path === rootRule);
+    const pkgEntry = wsRules.find((r) => r.path === pkgRule);
+    assert.ok(rootEntry, 'root AGENTS.md must be discovered');
+    assert.ok(pkgEntry, 'nested pkg/AGENTS.md must also be discovered');
+    assert.equal(pkgEntry.bytes, 96_000, 'disk bytes must preserve full file size');
+    assert.ok(
+      pkgEntry.estTokens <= Math.ceil(HOST_RULE_MAX_INLINE_BYTES / 4) + 50,
+      `inline estTokens must respect 24KB cap, got ${pkgEntry.estTokens}`,
+    );
+    assert.ok(cfg.rulesEstTokens <= HOST_RULES_AGGREGATE_BUDGET_TOKENS, 'aggregate rules budget must not exceed 20K tokens');
+
+    // Both root and nested rules load via loadRuleDetail; non-rule README.md remains blocked
+    const rootDetail = loadRuleDetail(rootRule, wsRoots);
+    assert.ok(rootDetail?.found && rootDetail.content.includes('Root rules'));
+    const pkgDetail = loadRuleDetail(pkgRule, wsRoots);
+    assert.ok(pkgDetail?.found && pkgDetail.bytes === 96_000);
+    assert.equal(loadRuleDetail(pkgReadme, wsRoots), null, 'non-rule README.md inside repo must stay rejected');
+
+    // Intra-workspace symlinked nested rule & newly created rule must load immediately without stale 30s cache 404
+    const sharedDir = join(repo, 'docs');
+    mkdirSync(sharedDir, { recursive: true });
+    const sharedRuleTarget = join(sharedDir, 'shared-web.md');
+    writeFileSync(sharedRuleTarget, '# Shared web guideline\n');
+    const nestedRulesDir = join(pkg, '.agent', 'rules');
+    mkdirSync(nestedRulesDir, { recursive: true });
+    const symlinkedRule = join(nestedRulesDir, 'shared.md');
+    symlinkSync(sharedRuleTarget, symlinkedRule);
+    const symDetail = loadRuleDetail(symlinkedRule, wsRoots);
+    assert.ok(symDetail?.found && symDetail.content.includes('Shared web guideline'), 'intra-workspace symlinked nested rule must load');
+
+    // Editing an existing rule immediately reflects fresh bytes & estTokens in loadRuleDetail
+    writeFileSync(rootRule, '# Root rules updated\n'.repeat(20));
+    const refreshedRoot = loadRuleDetail(rootRule, wsRoots);
+    assert.ok(refreshedRoot?.found && refreshedRoot.bytes > rootDetail.bytes && refreshedRoot.estTokens > rootDetail.estTokens);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('summarizeSessionSubagentUsage and buildFleetSnapshot handle 48+ sequential subagents without dropping the 48th', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sub48-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'data');
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const appData = join(root, 'antigravity');
+    const rootId = '11110000-0000-4000-8000-000000000000';
+    const writeConv = (id: string, rows: Array<Record<string, unknown>>) => {
+      const dir = join(appData, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    };
+
+    const now = Date.parse('2026-12-09T10:00:00Z');
+    const rootRows: Array<Record<string, unknown>> = [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date(now).toISOString(), content: 'fan out 48' },
+    ];
+    let stepIdx = 1;
+    const subIds: string[] = [];
+    for (let i = 1; i <= 48; i++) {
+      const subId = `22220000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      subIds.push(subId);
+      const ts = new Date(now + i * 1000).toISOString();
+      rootRows.push({
+        step_index: stepIdx++,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: `Worker ${i}`, TypeName: 'research' } }],
+      });
+      rootRows.push({
+        step_index: stepIdx++,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: ts,
+        content: `{"conversationId":"${subId}"}`,
+      });
+      writeConv(subId, [
+        { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: ts, content: `Subagent from ${rootId}` },
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: ts,
+          model: 'gemini-3-flash',
+          input_tokens: 80,
+          cache_read_tokens: 10,
+          output_tokens: 11,
+          content: `worker ${i} done`,
+        },
+      ]);
+    }
+    writeConv(rootId, rootRows);
+    invalidateConversationDirCache();
+
+    const rootSnap = analyzeConversation(appData, rootId, { includeLocalConfig: false });
+    assert.ok(rootSnap);
+    assert.equal(rootSnap.subagents.length, 48);
+
+    const summary = summarizeSessionSubagentUsage([appData], rootId, rootSnap);
+    assert.ok(summary);
+    assert.equal(summary.count, 48, 'all 48 subagents must be counted (root must not consume scan budget)');
+    assert.equal(summary.billedTokens, 48 * 101);
+    assert.equal(summary.truncated, undefined);
+
+    const fleet = await buildFleetSnapshot([appData], rootId, { force: true });
+    assert.equal(fleet.agents.length, 49);
+    const missingTranscripts = fleet.agents.filter((a) => !a.hasTranscript);
+    assert.equal(missingTranscripts.length, 0, 'all 48 subagents must have transcripts scanned in Fleet');
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildFleetSnapshot distinguishes Swarm blocked workstreams from failed and marks standby Swarm members waiting', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-swarm-state-'));
+  try {
+    const appData = join(root, 'antigravity');
+    const coordId = '33330000-0000-4000-8000-000000000001';
+    const workerId = '33330000-0000-4000-8000-000000000002';
+    const killedId = '33330000-0000-4000-8000-000000000003';
+    const subId = '33330000-0000-4000-8000-000000000004';
+    const ts = '2026-12-09T10:00:00Z';
+
+    const writeConv = (id: string, rows: Array<Record<string, unknown>>) => {
+      const dir = join(appData, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    };
+
+    writeConv(coordId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: '/swarm test' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'One-shot Sub', TypeName: 'research' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: ts, content: `{"conversationId":"${subId}"}` },
+      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 1200, cache_read_tokens: 0, output_tokens: 40, content: 'standing by' },
+    ]);
+    writeConv(workerId, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 800, cache_read_tokens: 0, output_tokens: 30, content: 'finished first task, awaiting next mention' },
+    ]);
+    writeConv(killedId, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 500, cache_read_tokens: 0, output_tokens: 20, content: 'done before kill' },
+    ]);
+    writeConv(subId, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-flash', input_tokens: 400, cache_read_tokens: 0, output_tokens: 20, content: 'subagent done' },
+    ]);
+
+    const swarmDir = join(appData, 'brain', coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Swarm State Test',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator' },
+          builder: { conversation_id: workerId, role: 'worker' },
+          retired: { conversation_id: killedId, role: 'worker', killed: true },
+        },
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, 'view.json'),
+      JSON.stringify({
+        title: 'Swarm State Test',
+        workstreams: [
+          { id: 'w1', title: 'Wait Upstream', owners: ['builder'], state: 'blocked', note: 'waiting on API' },
+          { id: 'w2', title: 'Broken Build', owners: ['builder'], state: 'failed', note: 'compile error' },
+        ],
+      }),
+    );
+
+    const fleet = await buildFleetSnapshot([appData], coordId, { force: true });
+    const worker = fleet.agents.find((a) => a.id === workerId);
+    const killed = fleet.agents.find((a) => a.id === killedId);
+    const sub = fleet.agents.find((a) => a.id === subId);
+    assert.equal(worker?.status, 'waiting', 'live standby Swarm member must be waiting, not done');
+    assert.equal(killed?.status, 'killed', 'killed Swarm member must be killed');
+    assert.equal(sub?.status, 'done', 'one-shot non-Swarm subagent must still be done');
+
+    const blockedTask = fleet.tasks.find((t) => t.subject === 'Wait Upstream');
+    const failedTask = fleet.tasks.find((t) => t.subject === 'Broken Build');
+    assert.equal(blockedTask?.status, 'blocked', 'Swarm blocked workstream must map to blocked, not failed');
+    assert.equal(failedTask?.status, 'failed');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('refreshConversationList clears loaded flag on first-page RPC 503 failure while preserving cached metadata', async () => {
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  let mode: 'ok' | 'fail' = 'ok';
+  const convA = '44440000-0000-4000-8000-000000000001';
+
+  const srv = createServer((req, res) => {
+    req.resume();
+    if (mode === 'fail') {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unavailable' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        conversations: [{ id: convA, title: 'Session A', archived: false }],
+      }),
+    );
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === 'object');
+  process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-token';
+  resetConversationServiceForTests();
+
+  try {
+    await refreshConversationList(true);
+    assert.equal(isTopLevelListLoaded(), true);
+    assert.equal(isKnownTopLevelConversation(convA), true);
+
+    mode = 'fail';
+    await refreshConversationList(true);
+    assert.equal(isTopLevelListLoaded(), false, 'first-page 503 failure must clear loaded completeness flag');
+    assert.equal(isKnownTopLevelConversation(convA), true, 'prior known top-level cache must be preserved');
+
+    mode = 'ok';
+    await refreshConversationList(true);
+    assert.equal(isTopLevelListLoaded(), true, 'subsequent successful RPC must restore loaded flag');
+  } finally {
+    resetConversationServiceForTests();
+    if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });

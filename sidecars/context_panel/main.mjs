@@ -256,6 +256,8 @@ function refreshConversationList(force = false) {
         listState.loaded = false;
       }
       for (const id of nextTopLevel) topLevelIds.add(id);
+    } else if (rpcFailed) {
+      listState.loaded = false;
     }
   })().finally(() => {
     listState.inFlight = null;
@@ -763,6 +765,99 @@ function unwrapMcpFastArgs(toolName, args) {
   }
   return { effTool: toolName, effArgs: args };
 }
+function parseFastFailBadge(badge) {
+  const upper = badge.trim().toUpperCase();
+  if (upper === "PASS") return { status: "completed", exitCode: 0 };
+  if (upper === "TIMEOUT") return { status: "killed", exitCode: void 0 };
+  if (upper === "ERROR") return { status: "failed", exitCode: void 0 };
+  if (upper.startsWith("FAIL")) {
+    const exitM = /\bexit\s+(-?\d+)\b/i.exec(badge);
+    if (exitM) {
+      const code = Number.parseInt(exitM[1], 10);
+      return { status: "failed", exitCode: Number.isFinite(code) ? code : void 0 };
+    }
+    if (/\bsignal\b/i.test(badge) || /\bSIG[A-Z0-9]+\b/.test(badge)) {
+      return { status: "killed", exitCode: void 0 };
+    }
+    return { status: "failed", exitCode: void 0 };
+  }
+  return { status: "unknown", exitCode: void 0 };
+}
+function parseFastRunChecksOutput(output) {
+  const byName = /* @__PURE__ */ new Map();
+  const ordered = [];
+  if (!output) return { byName, ordered, allPassedSummary: false };
+  const push = (entry) => {
+    ordered.push(entry);
+    const list = byName.get(entry.name);
+    if (list) list.push(entry);
+    else byName.set(entry.name, [entry]);
+  };
+  let allPassedSummary = false;
+  let seenSummary = false;
+  for (const rawLine of output.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (!seenSummary && ordered.length === 0 && line.startsWith("Checks:")) {
+      seenSummary = true;
+      const sumM = /^Checks:\s*(\d+)\/(\d+)\s+passed\b/i.exec(line);
+      if (sumM && sumM[1] === sumM[2] && !/\bfailed\b|\bnot run\b/i.test(line)) {
+        allPassedSummary = true;
+      }
+      continue;
+    }
+    const compactPass = /^- \[PASS\s+(\d+)ms\]\s+(.+?)(?:\s+\(`|:\s|$)/.exec(line);
+    if (compactPass) {
+      const name = compactPass[2].trim();
+      const dur = Number.parseInt(compactPass[1], 10);
+      push({
+        name,
+        status: "completed",
+        exitCode: 0,
+        durationMs: Number.isFinite(dur) ? dur : void 0,
+        hasStderr: false
+      });
+      continue;
+    }
+    const compactFail = /^## \[(FAIL(?:\s*\([^)]*\))?|TIMEOUT|ERROR)\s+(\d+)ms\]\s+(.+)$/.exec(line);
+    if (compactFail) {
+      const parsed = parseFastFailBadge(compactFail[1]);
+      const dur = Number.parseInt(compactFail[2], 10);
+      push({
+        name: compactFail[3].trim(),
+        status: parsed.status,
+        exitCode: parsed.exitCode,
+        durationMs: Number.isFinite(dur) ? dur : void 0,
+        hasStderr: parsed.status === "failed" || parsed.status === "killed"
+      });
+      continue;
+    }
+    const fullHeader = /^## \[(PASS|FAIL(?:\s*\([^)]*\))?|TIMEOUT|ERROR)\]\s+(.+?)\s+\((\d+)ms\)$/.exec(line);
+    if (fullHeader) {
+      const parsed = parseFastFailBadge(fullHeader[1]);
+      const dur = Number.parseInt(fullHeader[3], 10);
+      push({
+        name: fullHeader[2].trim(),
+        status: parsed.status,
+        exitCode: parsed.exitCode,
+        durationMs: Number.isFinite(dur) ? dur : void 0,
+        hasStderr: parsed.status === "failed" || parsed.status === "killed"
+      });
+      continue;
+    }
+    const notRun = /^## \[NOT RUN\]\s+(.+)$/.exec(line);
+    if (notRun) {
+      push({
+        name: notRun[1].trim(),
+        status: "unknown",
+        exitCode: void 0,
+        durationMs: 0,
+        hasStderr: false
+      });
+    }
+  }
+  return { byName, ordered, allPassedSummary };
+}
 function extractCommandRecords(input) {
   const {
     seq,
@@ -824,11 +919,62 @@ ${error}`) || /\bterminated\b/i.test(error));
     const validCount = Math.max(1, list.filter((it) => typeof it?.command === "string" && it.command.trim()).length);
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
+    const outerErr = status === "ERROR" || Boolean(error);
+    const parsedBatch = parseFastRunChecksOutput(output);
+    const consumed = /* @__PURE__ */ new Set();
+    const takeOutcome = (expectedName) => {
+      const bucket = parsedBatch.byName.get(expectedName);
+      if (bucket) {
+        while (bucket.length > 0) {
+          const cand = bucket.shift();
+          if (!consumed.has(cand)) {
+            consumed.add(cand);
+            return cand;
+          }
+        }
+      }
+      for (const cand of parsedBatch.ordered) {
+        if (consumed.has(cand)) continue;
+        if (cand.name.length > 3 && cand.name.endsWith("...") && expectedName.startsWith(cand.name.slice(0, -3))) {
+          consumed.add(cand);
+          return cand;
+        }
+      }
+      return void 0;
+    };
     const out = [];
-    for (const item of list) {
+    for (let idx = 0; idx < list.length; idx++) {
+      const item = list[idx];
       const cmd = typeof item?.command === "string" ? item.command.trim() : "";
       if (!cmd) continue;
-      const isErr = status === "ERROR" || Boolean(error);
+      const explicitName = typeof item.name === "string" ? item.name.trim() : "";
+      const expectedName = explicitName || `check-${idx + 1}`;
+      const matched = takeOutcome(expectedName);
+      let cmdStatus;
+      let cmdExitCode;
+      let cmdDur;
+      let cmdHasStderr;
+      if (matched) {
+        cmdStatus = matched.status;
+        cmdExitCode = matched.exitCode;
+        cmdDur = matched.durationMs !== void 0 ? matched.durationMs : perDur;
+        cmdHasStderr = matched.hasStderr;
+      } else if (outerErr) {
+        cmdStatus = "failed";
+        cmdExitCode = void 0;
+        cmdDur = perDur;
+        cmdHasStderr = true;
+      } else if (parsedBatch.allPassedSummary) {
+        cmdStatus = "completed";
+        cmdExitCode = 0;
+        cmdDur = perDur;
+        cmdHasStderr = false;
+      } else {
+        cmdStatus = "unknown";
+        cmdExitCode = void 0;
+        cmdDur = perDur;
+        cmdHasStderr = false;
+      }
       out.push({
         seq,
         turn,
@@ -838,18 +984,18 @@ ${error}`) || /\bterminated\b/i.test(error));
         cmd,
         firstLine: firstLineOf(cmd),
         program: extractProgram(cmd),
-        summary: typeof item.name === "string" ? item.name : void 0,
+        summary: explicitName || void 0,
         cwd: typeof item.cwd === "string" ? item.cwd : typeof effArgs.cwd === "string" ? effArgs.cwd : void 0,
-        status: isErr ? "failed" : "completed",
-        exitCode: isErr ? 1 : 0,
-        durationMs: perDur,
+        status: cmdStatus,
+        exitCode: cmdExitCode,
+        durationMs: cmdDur,
         background: false,
         bypassSandbox: false,
         lineCount: lineCountOf(cmd),
         tokens: perTok,
         chars: Math.round(chars / validCount),
         truncated: /\[\s*truncated|output truncated|truncated at \d+/i.test(output),
-        hasStderr: isErr,
+        hasStderr: cmdHasStderr,
         inActiveWindow
       });
     }
@@ -1627,11 +1773,14 @@ function listRecentConversations(appDataDirs, limit = 25) {
 // src/server/workspaceConfig.ts
 import { closeSync as closeSync2, existsSync as existsSync2, openSync as openSync2, readdirSync as readdirSync3, readFileSync as readFileSync2, readSync as readSync2, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename4, dirname as dirname2, isAbsolute as isAbsolute2, join as join5 } from "node:path";
+import { basename as basename4, dirname as dirname2, isAbsolute as isAbsolute2, join as join5, relative } from "node:path";
 import { pathToFileURL as pathToFileURL2 } from "node:url";
 var LOCAL_CONFIG_TTL_MS = 3e4;
+var HOST_RULE_MAX_INLINE_BYTES = 24e3;
+var HOST_RULES_AGGREGATE_BUDGET_TOKENS = 2e4;
 var PROJECT_REGISTRY_MAX = 500;
-var PROJECT_STRONG_MARKERS = [".git", ".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
+var REPO_ROOT_MARKERS = [".git"];
+var CONFIG_ROOT_MARKERS = [".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
 var PROJECT_WEAK_MARKERS = [
   "package.json",
   "pyproject.toml",
@@ -1766,7 +1915,8 @@ function resolveProjectDisplay(projectId, workspaceRoot, authoritative = false) 
 function inferWorkspaceRootsFromPaths(candidates) {
   const home = homedir3().replace(/\/+$/, "");
   const geminiDir = join5(home, ".gemini");
-  const strongScore = /* @__PURE__ */ new Map();
+  const repoScore = /* @__PURE__ */ new Map();
+  const configScore = /* @__PURE__ */ new Map();
   const weakScore = /* @__PURE__ */ new Map();
   const dirState = /* @__PURE__ */ new Map();
   const probeDir = (dir) => {
@@ -1781,9 +1931,13 @@ function inferWorkspaceRootsFromPaths(candidates) {
       dirState.set(dir, "missing");
       return "missing";
     }
-    if (PROJECT_STRONG_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
-      dirState.set(dir, "strong");
-      return "strong";
+    if (REPO_ROOT_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
+      dirState.set(dir, "repo");
+      return "repo";
+    }
+    if (CONFIG_ROOT_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
+      dirState.set(dir, "config");
+      return "config";
     }
     if (PROJECT_WEAK_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
       dirState.set(dir, "weak");
@@ -1796,15 +1950,19 @@ function inferWorkspaceRootsFromPaths(candidates) {
     const startDir = rawDir.replace(/\/+$/, "");
     if (isExcludedWorkspacePath(startDir, home, geminiDir)) continue;
     let cur = startDir;
-    let foundStrong = false;
+    let foundRepo = false;
+    let firstConfig = "";
     let firstWeak = "";
     for (let depth = 0; depth < 10; depth++) {
       if (!cur || cur === "/" || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
       const st = probeDir(cur);
-      if (st === "strong") {
-        strongScore.set(cur, (strongScore.get(cur) || 0) + 1);
-        foundStrong = true;
+      if (st === "repo") {
+        repoScore.set(cur, (repoScore.get(cur) || 0) + 1);
+        foundRepo = true;
         break;
+      }
+      if (!firstConfig && st === "config") {
+        firstConfig = cur;
       }
       if (!firstWeak && st === "weak") {
         firstWeak = cur;
@@ -1813,12 +1971,52 @@ function inferWorkspaceRootsFromPaths(candidates) {
       if (parent === cur) break;
       cur = parent;
     }
-    if (!foundStrong && firstWeak) {
-      weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
+    if (!foundRepo) {
+      if (firstConfig) {
+        configScore.set(firstConfig, (configScore.get(firstConfig) || 0) + 1);
+      } else if (firstWeak) {
+        weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
+      }
     }
   }
-  const chosen = strongScore.size > 0 ? strongScore : weakScore;
+  const chosen = repoScore.size > 0 ? repoScore : configScore.size > 0 ? configScore : weakScore;
   return [...chosen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([root]) => root);
+}
+function collectWorkspaceDirs(fileOps, commands) {
+  const home = homedir3().replace(/\/+$/, "");
+  const geminiDir = join5(home, ".gemini");
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  const push = (dir) => {
+    if (!dir || !isAbsolute2(dir)) return;
+    const norm = dir.replace(/\/+$/, "") || "/";
+    if (isExcludedWorkspacePath(norm, home, geminiDir)) return;
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+  const resolveOpDir = (op) => {
+    if (op.kind === "search") {
+      try {
+        if (statSync4(op.path).isDirectory()) return op.path;
+      } catch {
+      }
+    }
+    return dirname2(op.path);
+  };
+  for (const activeOnly of [true, false]) {
+    for (let i = fileOps.length - 1; i >= 0 && out.length < 60; i--) {
+      const op = fileOps[i];
+      if (Boolean(op.inActiveWindow) !== activeOnly) continue;
+      if (op.path && isAbsolute2(op.path)) push(resolveOpDir(op));
+    }
+    for (let i = commands.length - 1; i >= 0 && out.length < 60; i--) {
+      const cmd = commands[i];
+      if (Boolean(cmd.inActiveWindow) !== activeOnly) continue;
+      if (cmd.cwd && isAbsolute2(cmd.cwd)) push(cmd.cwd);
+    }
+  }
+  return out;
 }
 function inferWorkspaceRoots(fileOps, commands) {
   const candidates = [];
@@ -1894,9 +2092,33 @@ function isPathWithinRoot(realTarget, allowedRootReal) {
   if (!allowedRootReal) return false;
   return realTarget === allowedRootReal || realTarget.startsWith(`${allowedRootReal}/`);
 }
-function getLocalConfigRef(workspaceRoots = [], force = false) {
-  const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute2(r)))].sort();
-  const cacheKey = cleanRoots.join("|");
+function readCappedInlineText(realPath, fileSize, maxBytes) {
+  if (fileSize <= 0 || maxBytes <= 0) return "";
+  const readLen = Math.min(fileSize, maxBytes);
+  let fd;
+  try {
+    fd = openSync2(realPath, "r");
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = readSync2(fd, buf, 0, readLen, 0);
+    let slice = buf.subarray(0, bytesRead);
+    if (fileSize > maxBytes) {
+      const lastNl = slice.lastIndexOf(10);
+      if (lastNl > 0) slice = slice.subarray(0, lastNl + 1);
+    }
+    return slice.toString("utf-8");
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync2(fd);
+      } catch {
+      }
+    }
+  }
+}
+function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], cacheResult = true) {
+  const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute2(r)).map((r) => r.replace(/\/+$/, "") || "/"))].sort();
+  const cleanActiveDirs = [...new Set(activeDirs.filter((d) => d && isAbsolute2(d)).map((d) => d.replace(/\/+$/, "") || "/"))].sort();
+  const cacheKey = `${cleanRoots.join("|")}::${cleanActiveDirs.join("|")}`;
   const now = Date.now();
   const cached = localConfigCache.get(cacheKey);
   if (!force && cached && now - cached.builtAt < LOCAL_CONFIG_TTL_MS) {
@@ -1907,7 +2129,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
   const ruleFiles = [];
   const skillFiles = [];
   const seenRealPaths = /* @__PURE__ */ new Set();
-  const readStatEst = (p, scope, allowedRootReal, label) => {
+  const readStatEst = (p, scope, allowedRootReal, label, capInlineBytes) => {
     if (!allowedRootReal) return null;
     try {
       const real = realpathSync2(p);
@@ -1916,8 +2138,14 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
       if (!st.isFile()) return null;
       if (seenRealPaths.has(real)) return null;
       seenRealPaths.add(real);
-      const text = st.size <= MAX_DISPLAY_BYTES ? readFileSync2(real, "utf-8") : "";
-      const estTokens = text ? estimateTextTokens(text) : Math.ceil(st.size / 4);
+      let estTokens;
+      if (capInlineBytes && capInlineBytes > 0) {
+        const text = readCappedInlineText(real, st.size, capInlineBytes);
+        estTokens = text ? estimateTextTokens(text) : Math.ceil(Math.min(st.size, capInlineBytes) / 4);
+      } else {
+        const text = st.size <= MAX_DISPLAY_BYTES ? readFileSync2(real, "utf-8") : "";
+        estTokens = text ? estimateTextTokens(text) : Math.ceil(st.size / 4);
+      }
       let uri = null;
       try {
         uri = pathToFileURL2(real).href;
@@ -1930,14 +2158,14 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
     }
   };
   for (const p of [join5(home, ".gemini", "GEMINI.md"), join5(home, ".gemini", "AGENTS.md")]) {
-    const info = readStatEst(p, "global", geminiReal, basename4(p));
+    const info = readStatEst(p, "global", geminiReal, basename4(p), HOST_RULE_MAX_INLINE_BYTES);
     if (info) ruleFiles.push(info);
   }
   const globalRulesDir = join5(home, ".gemini", "config", "rules");
   try {
     for (const name of readdirSync3(globalRulesDir)) {
       if (!name.toLowerCase().endsWith(".md")) continue;
-      const info = readStatEst(join5(globalRulesDir, name), "global", geminiReal, name);
+      const info = readStatEst(join5(globalRulesDir, name), "global", geminiReal, name, HOST_RULE_MAX_INLINE_BYTES);
       if (info) ruleFiles.push(info);
     }
   } catch {
@@ -1957,7 +2185,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
       try {
         for (const name of readdirSync3(rDir)) {
           if (!name.toLowerCase().endsWith(".md")) continue;
-          const info = readStatEst(join5(rDir, name), "plugin", pDirReal, `${dir}/rules/${name}`);
+          const info = readStatEst(join5(rDir, name), "plugin", pDirReal, `${dir}/rules/${name}`, HOST_RULE_MAX_INLINE_BYTES);
           if (info) ruleFiles.push(info);
         }
       } catch {
@@ -1965,22 +2193,42 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
     }
   } catch {
   }
+  const scanWorkspaceRuleDir = (dirPath, wsReal, labelPrefix) => {
+    for (const fname of ["AGENTS.md", "GEMINI.md"]) {
+      const info = readStatEst(join5(dirPath, fname), "workspace", wsReal, `${labelPrefix}/${fname}`, HOST_RULE_MAX_INLINE_BYTES);
+      if (info) ruleFiles.push(info);
+    }
+    for (const sub of [join5(dirPath, ".agent", "rules"), join5(dirPath, ".gemini", "rules")]) {
+      try {
+        for (const name of readdirSync3(sub)) {
+          if (!name.toLowerCase().endsWith(".md")) continue;
+          const info = readStatEst(join5(sub, name), "workspace", wsReal, `${labelPrefix}/${name}`, HOST_RULE_MAX_INLINE_BYTES);
+          if (info) ruleFiles.push(info);
+        }
+      } catch {
+      }
+    }
+  };
   for (const ws of cleanRoots) {
     const wsReal = resolveRealDir(ws);
     if (!wsReal) continue;
     const wsName = basename4(ws) || ws;
-    for (const fname of ["AGENTS.md", "GEMINI.md"]) {
-      const info = readStatEst(join5(ws, fname), "workspace", wsReal, `${wsName}/${fname}`);
-      if (info) ruleFiles.push(info);
-    }
-    for (const sub of [join5(ws, ".agent", "rules"), join5(ws, ".gemini", "rules")]) {
-      try {
-        for (const name of readdirSync3(sub)) {
-          if (!name.toLowerCase().endsWith(".md")) continue;
-          const info = readStatEst(join5(sub, name), "workspace", wsReal, `${wsName}/${name}`);
-          if (info) ruleFiles.push(info);
+    scanWorkspaceRuleDir(ws, wsReal, wsName);
+    const scannedSubDirs = /* @__PURE__ */ new Set([wsReal]);
+    for (const activeDir of cleanActiveDirs) {
+      let curReal = resolveRealDir(activeDir);
+      let depth = 0;
+      while (curReal && depth < 10 && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
+        if (!scannedSubDirs.has(curReal)) {
+          scannedSubDirs.add(curReal);
+          const relDir = relative(wsReal, curReal).replace(/\\/g, "/");
+          const labelPrefix = relDir ? `${wsName}/${relDir}` : wsName;
+          scanWorkspaceRuleDir(curReal, wsReal, labelPrefix);
         }
-      } catch {
+        const parent = dirname2(curReal);
+        if (parent === curReal) break;
+        curReal = parent;
+        depth++;
       }
     }
   }
@@ -1993,22 +2241,25 @@ function getLocalConfigRef(workspaceRoots = [], force = false) {
   } catch {
   }
   ruleFiles.sort((a, b) => b.estTokens - a.estTokens || a.label.localeCompare(b.label));
+  const rawRulesEstTokens = ruleFiles.reduce((acc, f) => acc + f.estTokens, 0);
   const data = {
     ruleCount: ruleFiles.length,
-    rulesEstTokens: ruleFiles.reduce((acc, f) => acc + f.estTokens, 0),
+    rulesEstTokens: Math.min(rawRulesEstTokens, HOST_RULES_AGGREGATE_BUDGET_TOKENS),
     skillCount: skillFiles.length,
     skillsEstTokens: skillFiles.reduce((acc, f) => acc + f.estTokens, 0),
     rules: ruleFiles.slice(0, 40),
     workspaceRoots: cleanRoots
   };
-  localConfigCache.set(cacheKey, { builtAt: now, data });
-  if (localConfigCache.size > 16) {
-    const first = localConfigCache.keys().next().value;
-    if (first !== void 0) localConfigCache.delete(first);
+  if (cacheResult) {
+    localConfigCache.set(cacheKey, { builtAt: now, data });
+    if (localConfigCache.size > 16) {
+      const first = localConfigCache.keys().next().value;
+      if (first !== void 0) localConfigCache.delete(first);
+    }
   }
   return data;
 }
-function loadRuleDetail(rulePath, workspaceRoots = []) {
+function loadRuleDetail(rulePath, workspaceRoots = [], activeDirs = []) {
   if (!rulePath || !isAbsolute2(rulePath)) return null;
   let targetReal;
   try {
@@ -2017,7 +2268,30 @@ function loadRuleDetail(rulePath, workspaceRoots = []) {
     return null;
   }
   if (!targetReal.toLowerCase().endsWith(".md")) return null;
-  const ref = getLocalConfigRef(workspaceRoots);
+  const extraDirs = [...activeDirs];
+  const candidateDirs = /* @__PURE__ */ new Set([dirname2(targetReal)]);
+  const linkDirReal = resolveRealDir(dirname2(rulePath));
+  if (linkDirReal) candidateDirs.add(linkDirReal);
+  for (const ws of workspaceRoots) {
+    if (!ws || !isAbsolute2(ws)) continue;
+    const wsReal = resolveRealDir(ws);
+    if (!wsReal) continue;
+    for (const candDir of candidateDirs) {
+      if (candDir !== wsReal && isPathWithinRoot(candDir, wsReal)) {
+        extraDirs.push(candDir);
+        const parentName = basename4(candDir);
+        if (parentName === "rules") {
+          const grand = dirname2(candDir);
+          const grandName = basename4(grand);
+          if (grandName === ".agent" || grandName === ".gemini") {
+            const ownerDir = dirname2(grand);
+            if (isPathWithinRoot(ownerDir, wsReal)) extraDirs.push(ownerDir);
+          }
+        }
+      }
+    }
+  }
+  const ref = getLocalConfigRef(workspaceRoots, true, extraDirs, false);
   const matched = ref.rules.find((r) => {
     try {
       return realpathSync2(r.path) === targetReal;
@@ -3360,6 +3634,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   };
   const sortTally = (m) => [...m.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens || a.name.localeCompare(b.name));
   const workspaceRoots = inferWorkspaceRoots(fileOps, commands);
+  const activeWorkspaceDirs = collectWorkspaceDirs(fileOps, commands);
   const primaryWorkspaceRoot = workspaceRoots[0];
   if (project && primaryWorkspaceRoot) registerProjectName(project, primaryWorkspaceRoot, true);
   for (const cp of checkpoints) {
@@ -3445,7 +3720,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     skillTally: sortTally(skillGroups),
     mcpTally: sortTally(mcpGroups),
     subagents,
-    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots, forceLocalConfig) : null
+    localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots, forceLocalConfig, activeWorkspaceDirs) : null
   };
 }
 function setParseCache(path, entry) {
@@ -3482,7 +3757,8 @@ function analyzeConversation(appData, convId, options = {}) {
         ...cfgStale ? {
           localConfigRef: getLocalConfigRef(
             inferWorkspaceRoots(hit.snapshot.fileOps, hit.snapshot.commands),
-            options.forceLocalConfig === true
+            options.forceLocalConfig === true,
+            collectWorkspaceDirs(hit.snapshot.fileOps, hit.snapshot.commands)
           )
         } : {}
       };
@@ -3840,10 +4116,11 @@ function messageFingerprint(fromId, toId, text) {
   const norm = text.replace(/\s+/g, " ").trim().slice(0, 72);
   return `${fromId}->${toId}:${norm}`;
 }
-function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus) {
+function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus, isSwarmMember = false) {
   if (killed) return "killed";
   if (runState === "RUN_STATE_RUNNING") return "running";
   if (hasError) return "failed";
+  if (isSwarmMember) return "waiting";
   if (lastType === "PLANNER_RESPONSE" && lastAssistantKind !== "tool") return "done";
   if (lastType === "GENERIC" && lastTool === "send_message" && lastStatus === "DONE") return "done";
   return "idle";
@@ -3986,11 +4263,13 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     appDataById.set(id, found);
     return found;
   };
-  let scanned = 0;
-  while (queue.length > 0 && scanned < 48) {
+  let scannedChildren = 0;
+  const MAX_FLEET_SCAN = 256;
+  while (queue.length > 0) {
     const id = queue.shift();
     if (visitedSnaps.has(id)) continue;
-    scanned++;
+    if (id !== rootId && scannedChildren >= MAX_FLEET_SCAN) break;
+    if (id !== rootId) scannedChildren++;
     const appData = getAppData(id);
     const snap = appData ? analyzeConversation(appData, id, { includeLocalConfig: false }) : null;
     visitedSnaps.set(id, snap);
@@ -4069,7 +4348,8 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         lastNode?.type || "",
         lastNode?.assistantKind,
         lastNode?.tool,
-        lastNode?.status
+        lastNode?.status,
+        swarmMemberIds.has(id)
       ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),
@@ -4262,7 +4542,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         const ownerName = firstOwner || "coordinator";
         const owner = agentByName.get(ownerName.toLowerCase());
         const rawState = typeof rawWs.state === "string" ? rawWs.state : "";
-        const st = rawState === "active" || rawState === "review" ? "in_progress" : rawState === "done" ? "done" : rawState === "failed" || rawState === "blocked" ? "failed" : "pending";
+        const st = rawState === "active" || rawState === "review" ? "in_progress" : rawState === "done" ? "done" : rawState === "blocked" ? "blocked" : rawState === "failed" ? "failed" : "pending";
         const rawId = typeof rawWs.id === "string" && rawWs.id.trim() ? rawWs.id.trim() : typeof rawWs.id === "number" && Number.isFinite(rawWs.id) ? String(rawWs.id) : title;
         let wsId = `ws-${rawId}`;
         if (seenWsIds.has(wsId)) {
@@ -4854,13 +5134,18 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
   let totalInput = 0;
   let totalCacheRead = 0;
   let totalOutput = 0;
-  let scanned = 0;
-  const MAX_SCAN = 48;
-  while (queue.length > 0 && scanned < MAX_SCAN) {
+  let scannedChildren = 0;
+  const MAX_SCAN = 256;
+  let truncated = false;
+  while (queue.length > 0) {
     const cur = queue.shift();
     if (visited.has(cur.id)) continue;
+    if (cur.id !== rootId && scannedChildren >= MAX_SCAN) {
+      truncated = true;
+      break;
+    }
     visited.add(cur.id);
-    scanned++;
+    if (cur.id !== rootId) scannedChildren++;
     const curAppData = locateAppData2(cur.id);
     const curSnap = cur.snap ?? (curAppData ? analyzeConversation(curAppData, cur.id, { includeLocalConfig: false }) : null);
     if (curSnap) {
@@ -4938,7 +5223,8 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
     inputTokens: totalInput,
     cacheReadTokens: totalCacheRead,
     outputTokens: totalOutput,
-    items
+    items,
+    ...truncated ? { truncated: true } : {}
   };
 }
 function resolveParentIdFromLedger(convId) {
@@ -7313,7 +7599,7 @@ async function buildRecentList(appDataDirs, forceRefresh = false) {
   if (forceRefresh) invalidateConversationDirCache();
   await ensureConversationList(forceRefresh);
   const topReady = isTopLevelListLoaded();
-  const discovered = listRecentConversations(appDataDirs, 120);
+  const discovered = listRecentConversations(appDataDirs, 0);
   const filtered = [];
   for (const item of discovered) {
     const meta = peekCachedConvMeta(item.id);
@@ -7450,8 +7736,8 @@ app.api(
     const projectId = meta?.projectId || wsRoot || void 0;
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ""}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
-    const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(",")}` : "";
-    const subTag = subagentUsage ? `${subagentUsage.count}:${subagentUsage.billedTokens}:${subagentUsage.inputTokens}:${subagentUsage.cacheReadTokens}:${subagentUsage.outputTokens}:${subagentUsage.items.map((it) => `${it.id}:${it.billedTokens}:${it.inputTokens}:${it.cacheReadTokens}:${it.outputTokens}:${it.shortModel}:${it.label}:${it.deleted ? 1 : 0}`).join(",")}` : "";
+    const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}:${r.estTokens}`).join(",")}` : "";
+    const subTag = subagentUsage ? `${subagentUsage.count}:${subagentUsage.truncated ? 1 : 0}:${subagentUsage.billedTokens}:${subagentUsage.inputTokens}:${subagentUsage.cacheReadTokens}:${subagentUsage.outputTokens}:${subagentUsage.items.map((it) => `${it.id}:${it.billedTokens}:${it.inputTokens}:${it.cacheReadTokens}:${it.outputTokens}:${it.shortModel}:${it.label}:${it.deleted ? 1 : 0}`).join(",")}` : "";
     const rawEtag = `${snap.etag}|${title}|${running ? "1" : "0"}|${hasFleet ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}|${subTag}`;
     const etag = createHash3("sha256").update(rawEtag).digest("hex").slice(0, 32);
     if (!forceRefresh && data.etag && data.etag === etag) {
@@ -7508,15 +7794,17 @@ app.api(
     if (!rulePath) return jsonError(400, "Missing rule path");
     const conv = String(data.conversationId || app.config.conversationId || "").trim();
     let workspaceRoots = [];
+    let activeWorkspaceDirs = [];
     if (conv && ID_RE.test(conv)) {
       const appDataDirs = findAppDataDirs();
       const appData = locateConversationAppData(appDataDirs, conv);
       if (appData) {
         const snap = analyzeConversation(appData, conv);
         workspaceRoots = snap?.localConfigRef?.workspaceRoots || [];
+        if (snap) activeWorkspaceDirs = collectWorkspaceDirs(snap.fileOps, snap.commands);
       }
     }
-    const detail = loadRuleDetail(rulePath, workspaceRoots);
+    const detail = loadRuleDetail(rulePath, workspaceRoots, activeWorkspaceDirs);
     if (!detail) return jsonError(404, "Rule file not found or not allowed");
     return detail;
   },

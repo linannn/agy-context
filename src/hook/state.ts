@@ -28,6 +28,7 @@ export interface SessionGuardState {
   hotNotifiedEpoch?: number;
   hotNotifiedThresholds?: number[];
   hotLastSeenPlannerStep?: number;
+  hotLastSeenUserStep?: number;
   hotTurnsSinceNotify?: number;
   mediaEpoch?: number;
   mediaCtxNotifiedEpoch?: number;
@@ -126,6 +127,13 @@ export function loadSessionState(guardRootDir: string, convId: string, now = Dat
       raw.hotLastSeenPlannerStep >= 0
     ) {
       state.hotLastSeenPlannerStep = Math.floor(raw.hotLastSeenPlannerStep);
+    }
+    if (
+      typeof raw.hotLastSeenUserStep === 'number' &&
+      Number.isFinite(raw.hotLastSeenUserStep) &&
+      raw.hotLastSeenUserStep >= 0
+    ) {
+      state.hotLastSeenUserStep = Math.floor(raw.hotLastSeenUserStep);
     }
     if (
       typeof raw.hotTurnsSinceNotify === 'number' &&
