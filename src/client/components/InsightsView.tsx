@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import type {
   CacheGuardSettings,
   InsightsPreset,
@@ -20,6 +20,28 @@ import { UsageQuotaCard } from './UsageQuotaCard.tsx';
 
 const PAGE_SIZE = 12;
 
+export interface InsightsListState {
+  rangeKey: string;
+  page: number;
+  sort: 'recent' | 'tokens' | 'context';
+  coverage: 'all' | 'active' | 'archived';
+  search: string;
+  selectedDay: string | null;
+  selectedProject: string | null;
+  selectedPick: { kind: 'model' | 'skill' | 'tool' | 'cmd'; name: string; label?: string } | null;
+}
+
+export const DEFAULT_INSIGHTS_LIST_STATE: InsightsListState = {
+  rangeKey: '',
+  page: 1,
+  sort: 'recent',
+  coverage: 'all',
+  search: '',
+  selectedDay: null,
+  selectedProject: null,
+  selectedPick: null,
+};
+
 export function InsightsView(props: {
   data: InsightsSnapshot | null;
   loading: boolean;
@@ -35,8 +57,8 @@ export function InsightsView(props: {
   autoExpandCacheGuard?: boolean;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
-  page?: number;
-  onPageChange?: (page: number) => void;
+  listState?: InsightsListState;
+  onListStateChange?: Dispatch<SetStateAction<InsightsListState>>;
   onRefresh: () => void;
   locale: Locale;
   onInspectSession: (convId: string) => void;
@@ -69,34 +91,53 @@ export function InsightsView(props: {
   const [heatMetric, setHeatMetric] = useState<'tokens' | 'sessions'>('tokens');
   const [resetTick, setResetTick] = useState(0);
 
-  const [selectedDay, setSelectedDay] = useState<string | null>(null);
-  const [selectedProject, setSelectedProject] = useState<string | null>(null);
-  const [selectedPick, setSelectedPick] = useState<{
-    kind: 'model' | 'skill' | 'tool' | 'cmd';
-    name: string;
-    label?: string;
-  } | null>(null);
-  const [search, setSearch] = useState('');
-  const [coverage, setCoverage] = useState<'all' | 'active' | 'archived'>('all');
-  const [sort, setSort] = useState<'recent' | 'tokens' | 'context'>('recent');
-  const [localPage, setLocalPage] = useState(1);
-  const page = props.page ?? localPage;
-  const setPage = props.onPageChange ?? setLocalPage;
+  const [localListState, setLocalListState] = useState<InsightsListState>(DEFAULT_INSIGHTS_LIST_STATE);
+  const listState = props.listState ?? localListState;
+  const setListState = props.onListStateChange ?? setLocalListState;
+  const { selectedDay, selectedProject, selectedPick, search, coverage, sort, page } = listState;
   const [sessionsOpen, setSessionsOpen] = useState(true);
 
   const rangeKey = data ? `${data.range.preset}:${data.range.from}:${data.range.to}` : '';
-  const prevRangeKeyRef = useRef(rangeKey);
+  const updateListState = useCallback(
+    (updater: Partial<InsightsListState> | ((prev: InsightsListState) => Partial<InsightsListState>)) => {
+      setListState((prev) => {
+        const base: InsightsListState =
+          rangeKey && prev.rangeKey && prev.rangeKey !== rangeKey
+            ? {
+                ...prev,
+                rangeKey,
+                page: 1,
+                selectedDay: null,
+                selectedProject: null,
+                selectedPick: null,
+              }
+            : prev;
+        const patch = typeof updater === 'function' ? updater(base) : updater;
+        return {
+          ...base,
+          ...patch,
+          rangeKey: patch.rangeKey !== undefined ? patch.rangeKey : rangeKey || base.rangeKey,
+        };
+      });
+    },
+    [setListState, rangeKey],
+  );
+
   useEffect(() => {
-    if (!rangeKey || prevRangeKeyRef.current === rangeKey) {
-      prevRangeKeyRef.current = rangeKey;
-      return;
-    }
-    prevRangeKeyRef.current = rangeKey;
-    setSelectedDay(null);
-    setSelectedProject(null);
-    setSelectedPick(null);
-    setPage(1);
-  }, [rangeKey, setPage]);
+    if (!rangeKey) return;
+    setListState((prev) => {
+      if (prev.rangeKey === rangeKey) return prev;
+      if (!prev.rangeKey) return { ...prev, rangeKey };
+      return {
+        ...prev,
+        rangeKey,
+        selectedDay: null,
+        selectedProject: null,
+        selectedPick: null,
+        page: 1,
+      };
+    });
+  }, [rangeKey, setListState]);
 
   const filteredSessions = useMemo(() => {
     if (!data) return [];
@@ -204,7 +245,12 @@ export function InsightsView(props: {
   const trendPoints = data.trend && data.trend.length > 0 ? data.trend : data.daily7;
   const trendUnit = data.trendUnit || 'day';
 
-  const trendTitle = chartTab === 'heatmap' ? '活跃热力图' : '消耗趋势';
+  const trendTitle =
+    chartTab === 'heatmap'
+      ? '活跃热力图'
+      : trendUnit === 'week' && data.trendTruncated
+        ? '消耗趋势 · 近 16 活跃周'
+        : '消耗趋势';
   const presetMismatch = data.range.preset !== preset;
 
   const rangeText =
@@ -252,11 +298,8 @@ export function InsightsView(props: {
                 type="button"
                 className={`lc-gran-btn ${preset === p ? 'lc-gran-on' : ''}`}
                 onClick={() => {
-                  setSelectedDay(null);
-                  setSelectedProject(null);
-                  setSelectedPick(null);
+                  updateListState({ selectedDay: null, selectedProject: null, selectedPick: null, page: 1 });
                   setResetTick((n) => n + 1);
-                  setPage(1);
                   onPresetChange(p);
                 }}
               >
@@ -423,8 +466,7 @@ export function InsightsView(props: {
                 unit={trendUnit}
                 selectedDay={selectedDay}
                 onSelectDay={(day) => {
-                  setSelectedDay((prev) => (prev === day ? null : day));
-                  setPage(1);
+                  updateListState((prev) => ({ selectedDay: prev.selectedDay === day ? null : day, page: 1 }));
                   setSessionsOpen(true);
                 }}
               />
@@ -439,8 +481,7 @@ export function InsightsView(props: {
                 resetTick={resetTick}
                 onHeatMetricChange={setHeatMetric}
                 onSelectDay={(day) => {
-                  setSelectedDay(day);
-                  setPage(1);
+                  updateListState({ selectedDay: day, page: 1 });
                   setSessionsOpen(true);
                 }}
               />
@@ -465,10 +506,13 @@ export function InsightsView(props: {
         resetTick={resetTick}
         selectedModel={selectedPick?.kind === 'model' ? selectedPick.name : null}
         onSelectPick={(pick) => {
-          setSelectedPick((prev) =>
-            prev && prev.kind === pick.kind && prev.name === pick.name ? null : pick,
-          );
-          setPage(1);
+          updateListState((prev) => ({
+            selectedPick:
+              prev.selectedPick && prev.selectedPick.kind === pick.kind && prev.selectedPick.name === pick.name
+                ? null
+                : pick,
+            page: 1,
+          }));
           setSessionsOpen(true);
         }}
         onInspectSession={onInspectSession}
@@ -481,8 +525,7 @@ export function InsightsView(props: {
           rows={data.projects}
           selected={selectedProject}
           onPick={(name) => {
-            setSelectedProject(selectedProject === name ? null : name);
-            setPage(1);
+            updateListState((prev) => ({ selectedProject: prev.selectedProject === name ? null : name, page: 1 }));
             setSessionsOpen(true);
           }}
           valueOf={(r) => r.tokens || 0}
@@ -493,8 +536,11 @@ export function InsightsView(props: {
           rows={data.skills}
           selected={selectedPick?.kind === 'skill' ? selectedPick.name : null}
           onPick={(name) => {
-            setSelectedPick(selectedPick?.kind === 'skill' && selectedPick.name === name ? null : { kind: 'skill', name });
-            setPage(1);
+            updateListState((prev) => ({
+              selectedPick:
+                prev.selectedPick?.kind === 'skill' && prev.selectedPick.name === name ? null : { kind: 'skill', name },
+              page: 1,
+            }));
             setSessionsOpen(true);
           }}
           valueOf={(r) => r.count}
@@ -505,8 +551,11 @@ export function InsightsView(props: {
           rows={data.tools}
           selected={selectedPick?.kind === 'tool' ? selectedPick.name : null}
           onPick={(name) => {
-            setSelectedPick(selectedPick?.kind === 'tool' && selectedPick.name === name ? null : { kind: 'tool', name });
-            setPage(1);
+            updateListState((prev) => ({
+              selectedPick:
+                prev.selectedPick?.kind === 'tool' && prev.selectedPick.name === name ? null : { kind: 'tool', name },
+              page: 1,
+            }));
             setSessionsOpen(true);
           }}
           valueOf={(r) => r.count}
@@ -517,8 +566,11 @@ export function InsightsView(props: {
           rows={data.commands}
           selected={selectedPick?.kind === 'cmd' ? selectedPick.name : null}
           onPick={(name) => {
-            setSelectedPick(selectedPick?.kind === 'cmd' && selectedPick.name === name ? null : { kind: 'cmd', name });
-            setPage(1);
+            updateListState((prev) => ({
+              selectedPick:
+                prev.selectedPick?.kind === 'cmd' && prev.selectedPick.name === name ? null : { kind: 'cmd', name },
+              page: 1,
+            }));
             setSessionsOpen(true);
           }}
           valueOf={(r) => r.count}
@@ -566,8 +618,7 @@ export function InsightsView(props: {
                     type="button"
                     className={`lc-gran-btn ${sort === kSort ? 'lc-gran-on' : ''}`}
                     onClick={() => {
-                      setSort(kSort);
-                      setPage(1);
+                      updateListState({ sort: kSort, page: 1 });
                     }}
                   >
                     {lbl}
@@ -594,8 +645,7 @@ export function InsightsView(props: {
               <SearchBox
                 value={search}
                 onChange={(v) => {
-                  setSearch(v);
-                  setPage(1);
+                  updateListState({ search: v, page: 1 });
                 }}
                 placeholder={t('insights.searchPlaceholder')}
                 className="lc-ov-search"
@@ -604,8 +654,7 @@ export function InsightsView(props: {
                 className="lc-br-pick"
                 value={coverage}
                 onChange={(e) => {
-                  setCoverage(e.target.value as 'all' | 'active' | 'archived');
-                  setPage(1);
+                  updateListState({ coverage: e.target.value as 'all' | 'active' | 'archived', page: 1 });
                 }}
               >
                 <option value="all">{t('insights.allSessions')}</option>
@@ -633,8 +682,7 @@ export function InsightsView(props: {
                       className="lc-ov-day-chip"
                       title={`日期 ${selectedDay}`}
                       onClick={() => {
-                        setSelectedDay(null);
-                        setPage(1);
+                        updateListState({ selectedDay: null, page: 1 });
                       }}
                     >
                       <span className="lc-chip-text">日期 {selectedDay}</span>
@@ -647,8 +695,7 @@ export function InsightsView(props: {
                       className="lc-ov-day-chip"
                       title={`项目 ${selectedProject}`}
                       onClick={() => {
-                        setSelectedProject(null);
-                        setPage(1);
+                        updateListState({ selectedProject: null, page: 1 });
                       }}
                     >
                       <span className="lc-chip-text">项目 {selectedProject}</span>
@@ -661,8 +708,7 @@ export function InsightsView(props: {
                       className="lc-ov-day-chip"
                       title={`${selectedPick.kind === 'model' ? '模型' : selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
                       onClick={() => {
-                        setSelectedPick(null);
-                        setPage(1);
+                        updateListState({ selectedPick: null, page: 1 });
                       }}
                     >
                       <span className="lc-chip-text">
@@ -689,8 +735,7 @@ export function InsightsView(props: {
                   type="button"
                   className={`lc-ov-chip ${selectedProject === null ? 'lc-ov-chip-on' : ''}`}
                   onClick={() => {
-                    setSelectedProject(null);
-                    setPage(1);
+                    updateListState({ selectedProject: null, page: 1 });
                   }}
                 >
                   <span className="lc-chip-text">全部</span>
@@ -703,8 +748,10 @@ export function InsightsView(props: {
                     className={`lc-ov-chip ${selectedProject === p.name ? 'lc-ov-chip-on' : ''}`}
                     title={p.path || p.name}
                     onClick={() => {
-                      setSelectedProject(selectedProject === p.name ? null : p.name);
-                      setPage(1);
+                      updateListState((prev) => ({
+                        selectedProject: prev.selectedProject === p.name ? null : p.name,
+                        page: 1,
+                      }));
                     }}
                   >
                     <span className="lc-chip-text">{p.name}</span>
@@ -883,7 +930,7 @@ export function InsightsView(props: {
                   type="button"
                   className="lc-gran-btn"
                   disabled={safePage <= 1}
-                  onClick={() => setPage(Math.max(1, safePage - 1))}
+                  onClick={() => updateListState({ page: Math.max(1, safePage - 1) })}
                 >
                   ‹ 上一页
                 </button>
@@ -894,7 +941,7 @@ export function InsightsView(props: {
                   type="button"
                   className="lc-gran-btn"
                   disabled={safePage >= totalPages}
-                  onClick={() => setPage(Math.min(totalPages, safePage + 1))}
+                  onClick={() => updateListState({ page: Math.min(totalPages, safePage + 1) })}
                 >
                   下一页 ›
                 </button>

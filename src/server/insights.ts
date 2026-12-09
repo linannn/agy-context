@@ -2282,6 +2282,7 @@ export function buildInsightsSnapshot(
   }
 
   let trendUnit: 'hour' | 'day' | 'week' = 'day';
+  let trendTruncated = false;
   let trend: InsightsDailyPoint[] = [];
   if (preset === 'today') {
     trendUnit = 'hour';
@@ -2361,7 +2362,9 @@ export function buildInsightsSnapshot(
         wb.toolCalls += b.toolCalls;
         for (const sid of b.sessions) wb.sessions.add(sid);
       }
-      const weeks = [...weekAgg.keys()].sort().slice(-16);
+      const allWeeks = [...weekAgg.keys()].sort();
+      if (allWeeks.length > 16) trendTruncated = true;
+      const weeks = allWeeks.slice(-16);
       for (const wk of weeks) {
         const wb = weekAgg.get(wk)!;
         trend.push({
@@ -3059,11 +3062,19 @@ export function buildInsightsSnapshot(
     .sort((a, b) => b.count - a.count || b.sessions - a.sessions)
     .slice(0, 40);
 
+  let toolTokenTotal = 0;
+  for (const t of toolMap.values()) {
+    if (t.tokens > 0) toolTokenTotal += t.tokens;
+  }
   const toolTokenTally: InsightsTallyRow[] = [...toolMap.values()]
     .filter((t) => t.tokens > 0)
     .sort((a, b) => b.tokens - a.tokens || b.count - a.count)
     .slice(0, 15);
 
+  let skillTokenTotal = 0;
+  for (const sk of skillMap.values()) {
+    if (sk.tokens > 0) skillTokenTotal += sk.tokens;
+  }
   const skillTokenTally: InsightsTallyRow[] = [...skillMap.values()]
     .filter((sk) => sk.tokens > 0)
     .sort((a, b) => b.tokens - a.tokens || b.count - a.count)
@@ -3073,6 +3084,10 @@ export function buildInsightsSnapshot(
       return { ...sk, description: cat?.description, path: cat?.path };
     });
 
+  let cmdDurationTotal = 0;
+  for (const c of cmdMap.values()) {
+    if (c.durationMs > 0) cmdDurationTotal += c.durationMs;
+  }
   const cmdDurationTally: InsightsTallyRow[] = [...cmdMap.values()]
     .sort((a, b) => b.durationMs - a.durationMs || b.count - a.count)
     .slice(0, 15);
@@ -3154,6 +3169,7 @@ export function buildInsightsSnapshot(
     daily7,
     trend,
     trendUnit,
+    ...(trendTruncated ? { trendTruncated: true } : {}),
     heatmap56,
     heatmap,
     tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
@@ -3174,8 +3190,11 @@ export function buildInsightsSnapshot(
     tools,
     commands,
     toolTokenTally,
+    toolTokenTotal,
     skillTokenTally,
+    skillTokenTotal,
     cmdDurationTally,
+    cmdDurationTotal,
     models,
     categoryTopSessions,
     cacheSurvival,

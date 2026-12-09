@@ -6846,3 +6846,338 @@ test('CR round-5: ui prefs report persisted=false on write failure and sync-plug
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('CR round-6 (#1 & #8): untimed >=120s and same-second requests are excluded from tps, and failed reads do not increment fileReads', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr6-tps-reads-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const appData = join(root, 'app');
+    const convId = 'aaaa6666-6666-4666-8666-666666666661';
+    const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+
+    const baseMs = Date.now() - 15 * 60_000;
+    const iso = (offsetSec: number) => new Date(baseMs + offsetSec * 1000).toISOString();
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: iso(0), content: 'read files' }),
+        // Normal timed request: 10s duration, 500 output tokens => 50 tok/s
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(10),
+          model: 'gemini-3-pro',
+          input_tokens: 10_000,
+          cache_read_tokens: 0,
+          output_tokens: 500,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/tmp/missing-cr6.txt' } },
+            { name: 'read_file', args: { Path: '/tmp/ok-cr6.txt' } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          status: 'ERROR',
+          created_at: iso(11),
+          content: `Created At: ${iso(10)}\nCompleted At: ${iso(11)}\nENOENT: no such file`,
+          error: 'ENOENT: no such file',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: iso(12),
+          content: `Created At: ${iso(11)}\nCompleted At: ${iso(12)}\nhello world`,
+        }),
+        // Long untimed request: starts right after step 3 (t=12), next tool only starts 384s later (t=396)
+        JSON.stringify({
+          step_index: 4,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(12),
+          model: 'gemini-3-pro',
+          input_tokens: 12_000,
+          cache_read_tokens: 8_000,
+          output_tokens: 45_883,
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/after-long.txt' } }],
+        }),
+        JSON.stringify({
+          step_index: 5,
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: iso(398),
+          content: `Created At: ${iso(396)}\nCompleted At: ${iso(398)}\nlong output`,
+        }),
+        // Same-second request: tool ended at t=398, planner also at t=398
+        JSON.stringify({
+          step_index: 6,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(398),
+          model: 'gemini-3-pro',
+          input_tokens: 15_000,
+          cache_read_tokens: 10_000,
+          output_tokens: 1_200,
+          content: 'done',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
+    assert.ok(snap);
+    assert.equal(snap.requests.length, 3);
+    assert.equal(snap.requests[0].llmMs, 10_000);
+    assert.equal(snap.requests[0].tps, 50);
+    assert.equal(snap.requests[1].llmMs, 0, '>=120s gap request must not fabricate 2s llmMs');
+    assert.equal(snap.requests[1].tps, 0);
+    assert.equal(snap.requests[2].llmMs, 0, 'same-second request must not fabricate fallback llmMs');
+    assert.equal(snap.requests[2].tps, 0);
+    assert.equal(snap.timing.llmMs, 10_000);
+    assert.equal(snap.timing.timedOutputTokens, 500);
+    assert.equal(snap.timing.outputTokens, 47_583);
+    assert.equal(snap.timing.tps, 50);
+    assert.equal(snap.summary.totalOutputTokens, 47_583);
+
+    // #8: Failed read_file does not count toward fileReads; only the 2 succeeded reads count
+    assert.equal(snap.counts.fileReads, 2);
+
+    // Insights model & global tps also stay at 50 while billing retains all 47,583 output tokens
+    const ins = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    assert.equal(ins.timing.tps, 50);
+    assert.equal(ins.kpis.outputTokens, 47_583);
+    const modelRow = ins.models.find((m) => m.model === 'gemini-3-pro');
+    assert.ok(modelRow);
+    assert.equal(modelRow.tps, 50);
+    assert.equal(modelRow.outputTokens, 47_583);
+  } finally {
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-6 (#2): Fleet reads Swarm workstreams from narrator default swarm_view/view.json and updates ETag on changes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr6-narrator-view-'));
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  resetConversationServiceForTests();
+
+  try {
+    const appData = join(root, 'app');
+    const coordId = 'aaaa6666-6666-4666-8666-666666666662';
+    const narratorId = 'bbbb6666-6666-4666-8666-666666666662';
+    const coordSys = join(appData, 'brain', coordId, '.system_generated');
+    const narratorLogs = join(appData, 'brain', narratorId, '.system_generated', 'logs');
+    const narratorViewDir = join(appData, 'brain', narratorId, 'swarm_view');
+    mkdirSync(join(coordSys, 'logs'), { recursive: true });
+    mkdirSync(join(coordSys, 'swarm'), { recursive: true });
+    mkdirSync(narratorLogs, { recursive: true });
+
+    const nowIso = new Date().toISOString();
+    writeFileSync(
+      join(coordSys, 'logs', 'transcript.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: 'start swarm' }) + '\n',
+    );
+    writeFileSync(
+      join(narratorLogs, 'transcript.jsonl'),
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: nowIso, content: 'narrate swarm' }) + '\n',
+    );
+    writeFileSync(
+      join(coordSys, 'swarm', 'members.json'),
+      JSON.stringify({
+        title: 'Narrator Default View Swarm',
+        members: {
+          narrator: { conversation_id: narratorId, role: 'narrator' },
+        },
+      }),
+    );
+
+    // 1. Before view.json exists: 0 tasks
+    const snapEmpty = await buildFleetSnapshot([appData], coordId);
+    assert.equal(snapEmpty.agents.length, 2);
+    assert.equal(snapEmpty.tasks.length, 0);
+
+    // 2. Narrator creates default <narratorConv>/swarm_view/view.json (cache must invalidate without force=true)
+    mkdirSync(narratorViewDir, { recursive: true });
+    const narratorViewFile = join(narratorViewDir, 'view.json');
+    writeFileSync(
+      narratorViewFile,
+      JSON.stringify({
+        workstreams: [{ id: 'ws-1', title: 'Audit server', owners: ['coordinator'], state: 'active' }],
+      }),
+    );
+    const snapNarrator1 = await buildFleetSnapshot([appData], coordId);
+    assert.notEqual(snapNarrator1.etag, snapEmpty.etag);
+    assert.equal(snapNarrator1.tasks.length, 1);
+    assert.equal(snapNarrator1.tasks[0].subject, 'Audit server');
+    assert.equal(snapNarrator1.tasks[0].status, 'in_progress');
+
+    // 3. Narrator updates workstream status -> ETag changes & status refreshes
+    writeFileSync(
+      narratorViewFile,
+      JSON.stringify({
+        workstreams: [{ id: 'ws-1', title: 'Audit server', owners: ['coordinator'], state: 'done', note: 'all green' }],
+      }),
+    );
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(narratorViewFile, future, future);
+    const snapNarrator2 = await buildFleetSnapshot([appData], coordId);
+    assert.notEqual(snapNarrator2.etag, snapNarrator1.etag);
+    assert.equal(snapNarrator2.tasks[0].status, 'done');
+
+    // 4. Coordinator-dir view.json takes precedence over narrator fallback when present
+    writeFileSync(
+      join(coordSys, 'swarm', 'view.json'),
+      JSON.stringify({
+        workstreams: [{ id: 'ws-coord', title: 'Coordinator View', owners: ['coordinator'], state: 'done' }],
+      }),
+    );
+    const snapCoord = await buildFleetSnapshot([appData], coordId);
+    assert.notEqual(snapCoord.etag, snapNarrator2.etag);
+    assert.equal(snapCoord.tasks.length, 1);
+    assert.equal(snapCoord.tasks[0].subject, 'Coordinator View');
+  } finally {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    resetConversationServiceForTests();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-6 (#6, #10 & #11): rule mtimeMs tracks same-length edits, >16w trend sets trendTruncated, and tool/skill totals include beyond top 15', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr6-rule-insights-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    // #6: Same-byte rule edit changes mtimeMs in both getLocalConfigRef and loadRuleDetail
+    const ws = join(root, 'repo');
+    mkdirSync(ws, { recursive: true });
+    const rulePath = join(ws, 'AGENTS.md');
+    writeFileSync(rulePath, 'Use v1');
+    const t1 = new Date(Date.now() - 10_000);
+    utimesSync(rulePath, t1, t1);
+    const ref1 = getLocalConfigRef([ws], true, [], false);
+    const rule1 = ref1.rules.find((r) => r.path === rulePath);
+    const detail1 = loadRuleDetail(rulePath, [ws], []);
+    assert.ok(rule1 && detail1);
+    assert.equal(rule1.bytes, 6);
+    assert.equal(rule1.mtimeMs, detail1.mtimeMs);
+
+    writeFileSync(rulePath, 'Use v2');
+    const t2 = new Date(Date.now() - 2_000);
+    utimesSync(rulePath, t2, t2);
+    const ref2 = getLocalConfigRef([ws], true, [], false);
+    const rule2 = ref2.rules.find((r) => r.path === rulePath);
+    const detail2 = loadRuleDetail(rulePath, [ws], []);
+    assert.ok(rule2 && detail2);
+    assert.equal(rule2.bytes, rule1.bytes, 'same-length edit keeps identical byte size');
+    assert.equal(rule2.estTokens, rule1.estTokens);
+    assert.notEqual(rule2.mtimeMs, rule1.mtimeMs, 'mtimeMs must distinguish same-length edits');
+    assert.equal(detail2.content, 'Use v2');
+    assert.equal(detail2.mtimeMs, rule2.mtimeMs);
+
+    // #10 & #11: 17 consecutive weekly sessions + 16 distinct tools & 16 distinct skills
+    const appData = join(root, 'app');
+    const anchorMs = Date.now() - 2 * 3600_000;
+    for (let w = 0; w < 17; w++) {
+      const convId = `cccc6666-6666-4666-8666-${String(w + 1).padStart(12, '0')}`;
+      const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      const ts = anchorMs - w * 7 * 86_400_000;
+      const iso0 = new Date(ts - 2_000).toISOString();
+      const iso1 = new Date(ts).toISOString();
+      const rows: Array<Record<string, unknown>> = [
+        { step_index: 0, type: 'USER_INPUT', created_at: iso0, content: `week ${w}` },
+      ];
+      if (w === 0) {
+        // Session 0 exercises 16 distinct tools + 16 distinct skills so top-15 truncation differs from full total
+        const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+        for (let k = 0; k < 16; k++) {
+          toolCalls.push({ name: `custom_tool_${String(k).padStart(2, '0')}`, args: {} });
+          toolCalls.push({ name: 'read_file', args: { Path: `/skills/skill-${String(k).padStart(2, '0')}/SKILL.md` } });
+        }
+        rows.push({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso1,
+          model: 'gemini-3-pro',
+          input_tokens: 40_000,
+          cache_read_tokens: 0,
+          output_tokens: 200,
+          tool_calls: toolCalls,
+        });
+        let stepIdx = 2;
+        for (let k = 0; k < 16; k++) {
+          rows.push({
+            step_index: stepIdx++,
+            type: 'GENERIC',
+            status: 'DONE',
+            created_at: iso1,
+            content: 'x'.repeat(400 + k * 40),
+          });
+          rows.push({
+            step_index: stepIdx++,
+            type: 'GENERIC',
+            status: 'DONE',
+            created_at: iso1,
+            content: 's'.repeat(400 + k * 40),
+          });
+        }
+        rows.push({
+          step_index: stepIdx,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(ts + 2_000).toISOString(),
+          model: 'gemini-3-pro',
+          input_tokens: 45_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+          content: 'done',
+        });
+      } else {
+        rows.push({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso1,
+          model: 'gemini-3-pro',
+          input_tokens: 100,
+          cache_read_tokens: 0,
+          output_tokens: 20,
+          content: 'ok',
+        });
+      }
+      writeFileSync(join(logsDir, 'transcript.jsonl'), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    }
+
+    let insAll = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: true });
+    for (let attempt = 0; attempt < 40 && insAll.backfill.running; attempt++) {
+      await new Promise((r) => setTimeout(r, 30));
+      insAll = buildInsightsSnapshot([appData], { preset: 'all' });
+    }
+    assert.equal(insAll.backfill.running, false);
+    assert.equal(insAll.trendUnit, 'week');
+    assert.equal(insAll.trend.length, 16);
+    assert.equal(insAll.trendTruncated, true);
+
+    const ins7d = buildInsightsSnapshot([appData], { preset: '7d' });
+    assert.equal(ins7d.trendTruncated, undefined);
+    assert.equal(ins7d.toolTokenTally.length, 15);
+    assert.equal(ins7d.skillTokenTally.length, 15);
+    const top15Tools = ins7d.toolTokenTally.reduce((a, b) => a + (b.tokens || 0), 0);
+    const top15Skills = ins7d.skillTokenTally.reduce((a, b) => a + (b.tokens || 0), 0);
+    assert.ok((ins7d.toolTokenTotal || 0) > top15Tools, 'toolTokenTotal must include tools beyond top 15');
+    assert.ok((ins7d.skillTokenTotal || 0) > top15Skills, 'skillTokenTotal must include skills beyond top 15');
+  } finally {
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

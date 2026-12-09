@@ -81,8 +81,14 @@ export function InsightsStatsBand(props: {
     .filter((s) => s.value > 0)
     .sort((a, b) => b.value - a.value);
 
-  const toolTokenTotal = Math.max(1, (data.toolTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0));
-  const skillTokenTotal = Math.max(1, (data.skillTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0));
+  const toolTokenTotal = Math.max(
+    1,
+    data.toolTokenTotal || (data.toolTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0),
+  );
+  const skillTokenTotal = Math.max(
+    1,
+    data.skillTokenTotal || (data.skillTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0),
+  );
   const modelList = data.models || [];
   const modelTokenTotal = Math.max(1, modelList.reduce((a, b) => a + b.tokens, 0));
   const anyModelHasThinking = modelList.some((m) => m.thinkingTokens > 0);
@@ -98,7 +104,10 @@ export function InsightsStatsBand(props: {
     [modelList],
   );
   const modelTimeTotal = Math.max(1, modelList.reduce((a, b) => a + b.llmMs, 0));
-  const cmdDurTotal = Math.max(1, (data.cmdDurationTally || []).reduce((a, b) => a + (b.durationMs || 0), 0));
+  const cmdDurTotal = Math.max(
+    1,
+    data.cmdDurationTotal || (data.cmdDurationTally || []).reduce((a, b) => a + (b.durationMs || 0), 0),
+  );
 
   const tokenSourcesCard = (
       <Card

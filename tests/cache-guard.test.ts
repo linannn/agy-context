@@ -1493,3 +1493,54 @@ test('Cache Guard deduplicates >=75% urgent reminders within the same explicit u
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('CR round-6 (#13): top-level directory paths like "/tmp ..." do not bypass cold-cache interception as slash commands', async () => {
+  assert.equal(isSlashCommand('/tmp 里的日志帮我看看'), false);
+  assert.equal(isSlashCommand('/var log check'), false);
+  assert.equal(isSlashCommand('/Users demo project'), false);
+  assert.equal(isSlashCommand('/etc hosts check'), false);
+  assert.equal(isSlashCommand('/tmp/spec.md read this'), false);
+  assert.equal(isSlashCommand('/compact'), true);
+  assert.equal(isSlashCommand('/compact keep decisions'), true);
+  assert.equal(isSlashCommand('/plan'), true);
+  assert.equal(isSlashCommand('/run build'), true);
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-cg-topdir-'));
+  try {
+    const convId = '99993333-3333-4333-8333-333333333333';
+    const pluginDataDir = join(root, 'plugin-data');
+    const handoffsDir = join(root, 'handoffs');
+    const now = Date.parse('2026-12-09T12:00:00Z');
+    const oldAt = new Date(now - 45 * 60_000).toISOString();
+    const nowIso = new Date(now).toISOString();
+    const transcriptPath = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 200_000, output_tokens: 200, content: 'done' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\n/tmp 里的日志帮我看看\n</USER_REQUEST>' },
+    ]);
+    const mockFetch: typeof fetch = async () => new Response(JSON.stringify({ items: [] }), { status: 200 });
+    const deps = {
+      now,
+      pluginDataDir,
+      handoffsDir,
+      claudeMemSettingsPath: join(root, 'missing-claude-mem.json'),
+      configFilePath: join(pluginDataDir, 'cache-guard.json'),
+      configOverrides: { enabled: true, coldIdleMinutes: 30, softReminders: false },
+      fetchImpl: mockFetch,
+    };
+
+    const blocked = await evaluatePreInvocation(
+      { hookEventName: 'PreInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: '/tmp 里的日志帮我看看', invocationNum: 0 },
+      deps,
+    );
+    assert.equal(blocked.terminationBehavior, 'terminate', 'message starting with /tmp must still trigger cold-cache block');
+
+    const slashBypass = await evaluatePreInvocation(
+      { hookEventName: 'PreInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: '/compact', invocationNum: 0 },
+      deps,
+    );
+    assert.deepEqual(slashBypass, {}, 'genuine /compact command must still pass through');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

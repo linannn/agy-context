@@ -2296,7 +2296,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], 
       } catch {
         uri = null;
       }
-      return { path: p, label: label || basename4(p), bytes: st.size, estTokens, scope, uri };
+      return { path: p, label: label || basename4(p), bytes: st.size, estTokens, mtimeMs: st.mtimeMs, scope, uri };
     } catch {
       return null;
     }
@@ -2468,6 +2468,7 @@ function loadRuleDetail(rulePath, workspaceRoots = [], activeDirs = []) {
       uri: matched.uri,
       bytes: st.size,
       estTokens: matched.estTokens,
+      mtimeMs: st.mtimeMs,
       content,
       truncatedDisplay
     };
@@ -3367,8 +3368,6 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       const rawLlm = llmEnd - stepStartMs;
       if (rawLlm > 0 && rawLlm < IDLE_GAP_MS) {
         llmMs = rawLlm;
-      } else if (s.outputTokens > 0) {
-        llmMs = Math.max(200, Math.min(2e3, Math.round(s.outputTokens * 12)));
       }
     }
     const toolBusyMs = mergeBusyIntervals(toolIntervals);
@@ -3776,8 +3775,9 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let fileSearches = 0;
   let fileImages = 0;
   for (const op of fileOps) {
+    if (op.err) continue;
     if (op.kind === "read") fileReads++;
-    else if (op.kind === "write" && !op.err) fileWrites++;
+    else if (op.kind === "write") fileWrites++;
     else if (op.kind === "search") fileSearches++;
     else if (op.kind === "image") fileImages++;
   }
@@ -5719,6 +5719,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     });
   }
   let trendUnit = "day";
+  let trendTruncated = false;
   let trend = [];
   if (preset === "today") {
     trendUnit = "hour";
@@ -5797,7 +5798,9 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         wb.toolCalls += b.toolCalls;
         for (const sid of b.sessions) wb.sessions.add(sid);
       }
-      const weeks = [...weekAgg.keys()].sort().slice(-16);
+      const allWeeks = [...weekAgg.keys()].sort();
+      if (allWeeks.length > 16) trendTruncated = true;
+      const weeks = allWeeks.slice(-16);
       for (const wk of weeks) {
         const wb = weekAgg.get(wk);
         trend.push({
@@ -6364,11 +6367,23 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   });
   const tools = [...toolMap.values()].sort((a, b) => b.count - a.count || b.sessions - a.sessions).slice(0, 40);
   const commands = [...cmdMap.values()].sort((a, b) => b.count - a.count || b.sessions - a.sessions).slice(0, 40);
+  let toolTokenTotal = 0;
+  for (const t of toolMap.values()) {
+    if (t.tokens > 0) toolTokenTotal += t.tokens;
+  }
   const toolTokenTally = [...toolMap.values()].filter((t) => t.tokens > 0).sort((a, b) => b.tokens - a.tokens || b.count - a.count).slice(0, 15);
+  let skillTokenTotal = 0;
+  for (const sk of skillMap.values()) {
+    if (sk.tokens > 0) skillTokenTotal += sk.tokens;
+  }
   const skillTokenTally = [...skillMap.values()].filter((sk) => sk.tokens > 0).sort((a, b) => b.tokens - a.tokens || b.count - a.count).slice(0, 15).map((sk) => {
     const cat = skillCatalog.get(sk.name);
     return { ...sk, description: cat?.description, path: cat?.path };
   });
+  let cmdDurationTotal = 0;
+  for (const c of cmdMap.values()) {
+    if (c.durationMs > 0) cmdDurationTotal += c.durationMs;
+  }
   const cmdDurationTally = [...cmdMap.values()].sort((a, b) => b.durationMs - a.durationMs || b.count - a.count).slice(0, 15);
   const models = [...modelMap.values()].sort((a, b) => b.tokens - a.tokens || b.calls - a.calls).slice(0, 20).map((m) => {
     const { timedOutputTokens, ...row } = m;
@@ -6439,6 +6454,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     daily7,
     trend,
     trendUnit,
+    ...trendTruncated ? { trendTruncated: true } : {},
     heatmap56,
     heatmap,
     tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
@@ -6459,8 +6475,11 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     tools,
     commands,
     toolTokenTally,
+    toolTokenTotal,
     skillTokenTally,
+    skillTokenTotal,
     cmdDurationTally,
+    cmdDurationTotal,
     models,
     categoryTopSessions,
     cacheSurvival,
@@ -6762,6 +6781,40 @@ function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, l
 var fleetSnapCache = /* @__PURE__ */ new Map();
 var FLEET_CACHE_IDLE_TTL_MS = 2e4;
 var FLEET_CACHE_RUNNING_TTL_MS = 5e3;
+var NARRATOR_NAME_RE = /^narrator(?:-(\d+))?$/i;
+function pickNarratorConvIds(members) {
+  if (!isPlainRecord(members)) return [];
+  const found = [];
+  for (const [name, m] of Object.entries(members)) {
+    if (!isPlainRecord(m)) continue;
+    const cid = typeof m.conversation_id === "string" ? m.conversation_id : "";
+    if (!cid || !ID_RE.test(cid)) continue;
+    const role = typeof m.role === "string" ? m.role.trim().toLowerCase() : "";
+    const nameMatch = NARRATOR_NAME_RE.exec(name);
+    if (role !== "narrator" && !nameMatch) continue;
+    const rankMatch = nameMatch || /-(\d+)$/.exec(name);
+    const rank = rankMatch?.[1] ? Number(rankMatch[1]) : 1;
+    found.push({ id: cid, killed: m.killed === true ? 1 : 0, rank });
+  }
+  found.sort((a, b) => a.killed - b.killed || b.rank - a.rank);
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const item of found) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item.id);
+  }
+  return out;
+}
+function getSwarmViewCandidatePaths(swarm) {
+  const primary = join7(swarm.swarmDir, "view.json");
+  const paths = [primary];
+  for (const narratorConvId of pickNarratorConvIds(swarm.membersFile.members)) {
+    const narratorView = join7(swarm.appData, "brain", narratorConvId, "swarm_view", "view.json");
+    if (narratorView !== primary) paths.push(narratorView);
+  }
+  return paths;
+}
 function statSig(path) {
   try {
     const st = statSync6(path);
@@ -6777,7 +6830,7 @@ function resolveTranscriptAcrossDirs(appDataDirs, convId) {
   }
   return null;
 }
-function computeFleetFingerprint(appDataDirs, convId, agentIds, swarmDir, nowMs = Date.now()) {
+function computeFleetFingerprint(appDataDirs, convId, agentIds, swarmDir, nowMs = Date.now(), swarmViewPaths) {
   const parts = [convId];
   for (const id of agentIds) {
     const resolved = resolveTranscriptAcrossDirs(appDataDirs, id);
@@ -6788,8 +6841,10 @@ function computeFleetFingerprint(appDataDirs, convId, agentIds, swarmDir, nowMs 
     );
   }
   if (swarmDir) {
+    const viewPaths = swarmViewPaths && swarmViewPaths.length > 0 ? swarmViewPaths : [join7(swarmDir, "view.json")];
+    const viewSig = viewPaths.map((p) => `${p}=${statSig(p)}`).join(",");
     parts.push(
-      `sw:${swarmDir}:${statSig(join7(swarmDir, "members.json"))}:${statSig(join7(swarmDir, "board.jsonl"))}:${statSig(join7(swarmDir, "view.json"))}`
+      `sw:${swarmDir}:${statSig(join7(swarmDir, "members.json"))}:${statSig(join7(swarmDir, "board.jsonl"))}:${viewSig}`
     );
   } else {
     parts.push("sw:none");
@@ -6823,7 +6878,14 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       const quickSwarmDir = coordSwarm?.swarmDir || rootCoordSwarm?.swarmDir || memRef?.swarmDir;
       const swarmAligned = existing.swarmDir ? !coordSwarm || existing.swarmDir === coordSwarm.swarmDir : !quickSwarmDir;
       if (swarmAligned) {
-        const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir, checkNowMs);
+        const fp = computeFleetFingerprint(
+          appDataDirs,
+          convId,
+          existing.agentIds,
+          existing.swarmDir,
+          checkNowMs,
+          existing.swarmViewPaths
+        );
         if (fp === existing.fingerprint) {
           return existing.snapshot;
         }
@@ -7157,6 +7219,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     );
     if (!dup) events.push(rep);
   }
+  const swarmViewPaths = swarm ? getSwarmViewCandidatePaths(swarm) : void 0;
   if (swarm) {
     const boardPath = join7(swarm.swarmDir, "board.jsonl");
     if (existsSync4(boardPath)) {
@@ -7202,7 +7265,9 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       } catch {
       }
     }
-    const viewFile = readJsonSafe(join7(swarm.swarmDir, "view.json"));
+    const viewCandidates = swarmViewPaths;
+    const chosenViewPath = viewCandidates.find((p) => existsSync4(p)) || viewCandidates[0];
+    const viewFile = readJsonSafe(chosenViewPath);
     if (isPlainRecord(viewFile) && Array.isArray(viewFile.workstreams)) {
       const seenWsIds = /* @__PURE__ */ new Set();
       for (const rawWs of viewFile.workstreams) {
@@ -7239,7 +7304,14 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   const hasSubagents = agents.length > 1 && !swarm;
   const hasNonSwarmSubagents = Boolean(swarm && orderedIds.some((id) => !swarmMemberIds.has(id)));
   const source = hasNonSwarmSubagents ? "hybrid" : swarm ? "swarm" : hasSubagents || agents.length > 1 ? "subagents" : "none";
-  const fingerprint = computeFleetFingerprint(appDataDirs, convId, orderedIds, swarm?.swarmDir, buildNowMs);
+  const fingerprint = computeFleetFingerprint(
+    appDataDirs,
+    convId,
+    orderedIds,
+    swarm?.swarmDir,
+    buildNowMs,
+    swarmViewPaths
+  );
   const snapshot = {
     rootId,
     currentId: convId,
@@ -7262,6 +7334,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       builtAt: buildNowMs,
       agentIds: orderedIds,
       swarmDir: swarm?.swarmDir,
+      swarmViewPaths,
       snapshot
     });
     if (fleetSnapCache.size > 24) {
@@ -8136,7 +8209,7 @@ app.api(
     const projectId = meta?.projectId || wsRoot || void 0;
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ""}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
-    const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}:${r.estTokens}`).join(",")}` : "";
+    const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}:${r.estTokens}:${r.mtimeMs || 0}`).join(",")}` : "";
     const subTag = subagentUsage ? `${subagentUsage.count}:${subagentUsage.truncated ? 1 : 0}:${subagentUsage.billedTokens}:${subagentUsage.inputTokens}:${subagentUsage.cacheReadTokens}:${subagentUsage.outputTokens}:${subagentUsage.items.map((it) => `${it.id}:${it.billedTokens}:${it.inputTokens}:${it.cacheReadTokens}:${it.outputTokens}:${it.shortModel}:${it.label}:${it.deleted ? 1 : 0}`).join(",")}` : "";
     const rawEtag = `${snap.etag}|${title}|${running ? "1" : "0"}|${hasFleet ? "1" : "0"}|${proj.name}|${projectId || ""}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}|${subTag}`;
     const etag = createHash3("sha256").update(rawEtag).digest("hex").slice(0, 32);

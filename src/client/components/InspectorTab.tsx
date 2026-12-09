@@ -291,7 +291,9 @@ export function InspectorTab(props: {
       const changed =
         !entry.loading &&
         Boolean(entry.data) &&
-        (latest.bytes !== entry.data!.bytes || latest.estTokens !== entry.data!.estTokens);
+        (latest.bytes !== entry.data!.bytes ||
+          latest.estTokens !== entry.data!.estTokens ||
+          (latest.mtimeMs !== undefined && latest.mtimeMs !== entry.data!.mtimeMs));
       if (manualRefreshed || changed) {
         void loadRule(rulePath, true, true);
       }

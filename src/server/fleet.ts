@@ -449,12 +449,51 @@ interface FleetCacheEntry {
   builtAt: number;
   agentIds: string[];
   swarmDir?: string;
+  swarmViewPaths?: string[];
   snapshot: FleetSnapshot;
 }
 
 const fleetSnapCache = new Map<string, FleetCacheEntry>();
 const FLEET_CACHE_IDLE_TTL_MS = 20_000;
 const FLEET_CACHE_RUNNING_TTL_MS = 5_000;
+const NARRATOR_NAME_RE = /^narrator(?:-(\d+))?$/i;
+
+function pickNarratorConvIds(members: Record<string, SwarmMemberRaw> | undefined): string[] {
+  if (!isPlainRecord(members)) return [];
+  const found: Array<{ id: string; killed: number; rank: number }> = [];
+  for (const [name, m] of Object.entries(members)) {
+    if (!isPlainRecord(m)) continue;
+    const cid = typeof m.conversation_id === 'string' ? m.conversation_id : '';
+    if (!cid || !ID_RE.test(cid)) continue;
+    const role = typeof m.role === 'string' ? m.role.trim().toLowerCase() : '';
+    const nameMatch = NARRATOR_NAME_RE.exec(name);
+    if (role !== 'narrator' && !nameMatch) continue;
+    const rankMatch = nameMatch || /-(\d+)$/.exec(name);
+    const rank = rankMatch?.[1] ? Number(rankMatch[1]) : 1;
+    found.push({ id: cid, killed: m.killed === true ? 1 : 0, rank });
+  }
+  found.sort((a, b) => a.killed - b.killed || b.rank - a.rank);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of found) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item.id);
+  }
+  return out;
+}
+
+function getSwarmViewCandidatePaths(
+  swarm: Pick<DiscoveredSwarm, 'appData' | 'swarmDir' | 'membersFile'>,
+): string[] {
+  const primary = join(swarm.swarmDir, 'view.json');
+  const paths = [primary];
+  for (const narratorConvId of pickNarratorConvIds(swarm.membersFile.members)) {
+    const narratorView = join(swarm.appData, 'brain', narratorConvId, 'swarm_view', 'view.json');
+    if (narratorView !== primary) paths.push(narratorView);
+  }
+  return paths;
+}
 
 function statSig(path: string): string {
   try {
@@ -479,6 +518,7 @@ function computeFleetFingerprint(
   agentIds: readonly string[],
   swarmDir?: string,
   nowMs = Date.now(),
+  swarmViewPaths?: readonly string[],
 ): string {
   const parts: string[] = [convId];
   for (const id of agentIds) {
@@ -491,8 +531,10 @@ function computeFleetFingerprint(
     );
   }
   if (swarmDir) {
+    const viewPaths = swarmViewPaths && swarmViewPaths.length > 0 ? swarmViewPaths : [join(swarmDir, 'view.json')];
+    const viewSig = viewPaths.map((p) => `${p}=${statSig(p)}`).join(',');
     parts.push(
-      `sw:${swarmDir}:${statSig(join(swarmDir, 'members.json'))}:${statSig(join(swarmDir, 'board.jsonl'))}:${statSig(join(swarmDir, 'view.json'))}`,
+      `sw:${swarmDir}:${statSig(join(swarmDir, 'members.json'))}:${statSig(join(swarmDir, 'board.jsonl'))}:${viewSig}`,
     );
   } else {
     parts.push('sw:none');
@@ -543,7 +585,14 @@ export async function buildFleetSnapshot(
         ? !coordSwarm || existing.swarmDir === coordSwarm.swarmDir
         : !quickSwarmDir;
       if (swarmAligned) {
-        const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir, checkNowMs);
+        const fp = computeFleetFingerprint(
+          appDataDirs,
+          convId,
+          existing.agentIds,
+          existing.swarmDir,
+          checkNowMs,
+          existing.swarmViewPaths,
+        );
         if (fp === existing.fingerprint) {
           return existing.snapshot;
         }
@@ -947,6 +996,7 @@ export async function buildFleetSnapshot(
   }
 
   // Merge Native Swarm board.jsonl & view.json workstreams if present
+  const swarmViewPaths = swarm ? getSwarmViewCandidatePaths(swarm) : undefined;
   if (swarm) {
     const boardPath = join(swarm.swarmDir, 'board.jsonl');
     if (existsSync(boardPath)) {
@@ -997,7 +1047,9 @@ export async function buildFleetSnapshot(
       }
     }
 
-    const viewFile = readJsonSafe<SwarmViewFile>(join(swarm.swarmDir, 'view.json'));
+    const viewCandidates = swarmViewPaths!;
+    const chosenViewPath = viewCandidates.find((p) => existsSync(p)) || viewCandidates[0];
+    const viewFile = readJsonSafe<SwarmViewFile>(chosenViewPath);
     if (isPlainRecord(viewFile) && Array.isArray(viewFile.workstreams)) {
       const seenWsIds = new Set<string>();
       for (const rawWs of viewFile.workstreams) {
@@ -1058,7 +1110,14 @@ export async function buildFleetSnapshot(
           ? 'subagents'
           : 'none';
 
-  const fingerprint = computeFleetFingerprint(appDataDirs, convId, orderedIds, swarm?.swarmDir, buildNowMs);
+  const fingerprint = computeFleetFingerprint(
+    appDataDirs,
+    convId,
+    orderedIds,
+    swarm?.swarmDir,
+    buildNowMs,
+    swarmViewPaths,
+  );
   const snapshot: FleetSnapshot = {
     rootId,
     currentId: convId,
@@ -1081,6 +1140,7 @@ export async function buildFleetSnapshot(
       builtAt: buildNowMs,
       agentIds: orderedIds,
       swarmDir: swarm?.swarmDir,
+      swarmViewPaths,
       snapshot,
     });
     if (fleetSnapCache.size > 24) {

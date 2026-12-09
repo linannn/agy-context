@@ -505,7 +505,7 @@ export function getLocalConfigRef(
       } catch {
         uri = null;
       }
-      return { path: p, label: label || basename(p), bytes: st.size, estTokens, scope, uri };
+      return { path: p, label: label || basename(p), bytes: st.size, estTokens, mtimeMs: st.mtimeMs, scope, uri };
     } catch {
       return null;
     }
@@ -703,6 +703,7 @@ export function loadRuleDetail(
       uri: matched.uri,
       bytes: st.size,
       estTokens: matched.estTokens,
+      mtimeMs: st.mtimeMs,
       content,
       truncatedDisplay,
     };

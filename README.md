@@ -28,7 +28,7 @@ Long coding sessions with AI agents quickly accumulate tool outputs, workspace r
 - **Interactive Apache ECharts Timeline (`Timeline`)**:
   - Smooth continuous zoom (trackpad pinch, drag-to-zoom brush, quick range presets, and overview DataZoom slider) with `Total` vs. `Delta` metrics, `Cache Hit vs. New Input` and `7-Category` stacked coloring, compaction milestone markers showing freed tokens, clickable bars to pin step details, and a filterable turn/checkpoint stream.
 - **Hotspot Rankings & Two-Level Squarify Treemap (`Hotspots`)**:
-  - Switch between ranked tool groups / Top 30 heaviest calls / active commands and a proportional two-level **Squarify Treemap** of the active window—click any block to jump straight to its full payload in Inspector.
+  - Switch between ranked tool groups / Top 30 heaviest calls / active commands and a proportional two-level **Squarify Treemap** of the active window—click any step block to jump straight to its full payload in Inspector.
 - **Step Browser, Delta Diff & Workspace Rules (`Inspector`)**:
   - Filter by category (`All`, `Rules`, `User`, `Assistant`, `Tool`, `Skill`, `Inject`, `Checkpoint`, `Error`), toggle active-window vs. full-history scope, search across steps, compare step-to-step or cross-compaction **Delta (`Δ`)**, and lazy-load full payloads with Raw / Markdown rendering and one-click copy.
   - Automatically discovers global, plugin, and project Rules (`AGENTS.md`, `GEMINI.md`, `.agent/rules/*.md`, `.gemini/rules/*.md`) for read-only inspection and one-click jump into Antigravity's file viewer.

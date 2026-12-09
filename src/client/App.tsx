@@ -32,7 +32,11 @@ import { TooltipHost } from './components/Tooltip.tsx';
 import { HotspotsTab } from './components/HotspotsTab.tsx';
 import { InspectorTab, type InspectorJump } from './components/InspectorTab.tsx';
 import { FleetView } from './components/FleetView.tsx';
-import { InsightsView } from './components/InsightsView.tsx';
+import {
+  DEFAULT_INSIGHTS_LIST_STATE,
+  InsightsView,
+  type InsightsListState,
+} from './components/InsightsView.tsx';
 import { ConversationPicker } from './components/ConversationPicker.tsx';
 import {
   buildQuotaBadgeSummary,
@@ -87,10 +91,7 @@ export function App() {
 
   const [insights, setInsights] = useState<InsightsSnapshot | null>(null);
   const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>(() => initialHotState.preset || '7d');
-  const [insightsPageState, setInsightsPageState] = useState<{ rangeKey: string; page: number }>({
-    rangeKey: '',
-    page: 1,
-  });
+  const [insightsListState, setInsightsListState] = useState<InsightsListState>(DEFAULT_INSIGHTS_LIST_STATE);
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
 
@@ -826,13 +827,19 @@ export function App() {
   }, []);
 
   const insightsRangeKey = insights ? `${insights.range.preset}:${insights.range.from}:${insights.range.to}` : '';
-  const insightsPage = insightsPageState.rangeKey === insightsRangeKey ? insightsPageState.page : 1;
-  const handleInsightsPageChange = useCallback(
-    (nextPage: number) => {
-      setInsightsPageState({ rangeKey: insightsRangeKey, page: nextPage });
-    },
-    [insightsRangeKey],
-  );
+  const effectiveInsightsListState = useMemo<InsightsListState>(() => {
+    if (!insightsRangeKey || !insightsListState.rangeKey || insightsListState.rangeKey === insightsRangeKey) {
+      return insightsListState;
+    }
+    return {
+      ...insightsListState,
+      rangeKey: insightsRangeKey,
+      page: 1,
+      selectedDay: null,
+      selectedProject: null,
+      selectedPick: null,
+    };
+  }, [insightsListState, insightsRangeKey]);
 
   const visibleSessionError =
     sessionError && (!activeTargetConv || !sessionError.convId || sessionError.convId === activeTargetConv)
@@ -1252,8 +1259,8 @@ export function App() {
             autoExpandCacheGuard={scrollCacheGuardNonce > 0}
             preset={insightsPreset}
             onPresetChange={setInsightsPreset}
-            page={insightsPage}
-            onPageChange={handleInsightsPageChange}
+            listState={effectiveInsightsListState}
+            onListStateChange={setInsightsListState}
             onRefresh={() => {
               void loadInsightsNow(true);
               void loadUsageNow(true);

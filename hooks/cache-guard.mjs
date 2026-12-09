@@ -130,11 +130,35 @@ function loadCacheGuardConfig(env = process.env, configFilePath, overrides) {
   const settings = readCacheGuardSettingsSync(p);
   return buildCacheGuardConfig(settings, overrides);
 }
-var SLASH_COMMAND_RE = /^\/[a-zA-Z][\w-]*(?:\s|$)/;
+var SLASH_COMMAND_RE = /^\/([a-zA-Z][\w-]*)(?:\s|$)/;
+var TOP_LEVEL_PATH_SEGMENTS = /* @__PURE__ */ new Set([
+  "tmp",
+  "var",
+  "etc",
+  "usr",
+  "opt",
+  "bin",
+  "sbin",
+  "dev",
+  "proc",
+  "sys",
+  "home",
+  "mnt",
+  "media",
+  "srv",
+  "private",
+  "users",
+  "volumes",
+  "library",
+  "applications",
+  "system"
+]);
 function isSlashCommand(input) {
   const trimmed = input.trim();
   if (!trimmed.startsWith("/")) return false;
-  return SLASH_COMMAND_RE.test(trimmed);
+  const match = SLASH_COMMAND_RE.exec(trimmed);
+  if (!match) return false;
+  return !TOP_LEVEL_PATH_SEGMENTS.has(match[1].toLowerCase());
 }
 function isCliTranscriptPath(transcriptPath) {
   if (!transcriptPath) return false;

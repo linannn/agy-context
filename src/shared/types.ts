@@ -34,6 +34,7 @@ export interface LocalConfigRule {
   label: string;
   bytes: number;
   estTokens: number;
+  mtimeMs?: number;
   scope: RuleScope;
   uri: string | null;
 }
@@ -55,6 +56,7 @@ export interface RuleDetailResponse {
   uri: string | null;
   bytes: number;
   estTokens: number;
+  mtimeMs?: number;
   content: string;
   truncatedDisplay: boolean;
 }
@@ -705,6 +707,7 @@ export interface InsightsSnapshot {
   daily7: InsightsDailyPoint[];
   trend: InsightsDailyPoint[];
   trendUnit: 'hour' | 'day' | 'week';
+  trendTruncated?: boolean;
   heatmap56: InsightsDailyPoint[];
   heatmap: InsightsDailyPoint[];
   tokenBreakdown: Array<{ key: BilledCategory; value: number }>;
@@ -714,8 +717,11 @@ export interface InsightsSnapshot {
   tools: InsightsTallyRow[];
   commands: InsightsTallyRow[];
   toolTokenTally: InsightsTallyRow[];
+  toolTokenTotal?: number;
   skillTokenTally: InsightsTallyRow[];
+  skillTokenTotal?: number;
   cmdDurationTally: InsightsTallyRow[];
+  cmdDurationTotal?: number;
   models: InsightsModelRow[];
   categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>>;
   cacheSurvival?: CacheSurvivalSummary;

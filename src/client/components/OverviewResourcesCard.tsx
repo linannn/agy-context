@@ -41,8 +41,7 @@ export function OverviewResourcesCard(props: {
       }
     >();
     for (const op of snap.fileOps) {
-      if (!op.inActiveWindow) continue;
-      if (op.kind === 'write' && op.err) continue;
+      if (!op.inActiveWindow || op.err) continue;
       const key = op.path || op.name;
       const cur = map.get(key) || {
         path: op.path,
@@ -57,12 +56,10 @@ export function OverviewResourcesCard(props: {
         lastSeq: op.seq,
       };
       if (op.kind === 'read' || op.kind === 'image') cur.reads += 1;
-      else if (op.kind === 'write' && !op.err) cur.writes += 1;
+      else if (op.kind === 'write') cur.writes += 1;
       else if (op.kind === 'search') cur.searches += 1;
-      if (!op.err) {
-        cur.added += op.added;
-        cur.removed += op.removed;
-      }
+      cur.added += op.added;
+      cur.removed += op.removed;
       cur.tokens += op.tokens;
       cur.lastSeq = Math.max(cur.lastSeq, op.seq);
       if (!cur.uri && op.uri) cur.uri = op.uri;

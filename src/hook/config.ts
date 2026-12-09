@@ -87,14 +87,39 @@ export function loadCacheGuardConfig(
 
 /**
  * Match genuine slash commands such as `/compact`, `/compact keep X`, `/plan`, `/clear`,
- * without misclassifying Unix paths like `/tmp/spec.md read this` (which contain a second `/`).
+ * without misclassifying Unix paths like `/tmp/spec.md read this` (second `/`)
+ * or single-segment top-level system paths like `/tmp check logs`.
  */
-const SLASH_COMMAND_RE = /^\/[a-zA-Z][\w-]*(?:\s|$)/;
+const SLASH_COMMAND_RE = /^\/([a-zA-Z][\w-]*)(?:\s|$)/;
+const TOP_LEVEL_PATH_SEGMENTS = new Set([
+  'tmp',
+  'var',
+  'etc',
+  'usr',
+  'opt',
+  'bin',
+  'sbin',
+  'dev',
+  'proc',
+  'sys',
+  'home',
+  'mnt',
+  'media',
+  'srv',
+  'private',
+  'users',
+  'volumes',
+  'library',
+  'applications',
+  'system',
+]);
 
 export function isSlashCommand(input: string): boolean {
   const trimmed = input.trim();
   if (!trimmed.startsWith('/')) return false;
-  return SLASH_COMMAND_RE.test(trimmed);
+  const match = SLASH_COMMAND_RE.exec(trimmed);
+  if (!match) return false;
+  return !TOP_LEVEL_PATH_SEGMENTS.has(match[1].toLowerCase());
 }
 
 /**

@@ -1154,16 +1154,16 @@ export function buildContextSnapshot(
       }
     }
 
-    // Determine LLM generation duration: from stepStartMs to earliestToolStart (if tools ran) or s.time -> next non-idle event
+    // Determine LLM generation duration: from stepStartMs to earliestToolStart (if tools ran) or s.time.
+    // Requests without a reliable sub-idle interval (same-second timestamps or >= IDLE_GAP_MS gaps)
+    // keep llmMs = 0 so both numerator (timedOutputTokens) and denominator exclude them from tps,
+    // while full outputTokens still count toward billing ledgers.
     let llmMs = 0;
     if (s.time > 0) {
       const llmEnd = Number.isFinite(earliestToolStart) && earliestToolStart >= s.time ? earliestToolStart : s.time;
       const rawLlm = llmEnd - stepStartMs;
       if (rawLlm > 0 && rawLlm < IDLE_GAP_MS) {
         llmMs = rawLlm;
-      } else if (s.outputTokens > 0) {
-        // Fallback when planner & preceding step share identical second timestamp
-        llmMs = Math.max(200, Math.min(2000, Math.round(s.outputTokens * 12)));
       }
     }
     const toolBusyMs = mergeBusyIntervals(toolIntervals);
@@ -1625,8 +1625,9 @@ export function buildContextSnapshot(
   let fileSearches = 0;
   let fileImages = 0;
   for (const op of fileOps) {
+    if (op.err) continue;
     if (op.kind === 'read') fileReads++;
-    else if (op.kind === 'write' && !op.err) fileWrites++;
+    else if (op.kind === 'write') fileWrites++;
     else if (op.kind === 'search') fileSearches++;
     else if (op.kind === 'image') fileImages++;
   }
