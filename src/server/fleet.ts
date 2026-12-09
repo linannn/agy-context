@@ -426,19 +426,22 @@ function deriveStatus(
   lastStatus?: string,
   isSwarmMember = false,
   tailIsFresh = false,
+  isRoot = false,
 ): FleetAgentStatus {
   if (killed) return 'killed';
   if (runState === 'RUN_STATE_RUNNING') return 'running';
   if (hasError) return 'failed';
+  const isTerminalStep = TERMINAL_STEP_STATUSES.has((lastStatus || '').toUpperCase());
   const explicitlyIdle = Boolean(runState) && runState !== 'RUN_STATE_UNSPECIFIED';
   const hasInFlightTail =
     tailIsFresh &&
-    !TERMINAL_STEP_STATUSES.has((lastStatus || '').toUpperCase()) &&
+    !isTerminalStep &&
     (lastStatus === 'RUNNING' ||
       lastStatus === 'PENDING' ||
       (lastType === 'PLANNER_RESPONSE' && lastAssistantKind === 'tool'));
   if (!explicitlyIdle && hasInFlightTail) return 'running';
   if (isSwarmMember) return 'waiting';
+  if (isTerminalStep) return isRoot ? 'idle' : 'killed';
   if (lastType === 'PLANNER_RESPONSE' && lastAssistantKind !== 'tool') return 'done';
   if (lastType === 'GENERIC' && lastTool === 'send_message' && lastStatus === 'DONE') return 'done';
   return 'idle';
@@ -826,6 +829,7 @@ export async function buildFleetSnapshot(
         lastNode?.status,
         swarmMemberIds.has(id),
         tailIsFresh,
+        isRoot,
       ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),

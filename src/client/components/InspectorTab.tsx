@@ -471,13 +471,13 @@ export function InspectorTab(props: {
   const matchingRules = useMemo<LocalConfigRule[]>(() => {
     if (deltaMode) return [];
     const q = search.trim().toLowerCase();
-    const showInAll = filterType === 'all' && (q.length > 0 || sort === 'tokens-desc');
+    const showInAll = filterType === 'all' && q.length > 0;
     if (filterType !== 'rules' && !showInAll) return [];
     return rulesList.filter((r) => {
       if (!q) return true;
       return `${r.label} ${r.path} ${SCOPE_LABEL[r.scope]} rule`.toLowerCase().includes(q);
     });
-  }, [rulesList, filterType, search, sort, deltaMode]);
+  }, [rulesList, filterType, search, deltaMode]);
 
   const matchingNodes = useMemo(() => {
     if (filterType === 'rules') return [];
@@ -512,7 +512,7 @@ export function InspectorTab(props: {
 
   const visible = matchingNodes.slice(0, limit);
   const showRulesBanner =
-    filterType === 'all' && !deltaMode && !search.trim() && sort !== 'tokens-desc' && rulesList.length > 0;
+    filterType === 'all' && !deltaMode && !search.trim() && rulesList.length > 0;
   const rulesEstSum = useMemo(() => matchingRules.reduce((a, r) => a + r.estTokens, 0), [matchingRules]);
   const statusShort =
     filterType === 'rules'

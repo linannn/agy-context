@@ -139,6 +139,8 @@ export function InsightsView(props: {
     });
   }, [rangeKey, setListState]);
 
+  const sessionProjectKey = (s: InsightsSnapshot['sessions'][number]) => s.projectKey || s.project;
+
   const filteredSessions = useMemo(() => {
     if (!data) return [];
     const q = search.trim().toLowerCase();
@@ -146,7 +148,7 @@ export function InsightsView(props: {
       if (coverage === 'active' && s.archived) return false;
       if (coverage === 'archived' && !s.archived) return false;
       if (selectedDay && !s.days.includes(selectedDay)) return false;
-      if (selectedProject && s.project !== selectedProject) return false;
+      if (selectedProject && sessionProjectKey(s) !== selectedProject) return false;
       if (selectedPick) {
         if (selectedPick.kind === 'model') {
           const matched = Array.isArray(s.modelNames)
@@ -186,23 +188,25 @@ export function InsightsView(props: {
   }, [data]);
 
   const liveProjectChips = useMemo(() => {
-    if (!data) return [] as Array<{ name: string; count: number; path?: string }>;
-    const counts = new Map<string, { count: number; path?: string }>();
+    if (!data) return [] as Array<{ key: string; name: string; count: number; path?: string }>;
+    const counts = new Map<string, { name: string; count: number; path?: string }>();
     for (const s of data.sessions) {
-      const prev = counts.get(s.project);
+      const key = sessionProjectKey(s);
+      const prev = counts.get(key);
       if (prev) prev.count += 1;
-      else counts.set(s.project, { count: 1, path: s.projectPath });
+      else counts.set(key, { name: s.project, count: 1, path: s.projectPath });
     }
-    const ordered: Array<{ name: string; count: number; path?: string }> = [];
+    const ordered: Array<{ key: string; name: string; count: number; path?: string }> = [];
     for (const p of data.projects) {
-      const hit = counts.get(p.name);
+      const pKey = p.key || p.name;
+      const hit = counts.get(pKey);
       if (hit && hit.count > 0) {
-        ordered.push({ name: p.name, count: hit.count, path: p.path || hit.path });
-        counts.delete(p.name);
+        ordered.push({ key: pKey, name: p.name, count: hit.count, path: p.path || hit.path });
+        counts.delete(pKey);
       }
     }
-    for (const [name, info] of counts.entries()) {
-      ordered.push({ name, count: info.count, path: info.path });
+    for (const [key, info] of counts.entries()) {
+      ordered.push({ key, name: info.name, count: info.count, path: info.path });
     }
     return ordered;
   }, [data]);
@@ -524,8 +528,9 @@ export function InsightsView(props: {
           title={t('insights.projects')}
           rows={data.projects}
           selected={selectedProject}
-          onPick={(name) => {
-            updateListState((prev) => ({ selectedProject: prev.selectedProject === name ? null : name, page: 1 }));
+          keyOf={(r) => r.key || r.name}
+          onPick={(projKey) => {
+            updateListState((prev) => ({ selectedProject: prev.selectedProject === projKey ? null : projKey, page: 1 }));
             setSessionsOpen(true);
           }}
           valueOf={(r) => r.tokens || 0}
@@ -669,9 +674,17 @@ export function InsightsView(props: {
           <>
             {/* Dedicated active cross-chart filter row (never pushes header controls around) */}
             {(() => {
+              const selectedProjEntry = selectedProject
+                ? liveProjectChips.find((p) => p.key === selectedProject) ||
+                  data.projects.find((p) => (p.key || p.name) === selectedProject)
+                : null;
+              const selectedProjectLabel = selectedProjEntry?.name || selectedProject || '';
+              const selectedProjectTitle = selectedProjEntry?.path
+                ? `项目 ${selectedProjectLabel}\n${selectedProjEntry.path}`
+                : `项目 ${selectedProjectLabel}`;
               const projectHiddenFromPills =
                 Boolean(selectedProject) &&
-                (liveProjectChips.length <= 1 || !liveProjectChips.slice(0, 10).some((p) => p.name === selectedProject));
+                (liveProjectChips.length <= 1 || !liveProjectChips.slice(0, 10).some((p) => p.key === selectedProject));
               if (!selectedDay && !selectedPick && !projectHiddenFromPills) return null;
               return (
                 <div className="lc-ov-active-filters">
@@ -693,12 +706,12 @@ export function InsightsView(props: {
                     <button
                       type="button"
                       className="lc-ov-day-chip"
-                      title={`项目 ${selectedProject}`}
+                      title={selectedProjectTitle}
                       onClick={() => {
                         updateListState({ selectedProject: null, page: 1 });
                       }}
                     >
-                      <span className="lc-chip-text">项目 {selectedProject}</span>
+                      <span className="lc-chip-text">项目 {selectedProjectLabel}</span>
                       <span className="lc-chip-tail" aria-hidden="true">×</span>
                     </button>
                   ) : null}
@@ -743,13 +756,13 @@ export function InsightsView(props: {
                 </button>
                 {liveProjectChips.slice(0, 10).map((p) => (
                   <button
-                    key={p.name}
+                    key={p.key}
                     type="button"
-                    className={`lc-ov-chip ${selectedProject === p.name ? 'lc-ov-chip-on' : ''}`}
+                    className={`lc-ov-chip ${selectedProject === p.key ? 'lc-ov-chip-on' : ''}`}
                     title={p.path || p.name}
                     onClick={() => {
                       updateListState((prev) => ({
-                        selectedProject: prev.selectedProject === p.name ? null : p.name,
+                        selectedProject: prev.selectedProject === p.key ? null : p.key,
                         page: 1,
                       }));
                     }}
@@ -765,8 +778,8 @@ export function InsightsView(props: {
               <div className="lc-empty">
                 {selectedProject &&
                 k.deletedSessions > 0 &&
-                data.projects.some((p) => p.name === selectedProject) &&
-                !liveProjectChips.some((p) => p.name === selectedProject)
+                data.projects.some((p) => (p.key || p.name) === selectedProject) &&
+                !liveProjectChips.some((p) => p.key === selectedProject)
                   ? '该项目下的会话已删除，上方统计仍保留其历史汇总'
                   : '—'}
               </div>
@@ -958,14 +971,18 @@ function TallyTile(props: {
   title: string;
   rows: InsightsTallyRow[];
   selected: string | null;
-  onPick: (name: string) => void;
+  keyOf?: (r: InsightsTallyRow) => string;
+  onPick: (key: string) => void;
   valueOf: (r: InsightsTallyRow) => number;
   formatRight: (r: InsightsTallyRow) => string;
 }) {
-  const { title, rows, selected, onPick, valueOf, formatRight } = props;
+  const { title, rows, selected, keyOf, onPick, valueOf, formatRight } = props;
   const [open, setOpen] = useState(false);
   const maxVal = Math.max(1, ...rows.map((r) => valueOf(r)));
-  const topLabel = selected || rows[0]?.name || '';
+  const getKey = (r: InsightsTallyRow) => (keyOf ? keyOf(r) : r.name);
+  const selectedRow = selected ? rows.find((r) => getKey(r) === selected) : undefined;
+  const hasSelectedTop = Boolean(selectedRow || (selected && !keyOf));
+  const topLabel = selectedRow?.name || (selected && !keyOf ? selected : '') || rows[0]?.name || '';
 
   return (
     <Card className={`lc-ov-tile ${open ? '' : 'collapsed'}`}>
@@ -980,7 +997,7 @@ function TallyTile(props: {
         <span className="lc-ov-tile-title">{title}</span>
         <span className="lc-ov-tile-summary">
           {!open && topLabel ? (
-            <span className={`lc-ov-tile-top ${selected ? 'selected' : ''}`}>{topLabel}</span>
+            <span className={`lc-ov-tile-top ${hasSelectedTop ? 'selected' : ''}`}>{topLabel}</span>
           ) : null}
           <span className="lc-ov-tile-cnt">{rows.length}</span>
         </span>
@@ -991,16 +1008,17 @@ function TallyTile(props: {
             <div className="lc-empty">—</div>
           ) : (
             rows.map((r) => {
-              const on = selected === r.name;
+              const rowKey = getKey(r);
+              const on = selected === rowKey;
               const col = nameColor(r.name);
               const pct = Math.max(3, Math.round((valueOf(r) / maxVal) * 100));
               return (
                 <button
-                  key={r.name}
+                  key={rowKey}
                   type="button"
                   className={`lc-ov-tally ${on ? 'lc-ov-tally-on' : ''}`}
                   title={r.path ? `${r.name}\n${r.path}` : r.description || r.name}
-                  onClick={() => onPick(r.name)}
+                  onClick={() => onPick(rowKey)}
                 >
                   <span className="lc-ov-tally-dot" style={{ background: col }} />
                   <span className="lc-ov-tally-name">{r.name}</span>

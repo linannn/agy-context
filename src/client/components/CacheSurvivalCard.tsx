@@ -324,7 +324,7 @@ export function CacheSurvivalCard(props: {
             {buckets.length > 0 ? (
               <div className="lc-cg-bars">
                 <div className="lc-cg-bar-head" aria-hidden="true">
-                  <span>空闲间隔</span>
+                  <span>请求间隔</span>
                   <span>有效存活率</span>
                   <span className="lc-cg-head-pct">比例</span>
                   <span className="lc-cg-head-cnt">存活 / 样本</span>
@@ -337,8 +337,8 @@ export function CacheSurvivalCard(props: {
                   const cutInside = b.maxMin !== null && threshold > b.minMin && threshold < b.maxMin;
                   const tip =
                     b.total > 0
-                      ? `${b.label} 空闲：${fmtNum(b.total)} 次请求中 ${fmtNum(b.alive)} 次缓存仍有效（${pct}%），${fmtNum(b.zero)} 次彻底失效 (cache=0)${lowSample ? '（样本偏少）' : ''}`
-                      : `${b.label} 空闲：当前范围内暂无样本`;
+                      ? `${b.label} 间隔：${fmtNum(b.total)} 次请求中 ${fmtNum(b.alive)} 次缓存仍有效（${pct}%），${fmtNum(b.zero)} 次彻底失效 (cache=0)${lowSample ? '（样本偏少）' : ''}`
+                      : `${b.label} 间隔：当前范围内暂无样本`;
 
                   return (
                     <Fragment key={b.key}>

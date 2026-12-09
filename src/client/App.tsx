@@ -709,13 +709,19 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [snap?.found, snap?.summary?.hasFleet, snap?.conversationId, loadFleetNow]);
 
-  const switchTab = useCallback((next: ActiveTab) => {
-    if (next === 'inspector') setInspectorJump(null);
-    if (next === 'timeline') setTimelineJump(null);
-    if (next !== 'insights') setScrollCacheGuardNonce(0);
-    setTab(next);
-    requestAnimationFrame(scrollPageToTop);
-  }, []);
+  const switchTab = useCallback(
+    (next: ActiveTab) => {
+      if (next === 'inspector') setInspectorJump(null);
+      if (next === 'timeline') setTimelineJump(null);
+      if (next !== 'insights') setScrollCacheGuardNonce(0);
+      if (!manualConv) {
+        setReturnOrigin((prev) => (prev && prev.tab === next ? null : prev));
+      }
+      setTab(next);
+      requestAnimationFrame(scrollPageToTop);
+    },
+    [manualConv],
+  );
 
   const handleOpenCacheGuard = useCallback(() => {
     setTab('insights');
@@ -787,7 +793,8 @@ export function App() {
         setManualConv(nextManual);
         etagRef.current = '';
       }
-      setReturnOrigin(isHost || !fromTab ? null : { tab: fromTab, convId: manualConv });
+      const keepReturn = Boolean(fromTab) && (!isHost || Boolean(manualConv));
+      setReturnOrigin(keepReturn && fromTab ? { tab: fromTab, convId: manualConv } : null);
       setInspectorJump(null);
       setTimelineJump(null);
       setTab('overview');
@@ -1070,15 +1077,19 @@ export function App() {
           </div>
         ) : null}
 
-        {/* Return Banner when inspecting a subagent or non-host conversation */}
-        {manualConv ? (
+        {/* Return Banner when inspecting a subagent or non-host conversation, or returning to a prior history-tab origin */}
+        {manualConv || (returnOrigin && returnOrigin.tab !== tab) ? (
           (() => {
-            const matchedSnap = displaySnap?.conversationId === manualConv ? displaySnap : null;
+            const matchedSnap = !manualConv
+              ? displaySnap
+              : displaySnap?.conversationId === manualConv
+                ? displaySnap
+                : null;
             const ms = matchedSnap?.summary;
-            const showParentBtn = Boolean(ms?.parentConversationId && ms.parentConversationId !== hostConv);
+            const showParentBtn = Boolean(manualConv && ms?.parentConversationId && ms.parentConversationId !== hostConv);
             const showInsightsBtn = returnOrigin?.tab === 'insights' && tab !== 'insights';
             const showFleetBtn = returnOrigin?.tab === 'fleet' && tab !== 'fleet';
-            const showHostBtn = Boolean(hostConv);
+            const showHostBtn = Boolean(manualConv && hostConv);
             const hasActions = showParentBtn || showInsightsBtn || showFleetBtn || showHostBtn;
             if (matchedSnap && !hasActions) return null;
             return (
@@ -1090,6 +1101,8 @@ export function App() {
                     ) : (
                       <>正在切换会话…</>
                     )
+                  ) : !manualConv ? (
+                    <>已切回当前会话</>
                   ) : ms?.parentConversationId ? (
                     <>
                       正在查看子代理
@@ -1140,6 +1153,14 @@ export function App() {
                         onClick={() => handleReturnToHost('overview')}
                       >
                         ← {ms?.parentConversationId && ms.parentConversationId === hostConv ? '返回主会话' : '返回当前会话'}
+                      </button>
+                    ) : !manualConv && returnOrigin ? (
+                      <button
+                        type="button"
+                        className="ci-return-btn secondary"
+                        onClick={() => setReturnOrigin(null)}
+                      >
+                        关闭
                       </button>
                     ) : null}
                   </div>

@@ -1980,7 +1980,7 @@ function isExcludedWorkspacePath(startDir, home, geminiDir) {
   }
   return false;
 }
-function projectNameFromWorkspaceRoot(rootPath) {
+function canonicalProjectPathFromWorkspaceRoot(rootPath) {
   const clean = rootPath.replace(/\/+$/, "");
   if (!clean) return "";
   const home = homedir3().replace(/\/+$/, "");
@@ -1988,12 +1988,16 @@ function projectNameFromWorkspaceRoot(rootPath) {
   const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === ".worktrees" || s === "worktrees"));
   if (wtIdx > 1) {
     const repoPath = segs.slice(0, wtIdx).join("/");
-    if (repoPath && repoPath !== home) {
-      const repo = segs[wtIdx - 1];
-      if (repo) return repo;
+    if (repoPath && repoPath !== home && segs[wtIdx - 1]) {
+      return repoPath;
     }
   }
-  return basename4(clean) || clean;
+  return clean;
+}
+function projectNameFromWorkspaceRoot(rootPath) {
+  const canon = canonicalProjectPathFromWorkspaceRoot(rootPath);
+  if (!canon) return "";
+  return basename4(canon) || canon;
 }
 var MAX_DIR_ASCEND_DEPTH = 24;
 function registerProjectName(projectId, workspaceRoot, authoritative = false) {
@@ -5893,6 +5897,48 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     answers: 0
   };
   const projMap = /* @__PURE__ */ new Map();
+  const projectPathOf = (proj) => {
+    if (!proj.path) return void 0;
+    return canonicalProjectPathFromWorkspaceRoot(proj.path) || proj.path;
+  };
+  const projectKeyOf = (proj) => {
+    return projectPathOf(proj) || proj.id || proj.name;
+  };
+  const disambiguateProjectNames = (entries) => {
+    const byName = /* @__PURE__ */ new Map();
+    for (const e of entries) {
+      const list = byName.get(e.name) || [];
+      list.push(e);
+      byName.set(e.name, list);
+    }
+    const out = /* @__PURE__ */ new Map();
+    for (const [baseName, group] of byName.entries()) {
+      if (group.length <= 1) {
+        if (group[0]) out.set(group[0].key, baseName);
+        continue;
+      }
+      const segs = group.map((e) => e.path ? e.path.replace(/\/+$/, "").split("/").filter(Boolean) : []);
+      for (let i = 0; i < group.length; i++) {
+        const e = group[i];
+        const s = segs[i];
+        if (s.length < 2) {
+          out.set(e.key, `${baseName} (${e.key.slice(0, 6)})`);
+          continue;
+        }
+        let depth = 2;
+        while (depth < s.length) {
+          const cand = s.slice(-depth).join("/");
+          const dup = segs.some(
+            (other, j) => j !== i && other.length >= depth && other.slice(-depth).join("/") === cand
+          );
+          if (!dup) break;
+          depth++;
+        }
+        out.set(e.key, s.slice(-depth).join("/"));
+      }
+    }
+    return out;
+  };
   const skillMap = /* @__PURE__ */ new Map();
   const toolMap = /* @__PURE__ */ new Map();
   const cmdMap = /* @__PURE__ */ new Map();
@@ -6149,20 +6195,23 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         if (ownerProj.id !== "__unlinked__") effProj = ownerProj;
       }
     }
-    const pEntry = projMap.get(effProj.name) || {
+    const effProjKey = projectKeyOf(effProj);
+    const effProjPath = projectPathOf(effProj);
+    const pEntry = projMap.get(effProjKey) || {
+      key: effProjKey,
       name: effProj.name,
       count: 0,
       sessions: 0,
       tokens: 0,
-      path: effProj.path
+      path: effProjPath
     };
     if (!isSubagent) {
       pEntry.count += 1;
       pEntry.sessions += 1;
     }
     pEntry.tokens += sessBilled;
-    if (!pEntry.path && effProj.path) pEntry.path = effProj.path;
-    projMap.set(effProj.name, pEntry);
+    if (!pEntry.path && effProjPath) pEntry.path = effProjPath;
+    projMap.set(effProjKey, pEntry);
     const sessSteps = sliceByDay ? Math.min(s.steps, sessLlmCalls) : s.steps;
     if (isSubagent) {
       subagentBilledTokens += sessBilled;
@@ -6244,17 +6293,20 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const ownerSummary = indexMap.get(ownerId);
     if (!ownerSummary || deletedIds.has(ownerId) || subagentIds.has(ownerId)) continue;
     const info = getResolvedMeta(ownerSummary, false);
-    const pEntry = projMap.get(info.proj.name) || {
+    const ownerProjKey = projectKeyOf(info.proj);
+    const ownerProjPath = projectPathOf(info.proj);
+    const pEntry = projMap.get(ownerProjKey) || {
+      key: ownerProjKey,
       name: info.proj.name,
       count: 0,
       sessions: 0,
       tokens: 0,
-      path: info.proj.path
+      path: ownerProjPath
     };
     pEntry.count += 1;
     pEntry.sessions += 1;
-    if (!pEntry.path && info.proj.path) pEntry.path = info.proj.path;
-    projMap.set(info.proj.name, pEntry);
+    if (!pEntry.path && ownerProjPath) pEntry.path = ownerProjPath;
+    projMap.set(ownerProjKey, pEntry);
     liveMainMap.set(ownerId, {
       ...info,
       billedTokens: 0,
@@ -6273,9 +6325,12 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       cmdNames: /* @__PURE__ */ new Set()
     });
   }
+  const activeProjectRows = [...projMap.values()].filter((p) => p.sessions > 0);
+  const projectDisplayByKey = disambiguateProjectNames(activeProjectRows);
   for (const entry of liveMainMap.values()) {
     const { s, meta, running, archived, proj, title } = entry;
-    const project = proj.name;
+    const projectKey = projectKeyOf(proj);
+    const project = projectDisplayByKey.get(projectKey) || proj.name;
     if (archived) archivedSessions++;
     else activeSessions++;
     const rollup = rollupByOwner.get(s.id);
@@ -6319,6 +6374,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       id: s.id,
       title,
       project,
+      projectKey,
       projectId: meta?.projectId || s.workspaceRoot || void 0,
       projectPath: proj.path,
       createdAt: s.createdAt,
@@ -6356,7 +6412,10 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const totalPrompt = totalInput + totalCacheRead;
   const cacheHitRate = totalPrompt > 0 ? totalCacheRead / totalPrompt : 0;
   const tps = llmMs > 0 && totalTimedOutput > 0 ? Math.round(totalTimedOutput / (llmMs / 1e3) * 10) / 10 : 0;
-  const projects = [...projMap.values()].filter((p) => p.sessions > 0).sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions).slice(0, 30);
+  const projects = activeProjectRows.map((p) => ({
+    ...p,
+    name: projectDisplayByKey.get(p.key) || p.name
+  })).sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions).slice(0, 30);
   const skills = [...skillMap.values()].sort((a, b) => b.count - a.count || b.sessions - a.sessions).slice(0, 40).map((sk) => {
     const cat = skillCatalog.get(sk.name);
     return {
@@ -6766,14 +6825,16 @@ function messageFingerprint(fromId, toId, text) {
 }
 var IN_FLIGHT_TAIL_MAX_AGE_MS = 30 * 6e4;
 var TERMINAL_STEP_STATUSES = /* @__PURE__ */ new Set(["CANCELLED", "CANCELED", "ABORTED", "ERROR", "FAILED"]);
-function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus, isSwarmMember = false, tailIsFresh = false) {
+function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus, isSwarmMember = false, tailIsFresh = false, isRoot = false) {
   if (killed) return "killed";
   if (runState === "RUN_STATE_RUNNING") return "running";
   if (hasError) return "failed";
+  const isTerminalStep = TERMINAL_STEP_STATUSES.has((lastStatus || "").toUpperCase());
   const explicitlyIdle = Boolean(runState) && runState !== "RUN_STATE_UNSPECIFIED";
-  const hasInFlightTail = tailIsFresh && !TERMINAL_STEP_STATUSES.has((lastStatus || "").toUpperCase()) && (lastStatus === "RUNNING" || lastStatus === "PENDING" || lastType === "PLANNER_RESPONSE" && lastAssistantKind === "tool");
+  const hasInFlightTail = tailIsFresh && !isTerminalStep && (lastStatus === "RUNNING" || lastStatus === "PENDING" || lastType === "PLANNER_RESPONSE" && lastAssistantKind === "tool");
   if (!explicitlyIdle && hasInFlightTail) return "running";
   if (isSwarmMember) return "waiting";
+  if (isTerminalStep) return isRoot ? "idle" : "killed";
   if (lastType === "PLANNER_RESPONSE" && lastAssistantKind !== "tool") return "done";
   if (lastType === "GENERIC" && lastTool === "send_message" && lastStatus === "DONE") return "done";
   return "idle";
@@ -7083,7 +7144,8 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         lastNode?.tool,
         lastNode?.status,
         swarmMemberIds.has(id),
-        tailIsFresh
+        tailIsFresh,
+        isRoot
       ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),

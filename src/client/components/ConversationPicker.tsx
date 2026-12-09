@@ -87,14 +87,17 @@ export function ConversationPicker(props: ConversationPickerProps) {
   const handleTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
+      const focusOption = () => {
+        const opts = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]');
+        if (!opts || opts.length === 0) return;
+        const target = e.key === 'ArrowUp' ? opts[opts.length - 1] : opts[0];
+        target?.focus();
+      };
       if (!open) {
         setOpen(true);
-        requestAnimationFrame(() => {
-          const opts = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]');
-          if (!opts || opts.length === 0) return;
-          const target = e.key === 'ArrowUp' ? opts[opts.length - 1] : opts[0];
-          target?.focus();
-        });
+        requestAnimationFrame(focusOption);
+      } else {
+        focusOption();
       }
     } else if (e.key === 'Escape' && open) {
       e.preventDefault();

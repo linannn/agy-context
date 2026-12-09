@@ -7181,3 +7181,196 @@ test('CR round-6 (#6, #10 & #11): rule mtimeMs tracks same-length edits, >16w tr
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('CR round-7 (#6): canceled PLANNER_RESPONSE marks subagent killed/task failed, root idle, and swarm worker waiting', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr7-cancel-fleet-'));
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  resetConversationServiceForTests();
+  try {
+    const appData = join(root, 'app');
+    const parentId = 'aaaa7777-7777-4777-8777-000000000001';
+    const subCanceledId = 'bbbb7777-7777-4777-8777-000000000002';
+    const writeLogs = (id: string, rows: unknown[]) => {
+      const dir = join(appData, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    };
+
+    const ts = new Date().toISOString();
+    writeLogs(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'delegate work' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 1000,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Auditor', TypeName: 'research', Prompt: 'audit' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: ts, content: JSON.stringify({ conversationId: subCanceledId }) },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'CANCELED',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        thinking: 'interrupted root thought',
+      },
+    ]);
+    writeLogs(subCanceledId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'audit' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'CANCELED',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        thinking: 'partial thought before cancel',
+      },
+    ]);
+
+    const snap = await buildFleetSnapshot([appData], parentId, { force: true });
+    const rootAgent = snap.agents.find((a) => a.id === parentId);
+    const subAgent = snap.agents.find((a) => a.id === subCanceledId);
+    const subTask = snap.tasks.find((t) => t.ownerId === subCanceledId);
+    const delEvent = snap.events.find((e) => e.kind === 'delegation' && e.toId === subCanceledId);
+    assert.equal(rootAgent?.status, 'idle', 'canceled root step must be idle rather than done or killed');
+    assert.equal(subAgent?.status, 'killed', 'canceled subagent must not appear done');
+    assert.equal(subTask?.status, 'failed', 'task for canceled subagent must be failed rather than done');
+    assert.equal(delEvent?.status, 'failed');
+
+    // Live swarm member with a canceled turn still waits on the board
+    const coordId = 'cccc7777-7777-4777-8777-000000000003';
+    const workerId = 'dddd7777-7777-4777-8777-000000000004';
+    writeLogs(coordId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'coord' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 500, output_tokens: 20, content: 'ok' },
+    ]);
+    writeLogs(workerId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'work' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'CANCELED', created_at: ts, model: 'gemini-3-pro', thinking: 'stopped mid turn' },
+    ]);
+    const swarmDir = join(appData, 'brain', coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator' },
+          'worker-1': { conversation_id: workerId, role: 'worker', killed: false },
+        },
+      }),
+    );
+
+    const swarmSnap = await buildFleetSnapshot([appData], coordId, { force: true });
+    const swarmWorker = swarmSnap.agents.find((a) => a.id === workerId);
+    assert.equal(swarmWorker?.status, 'waiting', 'live swarm worker stays waiting after canceled turn');
+  } finally {
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    resetConversationServiceForTests();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-7 (#4): same-named git repos stay separate in Insights projects and only disambiguate colliding names', async () => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-cr7-projects-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const repoA = join(root, 'team-a', 'api');
+    const repoAWorktree = join(repoA, '.worktrees', 'feat-x');
+    const repoB = join(root, 'team-b', 'api');
+    const repoSolo = join(root, 'solo-app');
+    for (const repo of [repoA, repoAWorktree, repoB, repoSolo]) {
+      mkdirSync(join(repo, '.git'), { recursive: true });
+      writeFileSync(join(repo, 'index.ts'), 'export const ok = true;\n');
+    }
+
+    const appData = join(root, 'app');
+    const now = Date.now();
+    const writeRepoSession = (convId: string, filePath: string, inputTokens: number, outputTokens: number, offsetMs: number) => {
+      const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const iso0 = new Date(now - offsetMs - 1_000).toISOString();
+      const iso1 = new Date(now - offsetMs).toISOString();
+      writeFileSync(
+        join(dir, 'transcript.jsonl'),
+        [
+          { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso0, content: `check ${filePath}` },
+          {
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: iso1,
+            model: 'gemini-3-pro',
+            input_tokens: inputTokens,
+            cache_read_tokens: 0,
+            output_tokens: outputTokens,
+            tool_calls: [{ name: 'read_file', args: { Path: filePath } }],
+          },
+          { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso1, content: 'export const ok = true;' },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+    };
+
+    const idA1 = 'eeee7777-7777-4777-8777-000000000001';
+    const idA2 = 'eeee7777-7777-4777-8777-000000000002';
+    const idB1 = 'eeee7777-7777-4777-8777-000000000003';
+    const idSolo = 'eeee7777-7777-4777-8777-000000000004';
+    writeRepoSession(idA1, join(repoA, 'index.ts'), 100, 10, 40_000);
+    writeRepoSession(idA2, join(repoAWorktree, 'index.ts'), 40, 5, 30_000);
+    writeRepoSession(idB1, join(repoB, 'index.ts'), 200, 10, 20_000);
+    writeRepoSession(idSolo, join(repoSolo, 'index.ts'), 50, 5, 10_000);
+
+    let ins = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    for (let attempt = 0; attempt < 20 && ins.backfill.running; attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+      ins = buildInsightsSnapshot([appData], { preset: '7d' });
+    }
+    assert.equal(ins.backfill.running, false);
+    assert.equal(ins.projects.length, 3, 'two same-named repos and one unique repo must produce 3 rows');
+
+    const byKey = new Map(ins.projects.map((p) => [p.key, p]));
+    const rowA = byKey.get(repoA);
+    const rowB = byKey.get(repoB);
+    const rowSolo = byKey.get(repoSolo);
+    assert.ok(rowA && rowB && rowSolo);
+    assert.equal(rowA.name, 'team-a/api');
+    assert.equal(rowA.sessions, 2);
+    assert.equal(rowA.tokens, 155);
+    assert.equal(rowA.path, repoA);
+    assert.equal(rowB.name, 'team-b/api');
+    assert.equal(rowB.sessions, 1);
+    assert.equal(rowB.tokens, 210);
+    assert.equal(rowB.path, repoB);
+    assert.equal(rowSolo.name, 'solo-app', 'non-colliding repo keeps concise basename');
+    assert.equal(rowSolo.tokens, 55);
+
+    const sessA1 = ins.sessions.find((s) => s.id === idA1);
+    const sessA2 = ins.sessions.find((s) => s.id === idA2);
+    const sessB1 = ins.sessions.find((s) => s.id === idB1);
+    const sessSolo = ins.sessions.find((s) => s.id === idSolo);
+    assert.equal(sessA1?.projectKey, repoA);
+    assert.equal(sessA1?.project, 'team-a/api');
+    assert.equal(sessA2?.projectKey, repoA, 'worktree session must share canonical parent repo projectKey');
+    assert.equal(sessA2?.project, 'team-a/api');
+    assert.equal(sessB1?.projectKey, repoB);
+    assert.equal(sessB1?.project, 'team-b/api');
+    assert.equal(sessSolo?.projectKey, repoSolo);
+    assert.equal(sessSolo?.project, 'solo-app');
+  } finally {
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

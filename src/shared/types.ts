@@ -606,6 +606,7 @@ export interface InsightsSessionCard {
   id: string;
   title: string;
   project: string;
+  projectKey?: string;
   projectId?: string;
   projectPath?: string;
   createdAt: number;
@@ -642,6 +643,7 @@ export interface InsightsSessionCard {
 }
 
 export interface InsightsTallyRow {
+  key?: string;
   name: string;
   count: number;
   sessions: number;

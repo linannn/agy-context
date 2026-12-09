@@ -129,7 +129,7 @@ function isExcludedWorkspacePath(startDir: string, home: string, geminiDir: stri
   return false;
 }
 
-export function projectNameFromWorkspaceRoot(rootPath: string): string {
+export function canonicalProjectPathFromWorkspaceRoot(rootPath: string): string {
   const clean = rootPath.replace(/\/+$/, '');
   if (!clean) return '';
   const home = homedir().replace(/\/+$/, '');
@@ -137,12 +137,17 @@ export function projectNameFromWorkspaceRoot(rootPath: string): string {
   const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === '.worktrees' || s === 'worktrees'));
   if (wtIdx > 1) {
     const repoPath = segs.slice(0, wtIdx).join('/');
-    if (repoPath && repoPath !== home) {
-      const repo = segs[wtIdx - 1];
-      if (repo) return repo;
+    if (repoPath && repoPath !== home && segs[wtIdx - 1]) {
+      return repoPath;
     }
   }
-  return basename(clean) || clean;
+  return clean;
+}
+
+export function projectNameFromWorkspaceRoot(rootPath: string): string {
+  const canon = canonicalProjectPathFromWorkspaceRoot(rootPath);
+  if (!canon) return '';
+  return basename(canon) || canon;
 }
 
 const MAX_DIR_ASCEND_DEPTH = 24;

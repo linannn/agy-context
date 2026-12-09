@@ -56,6 +56,7 @@ import {
   shortModelName,
   SUBAGENT_DISPATCH_MSG_RE,
 } from './transcriptIO.ts';
+import { canonicalProjectPathFromWorkspaceRoot } from './workspaceConfig.ts';
 
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -2465,7 +2466,51 @@ export function buildInsightsSnapshot(
     answers: 0,
   };
 
-  const projMap = new Map<string, { name: string; count: number; sessions: number; tokens: number; path?: string }>();
+  const projMap = new Map<string, { key: string; name: string; count: number; sessions: number; tokens: number; path?: string }>();
+  const projectPathOf = (proj: { path?: string }): string | undefined => {
+    if (!proj.path) return undefined;
+    return canonicalProjectPathFromWorkspaceRoot(proj.path) || proj.path;
+  };
+  const projectKeyOf = (proj: { id: string; name: string; path?: string }): string => {
+    return projectPathOf(proj) || proj.id || proj.name;
+  };
+  const disambiguateProjectNames = (
+    entries: ReadonlyArray<{ key: string; name: string; path?: string }>,
+  ): Map<string, string> => {
+    const byName = new Map<string, Array<{ key: string; name: string; path?: string }>>();
+    for (const e of entries) {
+      const list = byName.get(e.name) || [];
+      list.push(e);
+      byName.set(e.name, list);
+    }
+    const out = new Map<string, string>();
+    for (const [baseName, group] of byName.entries()) {
+      if (group.length <= 1) {
+        if (group[0]) out.set(group[0].key, baseName);
+        continue;
+      }
+      const segs = group.map((e) => (e.path ? e.path.replace(/\/+$/, '').split('/').filter(Boolean) : []));
+      for (let i = 0; i < group.length; i++) {
+        const e = group[i];
+        const s = segs[i];
+        if (s.length < 2) {
+          out.set(e.key, `${baseName} (${e.key.slice(0, 6)})`);
+          continue;
+        }
+        let depth = 2;
+        while (depth < s.length) {
+          const cand = s.slice(-depth).join('/');
+          const dup = segs.some(
+            (other, j) => j !== i && other.length >= depth && other.slice(-depth).join('/') === cand,
+          );
+          if (!dup) break;
+          depth++;
+        }
+        out.set(e.key, s.slice(-depth).join('/'));
+      }
+    }
+    return out;
+  };
   const skillMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
   const toolMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
   const cmdMap = new Map<string, { name: string; count: number; sessions: number; durationMs: number }>();
@@ -2809,20 +2854,23 @@ export function buildInsightsSnapshot(
       }
     }
 
-    const pEntry = projMap.get(effProj.name) || {
+    const effProjKey = projectKeyOf(effProj);
+    const effProjPath = projectPathOf(effProj);
+    const pEntry = projMap.get(effProjKey) || {
+      key: effProjKey,
       name: effProj.name,
       count: 0,
       sessions: 0,
       tokens: 0,
-      path: effProj.path,
+      path: effProjPath,
     };
     if (!isSubagent) {
       pEntry.count += 1;
       pEntry.sessions += 1;
     }
     pEntry.tokens += sessBilled;
-    if (!pEntry.path && effProj.path) pEntry.path = effProj.path;
-    projMap.set(effProj.name, pEntry);
+    if (!pEntry.path && effProjPath) pEntry.path = effProjPath;
+    projMap.set(effProjKey, pEntry);
 
     const sessSteps = sliceByDay ? Math.min(s.steps, sessLlmCalls) : s.steps;
 
@@ -2910,17 +2958,20 @@ export function buildInsightsSnapshot(
     const ownerSummary = indexMap.get(ownerId);
     if (!ownerSummary || deletedIds.has(ownerId) || subagentIds.has(ownerId)) continue;
     const info = getResolvedMeta(ownerSummary, false);
-    const pEntry = projMap.get(info.proj.name) || {
+    const ownerProjKey = projectKeyOf(info.proj);
+    const ownerProjPath = projectPathOf(info.proj);
+    const pEntry = projMap.get(ownerProjKey) || {
+      key: ownerProjKey,
       name: info.proj.name,
       count: 0,
       sessions: 0,
       tokens: 0,
-      path: info.proj.path,
+      path: ownerProjPath,
     };
     pEntry.count += 1;
     pEntry.sessions += 1;
-    if (!pEntry.path && info.proj.path) pEntry.path = info.proj.path;
-    projMap.set(info.proj.name, pEntry);
+    if (!pEntry.path && ownerProjPath) pEntry.path = ownerProjPath;
+    projMap.set(ownerProjKey, pEntry);
     liveMainMap.set(ownerId, {
       ...info,
       billedTokens: 0,
@@ -2940,9 +2991,13 @@ export function buildInsightsSnapshot(
     });
   }
 
+  const activeProjectRows = [...projMap.values()].filter((p) => p.sessions > 0);
+  const projectDisplayByKey = disambiguateProjectNames(activeProjectRows);
+
   for (const entry of liveMainMap.values()) {
     const { s, meta, running, archived, proj, title } = entry;
-    const project = proj.name;
+    const projectKey = projectKeyOf(proj);
+    const project = projectDisplayByKey.get(projectKey) || proj.name;
     if (archived) archivedSessions++;
     else activeSessions++;
 
@@ -2996,6 +3051,7 @@ export function buildInsightsSnapshot(
       id: s.id,
       title,
       project,
+      projectKey,
       projectId: meta?.projectId || s.workspaceRoot || undefined,
       projectPath: proj.path,
       createdAt: s.createdAt,
@@ -3037,8 +3093,11 @@ export function buildInsightsSnapshot(
   const tps =
     llmMs > 0 && totalTimedOutput > 0 ? Math.round((totalTimedOutput / (llmMs / 1000)) * 10) / 10 : 0;
 
-  const projects: InsightsTallyRow[] = [...projMap.values()]
-    .filter((p) => p.sessions > 0)
+  const projects: InsightsTallyRow[] = activeProjectRows
+    .map((p) => ({
+      ...p,
+      name: projectDisplayByKey.get(p.key) || p.name,
+    }))
     .sort((a, b) => b.tokens - a.tokens || b.sessions - a.sessions)
     .slice(0, 30);
 
