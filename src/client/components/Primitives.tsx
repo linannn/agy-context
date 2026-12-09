@@ -1,6 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { fmtNum, fmtPct } from '../../shared/format.ts';
-import { type TipSpec, useTip } from './Tooltip.tsx';
 
 /* ---------- Icons (crisp 14px line SVGs matching DSH) ---------- */
 export function IconClock() {
@@ -178,7 +177,6 @@ export function SliceList(props: {
     value: number;
     formatted: string;
     title?: string;
-    tip?: TipSpec;
   }>;
   total: number;
   hoverKey: string | null;
@@ -187,7 +185,6 @@ export function SliceList(props: {
   onSelectKey?: (key: string) => void;
   minRows?: number;
 }) {
-  const tip = useTip();
   const hasMinRows = Boolean(props.minRows && props.minRows > 0);
   const listStyle: CSSProperties | undefined = hasMinRows
     ? { minHeight: `${props.minRows! * 21 - 2}px` }
@@ -198,16 +195,13 @@ export function SliceList(props: {
         const pct = props.total > 0 ? (it.value / props.total) * 100 : 0;
         const on = props.hoverKey === it.key || props.activeKey === it.key;
         const dim = (props.hoverKey !== null && props.hoverKey !== it.key) || it.value <= 0;
-        const tipHandlers = it.tip
-          ? tip<HTMLButtonElement>(it.tip, { onMouseEnter: () => props.onHoverKey(it.key) })
-          : { onMouseEnter: () => props.onHoverKey(it.key) };
         return (
           <button
             key={it.key}
             type="button"
             className={`lc-sl-row ${on ? 'lc-sl-row-on' : ''} ${props.activeKey === it.key ? 'lc-sl-row-active' : ''} ${dim ? 'lc-sl-row-dim' : ''}`}
-            title={it.tip ? undefined : it.title || `${it.label}: ${it.formatted} (${fmtPct(pct)})`}
-            {...tipHandlers}
+            title={it.title}
+            onMouseEnter={() => props.onHoverKey(it.key)}
             onClick={() => props.onSelectKey?.(it.key)}
           >
             <span className="lc-sl-dot" style={{ background: it.color }} />

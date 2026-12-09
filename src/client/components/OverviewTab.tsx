@@ -71,17 +71,6 @@ const BUCKET_SHORT: Record<OverviewBucketKey, string> = {
   tool: '工具调用',
 };
 
-const BUCKET_TAG: Record<OverviewBucketKey, string> = {
-  system: '反推',
-  rules: '估算',
-  checkpoint: '精确',
-  user: '归因',
-  inject: '归因',
-  skill: '归因',
-  assistant: '归因',
-  tool: '归因',
-};
-
 const RULES_COLOR = 'var(--cat-rules)';
 const MODEL_PALETTE = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ec4899'];
 
@@ -384,40 +373,18 @@ export function OverviewTab(props: {
       filledCells,
       nonZero.map((p) => p.value),
     );
-    const cells: Array<{ key: OverviewBucketKey | 'free'; color: string; tipSpec: TipSpec }> = [];
+    const cells: Array<{ key: OverviewBucketKey | 'free'; color: string }> = [];
     for (let i = 0; i < nonZero.length; i++) {
       const p = nonZero[i];
-      const tipSpec: TipSpec = {
-        head: BUCKET_LABEL[p.key],
-        rows: [
-          {
-            label: '当前占用',
-            value: fmtCompact(p.value),
-            sub: fmtPct((p.value / effectiveBudget) * 100),
-            color: p.color,
-          },
-        ],
-        foot: '点击跳检视筛选该分类',
-      };
       for (let k = 0; k < counts[i]; k++) {
-        cells.push({ key: p.key, color: p.color, tipSpec });
+        cells.push({ key: p.key, color: p.color });
       }
     }
-    const freeTipSpec: TipSpec = {
-      head: '距自动压缩余量',
-      rows: [
-        {
-          label: '剩余空间',
-          value: fmtCompact(remainToCompact),
-          sub: fmtPct((remainToCompact / effectiveBudget) * 100),
-        },
-      ],
-    };
     while (cells.length < TOTAL_CELLS) {
-      cells.push({ key: 'free', color: '', tipSpec: freeTipSpec });
+      cells.push({ key: 'free', color: '' });
     }
     return cells;
-  }, [parts, used, effectiveBudget, remainToCompact]);
+  }, [parts, used, effectiveBudget]);
 
   const gridOpen = gridOpenConvId === snap.conversationId;
   const hoveredPart = hoverCat ? parts.find((p) => p.key === hoverCat && p.value > 0) || null : null;
@@ -444,17 +411,6 @@ export function OverviewTab(props: {
   }, [barSegments, baseTokens]);
   const baseThresholdPct = (baseTokens / effectiveBudget) * 100;
   const isHoverBase = hoverBase !== null;
-  const baseTipSpec: TipSpec | null =
-    baseTokens > 0
-      ? {
-          head: `新会话起步 ~${fmtCompact(baseTokens)}`,
-          note: `由系统底座与 Rules 构成，占压缩线 ${fmtPct(baseThresholdPct)}`,
-          foot:
-            reclaimableTokens > 0
-              ? `现在换新会话预计可省 ~${fmtCompact(reclaimableTokens)}（不含交接稿）`
-              : '当前基本只占固定底座',
-        }
-      : null;
 
   const cumHitRate = s.sessionCacheHitRate ?? 0;
   const cumHit = (cumHitRate * 100).toFixed(1);
@@ -572,17 +528,6 @@ export function OverviewTab(props: {
               const active = hoverCat === p.key || (isHoverBase && isBaseSeg);
               const segPct = (p.value / effectiveBudget) * 100;
               const segLabel = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)}（占压缩阈值 ${fmtPct(segPct)}）`;
-              const segTip: TipSpec = {
-                head: BUCKET_LABEL[p.key],
-                rows: [
-                  { label: '当前占用', value: fmtCompact(p.value), sub: fmtPct(segPct), color: p.color },
-                  {
-                    label: '占已用比例',
-                    value: fmtPct(usedBreakdownTotal > 0 ? (p.value / usedBreakdownTotal) * 100 : 0),
-                  },
-                ],
-                foot: '点击跳检视筛选该分类',
-              };
               return (
                 <button
                   key={p.key}
@@ -590,13 +535,11 @@ export function OverviewTab(props: {
                   className={`ci-bar-seg ${dimmed ? 'dim' : ''} ${active ? 'on' : ''}`}
                   style={{ width: `${p.widthPct.toFixed(3)}%`, background: p.color }}
                   aria-label={segLabel}
-                  {...tip<HTMLButtonElement>(segTip, {
-                    onMouseEnter: () => {
-                      setHoverFree(false);
-                      setHoverBase(null);
-                      setHoverCat(p.key);
-                    },
-                  })}
+                  onMouseEnter={() => {
+                    setHoverFree(false);
+                    setHoverBase(null);
+                    setHoverCat(p.key);
+                  }}
                   onClick={() => onJumpCategory(p.key)}
                 />
               );
@@ -604,25 +547,11 @@ export function OverviewTab(props: {
             {remainToCompact > 0 ? (
               <span
                 className={`ci-bar-free ${hoverFree ? 'on' : ''}`}
-                {...tip<HTMLSpanElement>(
-                  {
-                    head: '距自动压缩余量',
-                    rows: [
-                      {
-                        label: '剩余空间',
-                        value: fmtCompact(remainToCompact),
-                        sub: fmtPct((remainToCompact / effectiveBudget) * 100),
-                      },
-                    ],
-                  },
-                  {
-                    onMouseEnter: () => {
-                      setHoverCat(null);
-                      setHoverBase(null);
-                      setHoverFree(true);
-                    },
-                  },
-                )}
+                onMouseEnter={() => {
+                  setHoverCat(null);
+                  setHoverBase(null);
+                  setHoverFree(true);
+                }}
               />
             ) : null}
           </div>
@@ -632,21 +561,19 @@ export function OverviewTab(props: {
               className={`ci-base-marker ${isHoverBase ? 'on' : ''}`}
               style={{ left: `${baseLinePct.toFixed(3)}%` }}
               aria-label={`新会话起步约 ${fmtCompact(baseTokens)}，换新会话预计可省约 ${fmtCompact(reclaimableTokens)}`}
-              {...tip<HTMLButtonElement>(baseTipSpec, {
-                onMouseEnter: () => {
-                  setHoverCat(null);
-                  setHoverFree(false);
-                  setHoverBase('line');
-                },
-                onMouseLeave: () => setHoverBase((prev) => (prev === 'line' ? null : prev)),
-                onFocus: (e) => {
-                  if (!e.currentTarget.matches(':focus-visible')) return;
-                  setHoverCat(null);
-                  setHoverFree(false);
-                  setHoverBase('line');
-                },
-                onBlur: () => setHoverBase((prev) => (prev === 'line' ? null : prev)),
-              })}
+              onMouseEnter={() => {
+                setHoverCat(null);
+                setHoverFree(false);
+                setHoverBase('line');
+              }}
+              onMouseLeave={() => setHoverBase((prev) => (prev === 'line' ? null : prev))}
+              onFocus={(e) => {
+                if (!e.currentTarget.matches(':focus-visible')) return;
+                setHoverCat(null);
+                setHoverFree(false);
+                setHoverBase('line');
+              }}
+              onBlur={() => setHoverBase((prev) => (prev === 'line' ? null : prev))}
               onClick={() => onJumpCategory('system')}
             />
           ) : null}
@@ -812,24 +739,22 @@ export function OverviewTab(props: {
                   : hoverCat !== null;
                 const isOn = isFilled ? hoverCat === cell.key : hoverFree;
                 return (
-                    <span
-                      key={idx}
-                      className={`ci-grid-cell ${isFilled ? 'filled' : ''} ${isDim ? 'dim' : ''} ${isOn ? 'on' : ''}`}
-                      style={isFilled ? { background: cell.color } : undefined}
-                      {...tip<HTMLSpanElement>(cell.tipSpec, {
-                        onMouseEnter: () => {
-                          setHoverBase(null);
-                          if (isFilled) {
-                            setHoverFree(false);
-                            setHoverCat(cell.key as OverviewBucketKey);
-                          } else {
-                            setHoverCat(null);
-                            setHoverFree(true);
-                          }
-                        },
-                      })}
-                      onClick={() => isFilled && onJumpCategory(cell.key as OverviewBucketKey)}
-                    />
+                  <span
+                    key={idx}
+                    className={`ci-grid-cell ${isFilled ? 'filled' : ''} ${isDim ? 'dim' : ''} ${isOn ? 'on' : ''}`}
+                    style={isFilled ? { background: cell.color } : undefined}
+                    onMouseEnter={() => {
+                      setHoverBase(null);
+                      if (isFilled) {
+                        setHoverFree(false);
+                        setHoverCat(cell.key as OverviewBucketKey);
+                      } else {
+                        setHoverCat(null);
+                        setHoverFree(true);
+                      }
+                    }}
+                    onClick={() => isFilled && onJumpCategory(cell.key as OverviewBucketKey)}
+                  />
                 );
               })}
             </div>
@@ -847,27 +772,11 @@ export function OverviewTab(props: {
                     key={p.key}
                     type="button"
                     className={`ci-legend-item ${hoverCat === p.key ? 'on' : ''}`}
-                    {...tip<HTMLButtonElement>(
-                      {
-                        head: BUCKET_LABEL[p.key],
-                        rows: [
-                          {
-                            label: '当前占用',
-                            value: fmtCompact(p.value),
-                            sub: fmtPct((p.value / effectiveBudget) * 100),
-                            color: p.color,
-                          },
-                        ],
-                        foot: '点击跳检视筛选该分类',
-                      },
-                      {
-                        onMouseEnter: () => {
-                          setHoverBase(null);
-                          setHoverFree(false);
-                          setHoverCat(p.key);
-                        },
-                      },
-                    )}
+                    onMouseEnter={() => {
+                      setHoverBase(null);
+                      setHoverFree(false);
+                      setHoverCat(p.key);
+                    }}
                     onClick={() => onJumpCategory(p.key)}
                   >
                     <span className="ci-dot" style={{ background: p.color }} />
@@ -879,25 +788,11 @@ export function OverviewTab(props: {
               {remainToCompact > 0 ? (
                 <span
                   className={`ci-legend-item ${hoverFree ? 'on' : ''}`}
-                  {...tip<HTMLSpanElement>(
-                    {
-                      head: '距自动压缩余量',
-                      rows: [
-                        {
-                          label: '剩余空间',
-                          value: fmtCompact(remainToCompact),
-                          sub: fmtPct((remainToCompact / effectiveBudget) * 100),
-                        },
-                      ],
-                    },
-                    {
-                      onMouseEnter: () => {
-                        setHoverBase(null);
-                        setHoverCat(null);
-                        setHoverFree(true);
-                      },
-                    },
-                  )}
+                  onMouseEnter={() => {
+                    setHoverBase(null);
+                    setHoverCat(null);
+                    setHoverFree(true);
+                  }}
                 >
                   <span className="ci-dot free" />
                   <span>距压缩余量 ({fmtCompact(remainToCompact)})</span>
@@ -953,18 +848,7 @@ export function OverviewTab(props: {
             {llmTimeShare > 0 ? ` · 推理占 ${llmTimeShare}%` : ''}
           </span>
         </div>
-        <div
-          className="ci-kpi-card"
-          {...tip({
-            head: '请求与步骤统计',
-            rows: [
-              { label: '模型请求', value: `${fmtCompact(c.steps)} 次` },
-              { label: '自动压缩', value: `${c.compactions} 次` },
-              { label: '活跃 / 总步骤', value: `${fmtCompact(c.activeSteps)} / ${fmtCompact(c.totalSteps)}` },
-              { label: '用户轮数', value: `${fmtCompact(c.turns)} 轮` },
-            ],
-          })}
-        >
+        <div className="ci-kpi-card">
           <span className="ci-label-sm">请求 / 压缩</span>
           <span className="ci-kpi-val">
             {fmtCompact(c.steps)} / {fmtCompact(c.compactions)}
@@ -973,18 +857,7 @@ export function OverviewTab(props: {
             活跃 {fmtCompact(c.activeSteps)} 步 · {fmtCompact(c.turns)} 轮
           </span>
         </div>
-        <div
-          className="ci-kpi-card"
-          {...tip({
-            head: `工具调用 · ${fmtCompact(c.toolCalls)} 次`,
-            rows: [
-              { label: '读文件', value: `${fmtCompact(c.fileReads)} 次` },
-              { label: '写文件', value: `${fmtCompact(c.fileWrites)} 次` },
-              { label: '搜索', value: `${fmtCompact(c.fileSearches)} 次` },
-              { label: '终端命令', value: `${fmtCompact(c.commands)} 次` },
-            ],
-          })}
-        >
+        <div className="ci-kpi-card">
           <span className="ci-label-sm">工具调用</span>
           <span className="ci-kpi-val">{fmtCompact(c.toolCalls)} 次</span>
           <span className="ci-kpi-sub">
@@ -998,18 +871,7 @@ export function OverviewTab(props: {
         <div className="ci-card-head ci-card-head-center">
           <div className="ci-card-head-stack">
             <h2 className="ci-card-title">上下文分类占比</h2>
-            <span
-              className="ci-card-sub ci-card-sub-ellipsis"
-              {...tip({
-                head: isCumulativeBreakdown ? '全会话累计输入分类' : '当前活跃窗口分类',
-                note: isCumulativeBreakdown
-                  ? `统计全会话 ${fmtCompact(cumulativeBreakdown.requestCount)} 次请求的输入累加（共 ${fmtCompact(cumulativeBreakdown.total)}${c.compactions > 0 ? `，含 ${c.compactions} 次压缩前历史` : ''}；不含生成输出）。`
-                  : isEstimated
-                    ? `当前窗口压缩后预估合计约 ${fmtCompact(used)}。`
-                    : `当前活跃窗口已用合计 ${fmtCompact(used)}。`,
-                foot: '点击扇区或条目跳检视',
-              })}
-            >
+            <span className="ci-card-sub ci-card-sub-ellipsis">
               {isCumulativeBreakdown
                 ? cumulativeBreakdown.requestCount > 0
                   ? `累计输入 · ${fmtCompact(cumulativeBreakdown.total)} · ${fmtCompact(cumulativeBreakdown.requestCount)} 次`
@@ -1080,40 +942,13 @@ export function OverviewTab(props: {
                 hoverKey={shownBreakdownHover}
                 onHoverKey={handleBreakdownHover}
                 onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey, isCumulativeBreakdown ? 'all' : 'active')}
-                items={shownBreakdownParts.map((p) => {
-                  const aPct = shownBreakdownTotal > 0 ? (p.value / shownBreakdownTotal) * 100 : 0;
-                  const bPct = (p.value / effectiveBudget) * 100;
-                  const actionHint =
-                    p.key === 'system'
-                      ? rulesList.length > 0
-                        ? '点击查看本地 Rules'
-                        : '反推估算基线'
-                      : isCumulativeBreakdown
-                        ? '点击跳检视（全会话）'
-                        : '点击跳检视';
-                  return {
-                    key: p.key,
-                    label: BUCKET_LABEL[p.key],
-                    color: p.color,
-                    value: p.value,
-                    formatted: fmtCompact(p.value),
-                    tip: {
-                      head: `${BUCKET_LABEL[p.key]} · ${BUCKET_TAG[p.key]}`,
-                      rows: [
-                        {
-                          label: isCumulativeBreakdown ? '累计输入' : '当前占用',
-                          value: fmtCompact(p.value),
-                          sub: fmtPct(aPct),
-                          color: p.color,
-                        },
-                        ...(!isCumulativeBreakdown
-                          ? [{ label: '占压缩阈值', value: fmtPct(bPct) }]
-                          : [{ label: '累计请求数', value: `${fmtCompact(cumulativeBreakdown.requestCount)} 次` }]),
-                      ],
-                      foot: actionHint,
-                    },
-                  };
-                })}
+                items={shownBreakdownParts.map((p) => ({
+                  key: p.key,
+                  label: BUCKET_LABEL[p.key],
+                  color: p.color,
+                  value: p.value,
+                  formatted: fmtCompact(p.value),
+                }))}
               />
             </div>
           </div>
@@ -1124,21 +959,7 @@ export function OverviewTab(props: {
       <section className="ci-card">
         <div className="ci-card-head">
           <h2 className="ci-card-title">会话累计消耗</h2>
-          <div
-            className="ci-usage-main"
-            {...tip({
-              head: `主会话累计消耗 · ${fmtCompact(s.totalBilledTokens)}`,
-              rows: billedIoParts.map((p) => ({
-                label: p.detail,
-                value: fmtCompact(p.value),
-                sub: fmtPct((p.value / billedTotal) * 100),
-                color: p.color,
-              })),
-              foot: `缓存命中率 ${cumHit}%`,
-            })}
-          >
-            {fmtCompact(s.totalBilledTokens)}
-          </div>
+          <div className="ci-usage-main">{fmtCompact(s.totalBilledTokens)}</div>
         </div>
 
         <div
@@ -1157,20 +978,7 @@ export function OverviewTab(props: {
                   width: `${Math.max(0.8, (p.value / billedTotal) * 100).toFixed(2)}%`,
                   background: p.color,
                 }}
-                {...tip<HTMLSpanElement>(
-                  {
-                    head: p.detail,
-                    rows: [
-                      {
-                        label: '主会话消耗',
-                        value: fmtCompact(p.value),
-                        sub: fmtPct((p.value / billedTotal) * 100),
-                        color: p.color,
-                      },
-                    ],
-                  },
-                  { onMouseEnter: () => setHoverIo(p.key) },
-                )}
+                onMouseEnter={() => setHoverIo(p.key)}
               />
             ))}
         </div>
@@ -1183,20 +991,7 @@ export function OverviewTab(props: {
               <span
                 key={p.key}
                 className={`ci-io-item ${on ? 'on' : ''} ${dim ? 'dim' : ''}`}
-                {...tip<HTMLSpanElement>(
-                  {
-                    head: p.detail,
-                    rows: [
-                      {
-                        label: '主会话消耗',
-                        value: fmtCompact(p.value),
-                        sub: fmtPct((p.value / billedTotal) * 100),
-                        color: p.color,
-                      },
-                    ],
-                  },
-                  { onMouseEnter: () => setHoverIo(p.key) },
-                )}
+                onMouseEnter={() => setHoverIo(p.key)}
               >
                 <i style={{ background: p.color }} />
                 <span>{p.label}</span>
@@ -1219,16 +1014,6 @@ export function OverviewTab(props: {
           const subPrompt = su.inputTokens + su.cacheReadTokens;
           const subHitPct = subPrompt > 0 ? (su.cacheReadTokens / subPrompt) * 100 : 0;
           const maxSub = Math.max(1, su.items[0]?.billedTokens || 1);
-          const mainSplitTip: TipSpec = {
-            head: `主会话 · ${fmtCompact(mainBilled)} (${fmtPct(mainPct, 1)})`,
-            rows: billedIoParts.map((p) => ({
-              label: p.label,
-              value: fmtCompact(p.value),
-              sub: fmtPct((p.value / billedTotal) * 100),
-              color: p.color,
-            })),
-            foot: `缓存命中率 ${cumHit}%`,
-          };
           const subSplitTip: TipSpec = {
             head: `${su.count} 个子代理 · ${fmtCompact(subBilled)} (${fmtPct(subPct, 1)})`,
             rows: [
@@ -1256,26 +1041,7 @@ export function OverviewTab(props: {
           return (
             <div className="ci-subusage">
               <div className="ci-subusage-head">
-                <div
-                  className="ci-subusage-title"
-                  {...tip({
-                    head: `含子代理合计 · ${fmtCompact(combined)}`,
-                    rows: [
-                      {
-                        label: '主会话',
-                        value: fmtCompact(mainBilled),
-                        sub: fmtPct(mainPct, 1),
-                        color: 'var(--color-slate-500)',
-                      },
-                      {
-                        label: `${su.count} 个子代理`,
-                        value: fmtCompact(subBilled),
-                        sub: fmtPct(subPct, 1),
-                        color: 'var(--color-violet-500)',
-                      },
-                    ],
-                  })}
-                >
+                <div className="ci-subusage-title">
                   <span>含子代理合计</span>
                   <strong>{fmtCompact(combined)}</strong>
                 </div>
@@ -1299,7 +1065,7 @@ export function OverviewTab(props: {
                   <span
                     className={hoverSubSplit === 'sub' ? 'dim' : hoverSubSplit === 'main' ? 'on' : ''}
                     style={{ width: `${Math.max(0.8, mainPct).toFixed(2)}%`, background: 'var(--color-slate-500)' }}
-                    {...tip<HTMLSpanElement>(mainSplitTip, { onMouseEnter: () => setHoverSubSplit('main') })}
+                    onMouseEnter={() => setHoverSubSplit('main')}
                   />
                 ) : null}
                 <span
@@ -1312,7 +1078,7 @@ export function OverviewTab(props: {
               <div className="ci-io-legend" onMouseLeave={() => setHoverSubSplit(null)}>
                 <span
                   className={`ci-io-item ${hoverSubSplit === 'main' ? 'on' : ''} ${hoverSubSplit === 'sub' ? 'dim' : ''}`}
-                  {...tip<HTMLSpanElement>(mainSplitTip, { onMouseEnter: () => setHoverSubSplit('main') })}
+                  onMouseEnter={() => setHoverSubSplit('main')}
                 >
                   <i style={{ background: 'var(--color-slate-500)' }} />
                   <span>主会话</span>
