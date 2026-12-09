@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -47,6 +47,7 @@ import {
   shortGroupLabel,
 } from '../src/shared/usageQuota.ts';
 import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet.ts';
+import { createStaticAssetStore } from '../src/server/staticAssets.ts';
 import {
   ensureConversationMeta,
   isConversationListSettled,
@@ -4722,5 +4723,39 @@ test('shortModelName formats effort suffixes and Insights v11 tracks per-model c
     if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('createStaticAssetStore invalidates cache on atomic replace and injects cache-busting meta', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-static-'));
+  try {
+    writeFileSync(
+      join(dir, 'index.html'),
+      '<!DOCTYPE html><html><head><link rel="stylesheet" href="/styles.css"></head><body><script src="/app.js"></script></body></html>',
+    );
+    writeFileSync(join(dir, 'styles.css'), 'body{color:red}');
+    writeFileSync(join(dir, 'app.js'), 'console.log(1);');
+
+    const store = createStaticAssetStore(dir);
+    const v1 = store.version();
+    assert.equal(v1.length, 12);
+    assert.equal(store.read('styles.css'), 'body{color:red}');
+
+    const html1 = store.renderIndexHtml();
+    assert.ok(html1.includes(`<meta name="agy-asset-version" content="${v1}">`));
+    assert.ok(html1.includes(`href="/styles.css?v=${v1}"`));
+    assert.ok(html1.includes(`src="/app.js?v=${v1}"`));
+
+    // Same-size atomic replacement via rename must still bust cache (ino changes)
+    const tmpCss = join(dir, 'styles.css.tmp');
+    writeFileSync(tmpCss, 'body{color:blu}');
+    renameSync(tmpCss, join(dir, 'styles.css'));
+
+    const v2 = store.version();
+    assert.notEqual(v2, v1);
+    assert.equal(store.read('styles.css'), 'body{color:blu}');
+    assert.ok(store.renderIndexHtml().includes(`href="/styles.css?v=${v2}"`));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

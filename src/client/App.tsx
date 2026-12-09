@@ -24,6 +24,7 @@ import {
   saveUiPrefs,
 } from './api.ts';
 import { initHostThemeSync } from './settings.ts';
+import { consumeReloadState, reloadIfAssetsChanged } from './hotReload.ts';
 import { OverviewTab, type OverviewBucketKey } from './components/OverviewTab.tsx';
 import { TimelineTab, type TimelineJump } from './components/TimelineTab.tsx';
 import { TooltipHost } from './components/Tooltip.tsx';
@@ -45,6 +46,8 @@ const IDLE_POLL_MS = 15000;
 const FLEET_RUNNING_POLL_MS = 4000;
 const FLEET_IDLE_POLL_MS = 15000;
 const HIDDEN_POLL_MS = 30000;
+const VALID_TABS: readonly ActiveTab[] = ['overview', 'timeline', 'hotspots', 'inspector', 'fleet', 'insights'];
+const VALID_PRESETS: readonly InsightsPreset[] = ['today', '7d', '30d', 'all'];
 
 function scrollPageToTop(): void {
   window.scrollTo(0, 0);
@@ -56,7 +59,8 @@ function scrollPageToTop(): void {
 }
 
 export function App() {
-  const [tab, setTab] = useState<ActiveTab>('overview');
+  const [initialHotState] = useState(() => consumeReloadState(VALID_TABS, VALID_PRESETS));
+  const [tab, setTab] = useState<ActiveTab>(() => initialHotState.tab || 'overview');
   const [manualConv, setManualConv] = useState<string>(() => {
     const param = new URLSearchParams(location.search).get('conversationId') || '';
     const host = currentHostConversationId();
@@ -79,7 +83,7 @@ export function App() {
   const [fleetError, setFleetError] = useState<{ convId: string; message: string } | null>(null);
 
   const [insights, setInsights] = useState<InsightsSnapshot | null>(null);
-  const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>('7d');
+  const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>(() => initialHotState.preset || '7d');
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
 
@@ -929,19 +933,22 @@ export function App() {
             title="立即刷新"
             aria-label="立即刷新"
             onClick={() => {
-              setQuotaNow(Date.now());
-              void loadRecent(true);
-              void loadCacheGuardNow();
-              if (tab === 'fleet') {
-                void loadFleetNow(true);
-                void loadUsageNow(false);
-              } else if (tab === 'insights') {
-                void loadInsightsNow(true);
-                void loadUsageNow(true);
-              } else {
-                void pollSession(true);
-                void loadUsageNow(false);
-              }
+              void reloadIfAssetsChanged({ tab, preset: insightsPreset }).then((reloading) => {
+                if (reloading) return;
+                setQuotaNow(Date.now());
+                void loadRecent(true);
+                void loadCacheGuardNow();
+                if (tab === 'fleet') {
+                  void loadFleetNow(true);
+                  void loadUsageNow(false);
+                } else if (tab === 'insights') {
+                  void loadInsightsNow(true);
+                  void loadUsageNow(true);
+                } else {
+                  void pollSession(true);
+                  void loadUsageNow(false);
+                }
+              });
             }}
           >
             <svg className="ci-icon" width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">

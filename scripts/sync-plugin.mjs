@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,12 +42,18 @@ for (const legacy of ['dist', 'parser.mjs', 'parser.test.mjs', 'charts.js']) {
 const probeHook = join(target, 'hooks', 'probe.mjs');
 if (existsSync(probeHook)) rmSync(probeHook, { force: true });
 
+function atomicCopyFile(src, dest) {
+  const tmp = `${dest}.tmp-${process.pid}`;
+  cpSync(src, tmp);
+  renameSync(tmp, dest);
+}
+
 for (const rel of required) {
-  cpSync(resolve(root, rel), join(target, rel));
+  atomicCopyFile(resolve(root, rel), join(target, rel));
 }
 for (const doc of ['README.md', 'README.zh-CN.md', 'LICENSE']) {
   if (existsSync(resolve(root, doc))) {
-    cpSync(resolve(root, doc), join(target, doc));
+    atomicCopyFile(resolve(root, doc), join(target, doc));
   }
 }
 

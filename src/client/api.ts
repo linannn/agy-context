@@ -181,3 +181,7 @@ export function saveCacheGuardSettings(
 ): Promise<CacheGuardSettings> {
   return apiPost<CacheGuardSettings>('/api/cache-guard/save', { ...patch }, signal);
 }
+
+export function fetchAssetVersion(signal?: AbortSignal): Promise<{ version: string }> {
+  return apiGet<{ version: string }>('/api/asset-version', signal);
+}

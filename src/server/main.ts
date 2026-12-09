@@ -4,10 +4,10 @@
  * Zero external runtime dependencies: runs on Antigravity's bundled Node + sidecar_sdk.
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
+import { createStaticAssetStore } from './staticAssets.ts';
 import type { InsightsPreset, RecentConversationItem } from '../shared/types.ts';
 import {
   ensureConversationList,
@@ -53,14 +53,7 @@ const STATIC_ROUTES: Record<string, [string, string]> = {
   '/app.js': ['app.js', 'application/javascript'],
 };
 
-const staticAssetCache = new Map<string, string>();
-function readStaticAsset(file: string): string {
-  const hit = staticAssetCache.get(file);
-  if (hit !== undefined) return hit;
-  const content = readFileSync(join(__dirname, file), 'utf-8');
-  staticAssetCache.set(file, content);
-  return content;
-}
+const staticAssets = createStaticAssetStore(__dirname);
 
 const snippetCache = new Map<string, { mtime: number; snippet: string }>();
 
@@ -171,15 +164,21 @@ function jsonError(status: number, message: string) {
 
 const app = new SidecarApp();
 
-app.page('/', () => readStaticAsset('index.html'));
+app.page('/', () => staticAssets.renderIndexHtml());
 
 for (const [route, [file, contentType]] of Object.entries(STATIC_ROUTES)) {
   app.api(
     route,
-    () => new Response(readStaticAsset(file), { contentType }),
+    () =>
+      new Response(staticAssets.read(file), {
+        contentType,
+        headers: { 'Cache-Control': 'no-store' },
+      }),
     'GET',
   );
 }
+
+app.api('/api/asset-version', () => ({ version: staticAssets.version() }), 'GET');
 
 app.api(
   '/api/recent',
