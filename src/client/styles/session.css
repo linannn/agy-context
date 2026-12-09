@@ -19,6 +19,7 @@
 .lc-donut svg { display: block; }
 .lc-donut-track { stroke: color-mix(in srgb, var(--color-neutral-500) 18%, transparent); }
 .lc-donut-seg {
+  pointer-events: visibleStroke;
   transition: opacity 0.16s ease, stroke-width 0.14s ease;
   animation: lc-donut-in 0.42s cubic-bezier(0.4, 0, 0.2, 1) calc(var(--lc-i, 0) * 40ms) backwards;
 }

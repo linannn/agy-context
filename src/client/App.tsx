@@ -284,6 +284,7 @@ export function App() {
   const etagRef = useRef('');
   const activeConvRef = useRef('');
   const snapConvRef = useRef('');
+  const refreshSeqRef = useRef(0);
   const tabRef = useRef<ActiveTab>(tab);
   tabRef.current = tab;
   const pollSeqRef = useRef(0);
@@ -325,6 +326,8 @@ export function App() {
   }, [initialLoading]);
 
   const targetConv = useCallback(() => manualConv || currentHostConversationId(), [manualConv]);
+  const targetConvRef = useRef(targetConv);
+  targetConvRef.current = targetConv;
 
   const loadRecent = useCallback(async (force = false) => {
     const seq = ++recentSeqRef.current;
@@ -373,6 +376,8 @@ export function App() {
     },
     [targetConv],
   );
+  const pollSessionRef = useRef(pollSession);
+  pollSessionRef.current = pollSession;
 
   // Adaptive live polling: 3s while running, 15s while idle, 30s when hidden, exponential backoff on failure
   useEffect(() => {
@@ -474,6 +479,8 @@ export function App() {
     },
     [targetConv],
   );
+  const loadFleetNowRef = useRef(loadFleetNow);
+  loadFleetNowRef.current = loadFleetNow;
 
   const hostConv = currentHostConversationId();
   const activeTargetConv = manualConv || hostConv || snap?.conversationId || '';
@@ -549,6 +556,8 @@ export function App() {
     },
     [insightsPreset, targetConv],
   );
+  const loadInsightsNowRef = useRef(loadInsightsNow);
+  loadInsightsNowRef.current = loadInsightsNow;
 
   useEffect(() => {
     if (tab !== 'insights') return;
@@ -643,9 +652,9 @@ export function App() {
       const now = Date.now();
       setQuotaNow(now);
       const cur = usageRef.current;
+      const staleByAge = !cur || now - cur.fetchedAt >= 5 * 60_000;
       if (
-        cur?.available &&
-        now - cur.fetchedAt >= 5 * 60_000 &&
+        staleByAge &&
         now - usageLastAutoRefreshRef.current >= 5 * 60_000 &&
         !usageInFlightRef.current
       ) {
@@ -660,7 +669,7 @@ export function App() {
       document.removeEventListener('visibilitychange', syncNow);
       window.removeEventListener('focus', syncNow);
     };
-  }, [usage?.available, usage?.fetchedAt, loadUsageNow]);
+  }, [loadUsageNow]);
 
   useEffect(() => {
     if (tab !== 'insights') return;
@@ -797,8 +806,9 @@ export function App() {
     sessionError && (!activeTargetConv || !sessionError.convId || sessionError.convId === activeTargetConv)
       ? sessionError
       : null;
-  const switchFailed = Boolean(activeTargetConv && snap && snap.conversationId !== activeTargetConv && visibleSessionError);
-  const displaySnap = switchFailed ? null : snap;
+  const switchingSession = Boolean(activeTargetConv && snap && snap.conversationId !== activeTargetConv);
+  const switchFailed = Boolean(switchingSession && visibleSessionError);
+  const displaySnap = switchingSession ? null : snap;
   const s = displaySnap?.summary;
   const effectiveWindow = s?.contextWindow || 1_000_000;
 
@@ -942,20 +952,24 @@ export function App() {
             title="立即刷新"
             aria-label="立即刷新"
             onClick={() => {
+              const reqSeq = ++refreshSeqRef.current;
+              const reqConv = targetConv();
               void reloadIfAssetsChanged({ tab, preset: insightsPreset, manualConv }).then((reloading) => {
-                if (reloading) return;
+                if (reloading || reqSeq !== refreshSeqRef.current) return;
                 setQuotaNow(Date.now());
                 void loadRecent(true);
                 void loadCacheGuardNow();
-                if (tab === 'fleet') {
-                  void loadFleetNow(true);
+                if (targetConvRef.current() !== reqConv) return;
+                const curTab = tabRef.current;
+                if (curTab === 'fleet') {
+                  void loadFleetNowRef.current(true);
                   void loadUsageNow(false);
-                } else if (tab === 'insights') {
-                  void loadInsightsNow(true);
+                } else if (curTab === 'insights') {
+                  void loadInsightsNowRef.current(true);
                   void loadUsageNow(true);
                 } else {
                   setInspectorRefreshNonce((n) => n + 1);
-                  void pollSession(true);
+                  void pollSessionRef.current(true);
                   void loadUsageNow(false);
                 }
               });
@@ -1271,6 +1285,8 @@ export function App() {
                   {visibleSessionError.message}
                 </div>
               </>
+            ) : switchingSession ? (
+              '正在切换会话…'
             ) : displaySnap?.conversationId ? (
               <>
                 未找到会话 <code>{displaySnap.conversationId.slice(0, 8)}</code> 的本地上下文日志（新会话发送首条消息后会自动出现）。

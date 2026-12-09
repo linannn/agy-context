@@ -3702,7 +3702,7 @@ test('accumulateRequestBreakdown conserves totals across compaction epochs and c
     etag: 'e1',
     includeLocalConfig: false,
   });
-  const cum = accumulateRequestBreakdown(snap.requests, 1_500);
+  const cum = accumulateRequestBreakdown(snap.requests, 1_500, snap.checkpoints);
   assert.equal(cum.requestCount, 3);
   assert.equal(cum.total, snap.summary.sessionTotalPromptTokens, 'cumulative breakdown must strictly conserve sessionTotalPromptTokens');
   assert.equal(cum.rules + cum.systemRest, cum.breakdown.system);
@@ -5458,21 +5458,68 @@ test('Insights v11 disk cache upgrades legacy nested workspaceRoot to .git repo 
             toolCalls: 1,
             breakdown: emptyBreakdown(),
             billedSlices: {
-              system: 0,
+              system: 500,
               checkpoint: 0,
               user: 0,
               inject: 0,
               skill: 0,
-              assistant: 0,
-              tool: 0,
-              output: 50,
+              toolCalls: 0,
+              thinking: 0,
+              answers: 50,
             },
             lastUser: 'check nested',
             firstSnippet: 'check nested',
             workspaceRoot: nested,
             projectName: 'nestedpkg',
             projectPath: nested,
-            daily: { [dayKey]: { billedTokens: 550, turns: 1, userTurns: 1, toolCalls: 1 } },
+            daily: {
+              [dayKey]: {
+                billedTokens: 550,
+                inputTokens: 500,
+                cacheReadTokens: 0,
+                outputTokens: 50,
+                turns: 1,
+                userTurns: 1,
+                toolCalls: 1,
+                llmCalls: 1,
+                compactions: 0,
+                activeMs: 1000,
+                llmMs: 500,
+                toolBusyMs: 200,
+                overheadMs: 300,
+                idleCarvedMs: 0,
+                wallMs: 1000,
+                billedSlices: {
+                  system: 500,
+                  checkpoint: 0,
+                  user: 0,
+                  inject: 0,
+                  skill: 0,
+                  toolCalls: 0,
+                  thinking: 0,
+                  answers: 50,
+                },
+                skills: {},
+                skillTokens: {},
+                tools: {},
+                toolTokens: {},
+                cmds: {},
+                cmdDurationMs: {},
+                models: {
+                  'gemini-3-pro': {
+                    shortName: 'Gemini 3 Pro',
+                    tokens: 550,
+                    inputTokens: 500,
+                    cacheReadTokens: 0,
+                    outputTokens: 50,
+                    thinkingTokens: 0,
+                    llmMs: 500,
+                    calls: 1,
+                  },
+                },
+                cacheSurvival: {},
+              },
+            },
             hourly: { [hourKey]: { billedTokens: 550, turns: 1, toolCalls: 1 } },
             skills: {},
             skillTokens: {},
@@ -5717,5 +5764,170 @@ test('consumeReloadState restores manualConv UUID or empty auto-follow mode and 
   } finally {
     if (prevStorage === undefined) delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
     else (globalThis as { sessionStorage?: Storage }).sessionStorage = prevStorage;
+  }
+});
+
+test('successful CHECKPOINT usage is billed in session and Insights while failed CHECKPOINT/skill/subagent, dryRun edits, and Cache Guard delta are excluded', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr-round3-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    const appData = join(root, 'antigravity');
+    const dataDir = join(root, 'data');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const convId = '99990000-0000-4000-8000-000000000001';
+    const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const nowIso = new Date().toISOString();
+
+    const rawSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: 'audit repo' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: nowIso,
+        model: 'gemini-3-pro',
+        input_tokens: 100_000,
+        cache_read_tokens: 400_000,
+        output_tokens: 2_000,
+        tool_calls: [
+          { name: 'read_file', args: { Path: '/Users/demo/.gemini/config/skills/compiler/SKILL.md' } },
+          { name: 'invoke_subagent', args: { Role: 'dev', TypeName: 'research', Prompt: 'check' } },
+          { name: 'mcp_agy-fast_fast_apply_edits', args: { dryRun: true, edits: [{ path: '/tmp/a.ts', hunks: [{ target: 'a', replacement: 'b' }] }] } },
+        ],
+      },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'ERROR', created_at: nowIso, error: 'ENOENT: no such file' },
+      { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'ERROR', created_at: nowIso, error: 'spawn quota exceeded' },
+      { step_index: 4, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: nowIso, content: '0 files modified (dryRun)' },
+      // Failed checkpoint must not split epoch or be billed
+      { step_index: 5, type: 'CHECKPOINT', source: 'SYSTEM', status: 'ERROR', created_at: nowIso, input_tokens: 99_999, cache_read_tokens: 0, output_tokens: 0, error: 'compact failed' },
+      // Successful checkpoint with real prompt + cache + output billing
+      { step_index: 6, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', created_at: nowIso, input_tokens: 5_000, cache_read_tokens: 505_000, output_tokens: 7_500, content: 'compacted summary' },
+      // Cache Guard UI-only notice must be excluded from Inspector delta added steps
+      { step_index: 7, type: 'ERROR_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', created_at: nowIso, error: '[Cache Guard] 建议 /compact' },
+      { step_index: 8, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: 'continue' },
+      { step_index: 9, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 32_000, cache_read_tokens: 0, output_tokens: 800, content: 'done' },
+    ];
+    writeFileSync(join(logsDir, 'transcript.jsonl'), `${rawSteps.map((r) => JSON.stringify(r)).join('\n')}\n`);
+
+    const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
+    assert.ok(snap);
+
+    // #01: Successful checkpoint billing (5,000 + 505,000 + 7,500 = 517,500) added to planner billing (534,800) => 1,052,300
+    assert.equal(snap.summary.sessionInputTokens, 137_000);
+    assert.equal(snap.summary.sessionCacheReadTokens, 905_000);
+    assert.equal(snap.summary.sessionTotalPromptTokens, 1_042_000);
+    assert.equal(snap.summary.totalOutputTokens, 10_300);
+    assert.equal(snap.summary.totalBilledTokens, 1_052_300);
+    assert.equal(
+      snap.summary.generatedReasoning + snap.summary.generatedAnswerTokens + snap.summary.generatedCallTokens,
+      snap.summary.totalOutputTokens,
+    );
+    assert.equal(snap.models.length, 1);
+    assert.equal(snap.models[0].totalPromptTokens, 1_042_000);
+    assert.equal(snap.models[0].outputTokens, 10_300);
+
+    // Overview cumulative prompt breakdown strictly conserves sessionTotalPromptTokens
+    const cum = accumulateRequestBreakdown(snap.requests, 0, snap.checkpoints);
+    assert.equal(cum.total, snap.summary.sessionTotalPromptTokens);
+
+    // Insights matches session billing and attributes checkpoint cost to tokenBreakdown checkpoint slice
+    const ins = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    assert.equal(ins.kpis.billedTokens, 1_052_300);
+    assert.equal(ins.kpis.inputTokens, 137_000);
+    assert.equal(ins.kpis.cacheReadTokens, 905_000);
+    assert.equal(ins.kpis.outputTokens, 10_300);
+    const cpSlice = ins.tokenBreakdown.find((b) => b.key === 'checkpoint')?.value ?? 0;
+    assert.ok(cpSlice >= 517_500);
+    const sliceSum = ins.tokenBreakdown.reduce((a, b) => a + b.value, 0);
+    assert.equal(sliceSum, ins.kpis.billedTokens);
+    assert.equal(ins.models.find((m) => m.model === 'gemini-3-pro')?.tokens, 1_052_300);
+
+    // #09: dryRun apply_edits emits zero write fileOps
+    assert.equal(snap.fileOps.filter((op) => op.kind === 'write').length, 0);
+    assert.deepEqual(
+      extractFileOps({
+        seq: 4,
+        turn: 1,
+        step: 1,
+        time: 1,
+        toolName: 'mcp_agy-fast_fast_apply_edits',
+        args: { dryRun: true, edits: [{ path: '/tmp/a.ts', hunks: [{ target: 'a', replacement: 'b' }] }] },
+        err: false,
+        tokens: 100,
+        inActiveWindow: true,
+      }),
+      [],
+    );
+
+    // #10: Failed SKILL.md read is not counted as a loaded skill
+    assert.equal(snap.counts.skills, 0);
+    assert.equal(snap.skillTally.length, 0);
+    assert.equal(snap.events.some((e) => e.kind === 'skill'), false);
+    assert.equal(ins.skills.length, 0);
+
+    // #11: Failed invoke_subagent without child UUID does not emit "Spawned subagent" event or increment subagentCount
+    assert.equal(snap.summary.subagentCount, 0);
+    assert.equal(snap.events.some((e) => e.kind === 'agent'), false);
+    assert.equal(snap.subagents.length, 1);
+    assert.equal(snap.subagents[0].status, 'ERROR');
+
+    // #33: Cache Guard UI-only ERROR_MESSAGE is omitted from computeStepDelta addedSeqs
+    const delta = computeStepDelta(snap.nodes, snap.requests, snap.current, 9, 1);
+    assert.equal(delta.addedSeqs.includes(7), false, 'Cache Guard notice seq=7 must not appear in delta addedSeqs');
+    assert.equal(delta.addedSeqs.includes(8), true, 'genuine user input seq=8 must remain in delta addedSeqs');
+  } finally {
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('getLocalConfigRef and loadRuleDetail honor ~/.gemini/config/config.json plugin enabled overrides over plugin.json disabled', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agy-plugin-cfg-'));
+  const prevHome = process.env.HOME;
+  try {
+    process.env.HOME = fakeHome;
+    const cfgDir = join(fakeHome, '.gemini', 'config');
+    const pluginsDir = join(cfgDir, 'plugins');
+    const turnedOffDir = join(pluginsDir, 'default-on-user-off');
+    const turnedOnDir = join(pluginsDir, 'default-off-user-on');
+    mkdirSync(join(turnedOffDir, 'rules'), { recursive: true });
+    mkdirSync(join(turnedOnDir, 'rules'), { recursive: true });
+
+    writeFileSync(join(turnedOffDir, 'plugin.json'), JSON.stringify({ name: 'default-on-user-off' }));
+    const offRulePath = join(turnedOffDir, 'rules', 'OFF.md');
+    writeFileSync(offRulePath, '# Should be hidden when user disables plugin\n');
+
+    writeFileSync(join(turnedOnDir, 'plugin.json'), JSON.stringify({ name: 'default-off-user-on', disabled: true }));
+    const onRulePath = join(turnedOnDir, 'rules', 'ON.md');
+    writeFileSync(onRulePath, '# Should load when user enables plugin\n');
+
+    writeFileSync(
+      join(cfgDir, 'config.json'),
+      JSON.stringify({
+        plugins: {
+          'default-on-user-off': { enabled: false },
+          'default-off-user-on': { enabled: true },
+        },
+      }),
+    );
+
+    const ref = getLocalConfigRef([], true, [], false);
+    assert.equal(ref.rules.some((r) => r.path === offRulePath), false, 'user-disabled plugin rules must be skipped');
+    assert.equal(ref.rules.some((r) => r.path === onRulePath), true, 'user-enabled plugin rules must override plugin.json disabled');
+
+    assert.equal(loadRuleDetail(offRulePath, [], []), null, 'loadRuleDetail must refuse user-disabled plugin rule');
+    const detail = loadRuleDetail(onRulePath, [], []);
+    assert.ok(detail && detail.content.includes('Should load when user enables plugin'));
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(fakeHome, { recursive: true, force: true });
   }
 });

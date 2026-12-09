@@ -138,10 +138,11 @@ export function TimelineChart(props: {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<ECharts | null>(null);
-  const zoomStateRef = useRef<{ start: number; end: number; key: string }>({
+  const zoomStateRef = useRef<{ start: number; end: number; key: string; preset: ChartRangePreset }>({
     start: 0,
     end: 100,
     key: '',
+    preset: 'all',
   });
   const lastPannedKeyRef = useRef<string | null>(null);
   const lastAppliedNonceRef = useRef<number>(rangeNonce);
@@ -239,7 +240,9 @@ export function TimelineChart(props: {
         zoomStateRef.current.start = dz.start;
         zoomStateRef.current.end = dz.end;
         if (!programmaticZoomRef.current) {
-          onRangeChangeRef.current?.(dz.start <= 0.05 && dz.end >= 99.95 ? 'all' : 'custom');
+          const nextPreset: ChartRangePreset = dz.start <= 0.05 && dz.end >= 99.95 ? 'all' : 'custom';
+          zoomStateRef.current.preset = nextPreset;
+          onRangeChangeRef.current?.(nextPreset);
         }
       }
       syncCompactionLines();
@@ -271,11 +274,12 @@ export function TimelineChart(props: {
       queueMicrotask(() => {
         programmaticZoomRef.current = false;
       });
-      if (source === 'reset' || (zoomStateRef.current.start <= 0.05 && zoomStateRef.current.end >= 99.95)) {
-        onRangeChangeRef.current?.('all');
-      } else {
-        onRangeChangeRef.current?.('custom');
-      }
+      const nextPreset: ChartRangePreset =
+        source === 'reset' || (zoomStateRef.current.start <= 0.05 && zoomStateRef.current.end >= 99.95)
+          ? 'all'
+          : 'custom';
+      zoomStateRef.current.preset = nextPreset;
+      onRangeChangeRef.current?.(nextPreset);
     };
 
     const onWheel = (e: globalThis.WheelEvent) => {
@@ -448,13 +452,17 @@ export function TimelineChart(props: {
       return;
     }
 
-    // Initialize zoom window once per conversation/filter; preserve user's zoom across live polls
+    // Initialize zoom window once per conversation/filter; keep locked presets synced across live polls
     if (zoomStateRef.current.key !== conversationId) {
       const initPreset = defaultChartRangePreset(requests, checkpoints);
       const initRange = computeChartRange(initPreset, requests, checkpoints);
-      zoomStateRef.current = { start: initRange.start, end: initRange.end, key: conversationId };
+      zoomStateRef.current = { start: initRange.start, end: initRange.end, key: conversationId, preset: initPreset };
       lastPannedKeyRef.current = null;
       onRangeChangeRef.current?.(initPreset);
+    } else if (zoomStateRef.current.preset !== 'custom') {
+      const nextRange = computeChartRange(zoomStateRef.current.preset, requests, checkpoints);
+      zoomStateRef.current.start = nextRange.start;
+      zoomStateRef.current.end = nextRange.end;
     }
 
     // Pan zoom window to reveal newly pinned (or re-focused) step when it lies outside the current viewport
@@ -481,9 +489,10 @@ export function TimelineChart(props: {
           }
           zoomStateRef.current.start = Number(nextStart.toFixed(2));
           zoomStateRef.current.end = Number(nextEnd.toFixed(2));
-          onRangeChangeRef.current?.(
-            zoomStateRef.current.start <= 0.05 && zoomStateRef.current.end >= 99.95 ? 'all' : 'custom',
-          );
+          const nextPreset: ChartRangePreset =
+            zoomStateRef.current.start <= 0.05 && zoomStateRef.current.end >= 99.95 ? 'all' : 'custom';
+          zoomStateRef.current.preset = nextPreset;
+          onRangeChangeRef.current?.(nextPreset);
         }
       }
     }
@@ -717,6 +726,7 @@ export function TimelineChart(props: {
     const target = computeChartRange(rangePreset, requestsRef.current, checkpointsRef.current);
     zoomStateRef.current.start = target.start;
     zoomStateRef.current.end = target.end;
+    zoomStateRef.current.preset = rangePreset;
     programmaticZoomRef.current = true;
     chartRef.current?.dispatchAction({ type: 'dataZoom', dataZoomIndex: 0, start: target.start, end: target.end });
     queueMicrotask(() => {

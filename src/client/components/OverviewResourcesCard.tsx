@@ -42,6 +42,7 @@ export function OverviewResourcesCard(props: {
     >();
     for (const op of snap.fileOps) {
       if (!op.inActiveWindow) continue;
+      if (op.kind === 'write' && op.err) continue;
       const key = op.path || op.name;
       const cur = map.get(key) || {
         path: op.path,
@@ -56,10 +57,12 @@ export function OverviewResourcesCard(props: {
         lastSeq: op.seq,
       };
       if (op.kind === 'read' || op.kind === 'image') cur.reads += 1;
-      else if (op.kind === 'write') cur.writes += 1;
+      else if (op.kind === 'write' && !op.err) cur.writes += 1;
       else if (op.kind === 'search') cur.searches += 1;
-      cur.added += op.added;
-      cur.removed += op.removed;
+      if (!op.err) {
+        cur.added += op.added;
+        cur.removed += op.removed;
+      }
       cur.tokens += op.tokens;
       cur.lastSeq = Math.max(cur.lastSeq, op.seq);
       if (!cur.uri && op.uri) cur.uri = op.uri;
@@ -378,9 +381,15 @@ export function OverviewResourcesCard(props: {
                       {f.added > 0 ? <span className="ci-diff-add">+{f.added}</span> : null}
                       {f.removed > 0 ? <span className="ci-diff-del">-{f.removed}</span> : null}
                       <span>
-                        {f.reads ? `读${f.reads}` : ''}
-                        {f.writes ? ` 改${f.writes}` : ''}
-                        {f.searches ? ` 搜${f.searches}` : ''} · {fmtCompact(f.tokens)}
+                        {[
+                          f.reads ? `读${f.reads}` : '',
+                          f.writes ? `改${f.writes}` : '',
+                          f.searches ? `搜${f.searches}` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        {f.reads || f.writes || f.searches ? ' · ' : ''}
+                        {fmtCompact(f.tokens)}
                       </span>
                     </div>
                   </button>

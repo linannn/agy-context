@@ -421,6 +421,40 @@ function readCappedInlineText(realPath: string, fileSize: number, maxBytes: numb
   }
 }
 
+function readUserPluginEnabledMap(home: string): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  try {
+    const raw = JSON.parse(readFileSync(join(home, '.gemini', 'config', 'config.json'), 'utf-8')) as {
+      plugins?: unknown;
+    };
+    if (!raw?.plugins || typeof raw.plugins !== 'object' || Array.isArray(raw.plugins)) return out;
+    for (const [dirName, entry] of Object.entries(raw.plugins as Record<string, unknown>)) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const enabled = (entry as { enabled?: unknown }).enabled;
+        if (typeof enabled === 'boolean') out.set(dirName, enabled);
+      }
+    }
+  } catch {
+    // missing or malformed config.json -> fall back to plugin.json defaults
+  }
+  return out;
+}
+
+function isPluginEnabled(
+  dirName: string,
+  pDirReal: string,
+  userPluginEnabled: ReadonlyMap<string, boolean>,
+): boolean {
+  const override = userPluginEnabled.get(dirName);
+  if (override !== undefined) return override;
+  try {
+    const pj = JSON.parse(readFileSync(join(pDirReal, 'plugin.json'), 'utf-8')) as { disabled?: boolean };
+    return pj?.disabled !== true;
+  } catch {
+    return true;
+  }
+}
+
 export function getLocalConfigRef(
   workspaceRoots: readonly string[] = [],
   force = false,
@@ -494,17 +528,13 @@ export function getLocalConfigRef(
   }
 
   const globalPluginsDir = join(home, '.gemini', 'config', 'plugins');
+  const userPluginEnabled = readUserPluginEnabledMap(home);
   try {
     for (const dir of readdirSync(globalPluginsDir)) {
       const pDir = join(globalPluginsDir, dir);
       const pDirReal = resolveRealDir(pDir);
       if (!pDirReal) continue;
-      try {
-        const pj = JSON.parse(readFileSync(join(pDirReal, 'plugin.json'), 'utf-8')) as { disabled?: boolean };
-        if (pj?.disabled === true) continue;
-      } catch {
-        // ignore
-      }
+      if (!isPluginEnabled(dir, pDirReal, userPluginEnabled)) continue;
       const rDir = join(pDir, 'rules');
       try {
         for (const name of readdirSync(rDir)) {
@@ -634,15 +664,8 @@ export function loadRuleDetail(
       const ownerPath = join(globalPluginsDir, ownerDirName);
       if (isUnderDir(matched.path, ownerPath)) {
         const pReal = resolveRealDir(ownerPath);
-        if (pReal) {
-          let disabled = false;
-          try {
-            const pj = JSON.parse(readFileSync(join(pReal, 'plugin.json'), 'utf-8')) as { disabled?: boolean };
-            disabled = pj?.disabled === true;
-          } catch {
-            // ignore missing/malformed plugin.json
-          }
-          if (!disabled) allowedRoots.push(pReal);
+        if (pReal && isPluginEnabled(ownerDirName, pReal, readUserPluginEnabledMap(home))) {
+          allowedRoots.push(pReal);
         }
       }
     }

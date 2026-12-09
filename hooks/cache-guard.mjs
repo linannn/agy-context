@@ -380,12 +380,14 @@ function maybePruneGuardDir(guardRootDir, now, stateTtlMs, gcIntervalMs, handoff
   }
 }
 function saveSessionState(guardRootDir, convId, state, now = Date.now(), stateTtlMs = 14 * 24 * 60 * 6e4, gcIntervalMs = 24 * 60 * 6e4, handoffsDir = DEFAULT_HANDOFFS_DIR) {
-  if (!SAFE_CONV_ID_RE.test(convId)) return;
+  if (!SAFE_CONV_ID_RE.test(convId)) return false;
   try {
     const next = { ...state, version: 1, updatedAt: now };
     writeFileAtomicallySync(sessionStatePath(guardRootDir, convId), JSON.stringify(next));
     maybePruneGuardDir(guardRootDir, now, stateTtlMs, gcIntervalMs, handoffsDir);
+    return true;
   } catch {
+    return false;
   }
 }
 
@@ -562,7 +564,7 @@ async function buildAndWriteHandoff(opts) {
   lines.push(
     projectName ? `\u5982\u9700\u66F4\u65E9\u671F\u80CC\u666F\uFF0C\u53EF\u8C03\u7528 \`claude-mem-search\` \u6309\u9879\u76EE \`${projectName}\` \u4E0E\u4E0A\u8FF0\u5173\u952E\u8BCD\u68C0\u7D22\u5386\u53F2\u8BB0\u5FC6\u3002` : "\u5982\u9700\u66F4\u65E9\u671F\u80CC\u666F\uFF0C\u53EF\u8C03\u7528 `claude-mem-search` \u6309\u4E0A\u8FF0\u5173\u952E\u8BCD\u68C0\u7D22\u5386\u53F2\u8BB0\u5FC6\u3002"
   );
-  const pendingReq = cleanBlock(lastUserInput, 800);
+  const pendingReq = cleanBlock(lastUserInput, 8e3);
   if (pendingReq) {
     lines.push("");
     lines.push("## \u672C\u6B21\u5F85\u7EE7\u7EED\u7684\u65B0\u8BF7\u6C42");
@@ -1189,7 +1191,18 @@ async function evaluatePreInvocation(payload, deps = {}) {
       lastPlannerStep: tail.lastPlanner.stepIndex,
       blockedAt: now
     };
-    saveSessionState(guardRootDir, convId, state, now, config.stateTtlMs, config.gcIntervalMs, handoffsDir);
+    const passPersisted = saveSessionState(
+      guardRootDir,
+      convId,
+      state,
+      now,
+      config.stateTtlMs,
+      config.gcIntervalMs,
+      handoffsDir
+    );
+    if (!passPersisted) {
+      return {};
+    }
     const handoff = await buildAndWriteHandoff({
       handoffsDir,
       conversationId: convId,

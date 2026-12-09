@@ -450,7 +450,19 @@ export async function evaluatePreInvocation(
       lastPlannerStep: tail.lastPlanner.stepIndex,
       blockedAt: now,
     };
-    saveSessionState(guardRootDir, convId, state, now, config.stateTtlMs, config.gcIntervalMs, handoffsDir);
+    const passPersisted = saveSessionState(
+      guardRootDir,
+      convId,
+      state,
+      now,
+      config.stateTtlMs,
+      config.gcIntervalMs,
+      handoffsDir,
+    );
+    if (!passPersisted) {
+      // Fail open if resend pass ticket cannot be persisted, avoiding a permanent send loop
+      return {};
+    }
 
     const handoff = await buildAndWriteHandoff({
       handoffsDir,

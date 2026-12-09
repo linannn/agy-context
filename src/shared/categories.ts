@@ -178,6 +178,7 @@ export interface CumulativePromptBreakdown {
 export function accumulateRequestBreakdown(
   requests: readonly Pick<RequestRecord, ContextCategory>[],
   rulesEstTokens = 0,
+  checkpoints: readonly { inputTokens?: number; cacheReadTokens?: number }[] = [],
 ): CumulativePromptBreakdown {
   const breakdown = emptyBreakdown();
   const safeRules = Math.round(safeNonNeg(rulesEstTokens));
@@ -198,6 +199,14 @@ export function accumulateRequestBreakdown(
       const val = Math.round(safeNonNeg(req[cat]));
       breakdown[cat] += val;
       total += val;
+    }
+  }
+
+  for (const cp of checkpoints) {
+    const cpPrompt = Math.round(safeNonNeg(cp.inputTokens ?? 0) + safeNonNeg(cp.cacheReadTokens ?? 0));
+    if (cpPrompt > 0) {
+      breakdown.checkpoint += cpPrompt;
+      total += cpPrompt;
     }
   }
 

@@ -18,7 +18,7 @@ import {
 } from '../src/server/cacheGuardConfig.ts';
 import { evaluateHookEvent, evaluatePostInvocation, evaluatePreInvocation } from '../src/hook/cacheGuard.ts';
 import { isCliTranscriptPath, isSlashCommand } from '../src/hook/config.ts';
-import { fetchClaudeMemSessionData, readClaudeMemEndpoint } from '../src/hook/handoff.ts';
+import { buildAndWriteHandoff, fetchClaudeMemSessionData, readClaudeMemEndpoint } from '../src/hook/handoff.ts';
 import { ensureSecureHandoffsDir, loadSessionState, maybePruneGuardDir, saveSessionState } from '../src/hook/state.ts';
 import { readTranscriptTail } from '../src/hook/tailReader.ts';
 
@@ -1307,6 +1307,80 @@ test('cacheGuardConfig detects external disk edits and propagates write failures
     resetCacheGuardSettingsForTests();
     if (prevData === undefined) delete process.env.PLUGIN_DATA;
     else process.env.PLUGIN_DATA = prevData;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cache Guard fails open when state ticket write fails and preserves long pending user requests in handoff', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cg-failopen-'));
+  try {
+    const convId = '99991111-1111-4111-8111-111111111111';
+    const now = Date.parse('2026-12-09T12:00:00Z');
+    const coldAt = new Date(now - 35 * 60_000).toISOString();
+    const transcriptPath = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: coldAt, content: 'start' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: coldAt,
+        model: 'gemini-3-pro',
+        input_tokens: 10_000,
+        cache_read_tokens: 180_000,
+        output_tokens: 300,
+        content: 'done',
+      },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date(now).toISOString(), content: 'continue' },
+    ]);
+
+    // #27: Occupy pluginDataDir with a regular file so saveSessionState fails deterministically -> must fail open
+    const blockedStatePath = join(root, 'blocked-as-file');
+    writeFileSync(blockedStatePath, 'not-a-directory');
+    const resFailOpen = await evaluatePreInvocation(
+      {
+        hookEventName: 'PreInvocation',
+        conversationId: convId,
+        rootConversationId: convId,
+        transcriptPath,
+        lastUserInput: 'continue',
+        invocationNum: 0,
+      },
+      {
+        now,
+        pluginDataDir: blockedStatePath,
+        handoffsDir: join(root, 'handoffs'),
+        configFilePath: join(root, 'missing-config.json'),
+        configOverrides: { enabled: true },
+      },
+    );
+    assert.deepEqual(resFailOpen, {}, 'cold-cache guard must fail open when pendingPass cannot be persisted');
+
+    // #28: Long pending request (>800 chars) keeps its trailing acceptance criteria in handoff
+    const settingsPath = join(root, 'claude-mem-settings.json');
+    writeFileSync(settingsPath, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: '127.0.0.1', CLAUDE_MEM_WORKER_PORT: 37777 }));
+    const tailMarker = 'FINAL_ACCEPTANCE_CRITERIA_MUST_SURVIVE';
+    const longPrompt = `${'A'.repeat(1100)}\n验收条件: ${tailMarker}`;
+    const handoff = await buildAndWriteHandoff({
+      handoffsDir: join(root, 'handoffs-ok'),
+      conversationId: convId,
+      cwd: '/tmp/demo-repo',
+      lastUserInput: longPrompt,
+      now,
+      claudeMemTimeoutMs: 500,
+      claudeMemSettingsPath: settingsPath,
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            items: [{ content_session_id: convId, request: 'init task', completed: 'step 1' }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )) as typeof fetch,
+    });
+    assert.equal(handoff.written, true);
+    const md = readFileSync(handoff.filePath, 'utf-8');
+    assert.ok(md.includes(tailMarker), 'handoff must retain trailing acceptance criteria beyond 800 chars');
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

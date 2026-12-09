@@ -156,6 +156,7 @@ export function extractFileOps(input: {
   }
 
   if (toolName === 'mcp_agy-fast_fast_apply_edits' && Array.isArray(args.edits)) {
+    if (args.dryRun === true) return out;
     const cwd = typeof args.cwd === 'string' ? args.cwd : undefined;
     const edits = args.edits as Array<{
       path?: string;

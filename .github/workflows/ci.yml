@@ -26,6 +26,6 @@ jobs:
       - run: pnpm run typecheck
       - run: pnpm test
       - run: pnpm run build
-      - name: Verify pre-built sidecars bundle is up to date
+      - name: Verify pre-built bundles are up to date
         if: matrix.os == 'ubuntu-latest' && matrix.node-version == 24
-        run: git diff --exit-code sidecars/
+        run: git diff --exit-code sidecars/ hooks/cache-guard.mjs

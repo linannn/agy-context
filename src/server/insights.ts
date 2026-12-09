@@ -1437,9 +1437,68 @@ function buildIndexedSummaryFromSnap(
   for (const cp of snap.checkpoints) {
     const ts = cp.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
-    if (day) {
-      trackDayTs(day, ts);
-      getDay(day).compactions += 1;
+    if (!day) continue;
+    trackDayTs(day, ts);
+    const cur = getDay(day);
+    cur.compactions += 1;
+
+    const cpIn = cp.inputTokens || 0;
+    const cpCache = cp.cacheReadTokens || 0;
+    const cpOut = cp.outputTokens || 0;
+    const cpBilled = cpIn + cpCache + cpOut;
+    if (cpBilled > 0) {
+      cur.billedTokens += cpBilled;
+      cur.inputTokens += cpIn;
+      cur.cacheReadTokens += cpCache;
+      cur.outputTokens += cpOut;
+      cur.billedSlices.checkpoint += cpBilled;
+      sessionSlices.checkpoint += cpBilled;
+
+      const mKey = cp.model || snap.summary.model || 'unknown';
+      if (!isUnsafeObjectKey(mKey)) {
+        const shortName = shortModelName(mKey);
+        if (!cur.models) cur.models = Object.create(null) as Record<string, IndexedModelStats>;
+        const dm = Object.prototype.hasOwnProperty.call(cur.models, mKey)
+          ? cur.models[mKey]
+          : {
+              shortName,
+              tokens: 0,
+              inputTokens: 0,
+              cacheReadTokens: 0,
+              outputTokens: 0,
+              thinkingTokens: 0,
+              llmMs: 0,
+              calls: 0,
+            };
+        dm.tokens += cpBilled;
+        dm.inputTokens += cpIn;
+        dm.cacheReadTokens += cpCache;
+        dm.outputTokens += cpOut;
+        cur.models[mKey] = dm;
+
+        const sm = Object.prototype.hasOwnProperty.call(models, mKey)
+          ? models[mKey]
+          : {
+              shortName,
+              tokens: 0,
+              inputTokens: 0,
+              cacheReadTokens: 0,
+              outputTokens: 0,
+              thinkingTokens: 0,
+              llmMs: 0,
+              calls: 0,
+            };
+        sm.tokens += cpBilled;
+        sm.inputTokens += cpIn;
+        sm.cacheReadTokens += cpCache;
+        sm.outputTokens += cpOut;
+        models[mKey] = sm;
+      }
+
+      const hr = toLocalHourKey(ts);
+      if (hr) {
+        getHour(hr).billedTokens += cpBilled;
+      }
     }
   }
 

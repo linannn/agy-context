@@ -362,7 +362,7 @@ export function InspectorTab(props: {
         setDeltaBaseKind(baseKind);
         setDeltaTargetSeq(jump.deltaSeq);
         setDeltaMode(true);
-        setLimit((prev) => Math.max(prev, snap.nodes.length));
+        setLimit((prev) => Math.max(prev, Math.max(PAGE_SIZE, delta.addedSeqs.length + delta.removedSeqs.length)));
         const focusSeq = topAdded?.seq ?? jump.deltaSeq;
         loadStep(focusSeq, true);
         requestAnimationFrame(() => {
@@ -375,8 +375,17 @@ export function InspectorTab(props: {
       setFilterType('all');
       setExactFilter(null);
       setSearch('');
+      if (jump.sort) setSort(jump.sort);
       setDeltaMode(false);
-      setLimit((prev) => Math.max(prev, snap.nodes.length));
+      const fallbackSort = jump.sort ?? sort;
+      const fallbackList = [...snap.nodes];
+      if (fallbackSort === 'order-desc') fallbackList.sort((a, b) => b.seq - a.seq);
+      else if (fallbackSort === 'tokens-desc') {
+        fallbackList.sort((a, b) => nodeEffectiveTokens(b) - nodeEffectiveTokens(a) || b.seq - a.seq);
+      }
+      const fallbackIdx = fallbackList.findIndex((n) => n.seq === jump.deltaSeq);
+      const fallbackNeeded = fallbackIdx >= 0 ? fallbackIdx + 20 : PAGE_SIZE;
+      setLimit((prev) => Math.max(prev, Math.min(fallbackList.length, fallbackNeeded)));
       loadStep(jump.deltaSeq, true);
       requestAnimationFrame(() => {
         document.getElementById(`insp-step-${jump.deltaSeq}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -404,12 +413,21 @@ export function InspectorTab(props: {
     }
     if (jump.seq !== undefined) {
       const targetNode = snap.nodes.find((n) => n.seq === jump.seq);
-      if (targetNode && !targetNode.inActiveWindow) setScope('all');
+      const nextScope = targetNode && !targetNode.inActiveWindow ? 'all' : (jump.scope ?? scope);
+      if (nextScope === 'all') setScope('all');
       setFilterType('all');
       setExactFilter(null);
       setSearch('');
       setDeltaMode(false);
-      setLimit((prev) => Math.max(prev, snap.nodes.length));
+      const nextSort = jump.sort ?? sort;
+      const nextList = snap.nodes.filter((n) => nextScope === 'all' || n.inActiveWindow);
+      if (nextSort === 'order-desc') nextList.sort((a, b) => b.seq - a.seq);
+      else if (nextSort === 'tokens-desc') {
+        nextList.sort((a, b) => nodeEffectiveTokens(b) - nodeEffectiveTokens(a) || b.seq - a.seq);
+      }
+      const targetIdx = nextList.findIndex((n) => n.seq === jump.seq);
+      const needed = targetIdx >= 0 ? targetIdx + 20 : PAGE_SIZE;
+      setLimit((prev) => Math.max(prev, Math.min(nextList.length, needed)));
       loadStep(jump.seq, true);
       requestAnimationFrame(() => {
         document.getElementById(`insp-step-${jump.seq}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -539,6 +557,7 @@ export function InspectorTab(props: {
             onClick={() => {
               const next = !deltaMode;
               setDeltaMode(next);
+              if (!next) setLimit(PAGE_SIZE);
               if (next && filterType === 'rules') setFilterType('all');
             }}
           >

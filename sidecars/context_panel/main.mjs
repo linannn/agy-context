@@ -1144,6 +1144,7 @@ function extractFileOps(input) {
     return out;
   }
   if (toolName === "mcp_agy-fast_fast_apply_edits" && Array.isArray(args.edits)) {
+    if (args.dryRun === true) return out;
     const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
     const edits = args.edits;
     const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
@@ -2147,6 +2148,31 @@ function readCappedInlineText(realPath, fileSize, maxBytes) {
     }
   }
 }
+function readUserPluginEnabledMap(home) {
+  const out = /* @__PURE__ */ new Map();
+  try {
+    const raw = JSON.parse(readFileSync2(join5(home, ".gemini", "config", "config.json"), "utf-8"));
+    if (!raw?.plugins || typeof raw.plugins !== "object" || Array.isArray(raw.plugins)) return out;
+    for (const [dirName, entry] of Object.entries(raw.plugins)) {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const enabled = entry.enabled;
+        if (typeof enabled === "boolean") out.set(dirName, enabled);
+      }
+    }
+  } catch {
+  }
+  return out;
+}
+function isPluginEnabled(dirName, pDirReal, userPluginEnabled) {
+  const override = userPluginEnabled.get(dirName);
+  if (override !== void 0) return override;
+  try {
+    const pj = JSON.parse(readFileSync2(join5(pDirReal, "plugin.json"), "utf-8"));
+    return pj?.disabled !== true;
+  } catch {
+    return true;
+  }
+}
 function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], cacheResult = true) {
   const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute2(r)).map((r) => r.replace(/\/+$/, "") || "/"))].sort();
   const cleanActiveDirs = [...new Set(activeDirs.filter((d) => d && isAbsolute2(d)).map((d) => d.replace(/\/+$/, "") || "/"))].sort();
@@ -2203,16 +2229,13 @@ function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], 
   } catch {
   }
   const globalPluginsDir = join5(home, ".gemini", "config", "plugins");
+  const userPluginEnabled = readUserPluginEnabledMap(home);
   try {
     for (const dir of readdirSync3(globalPluginsDir)) {
       const pDir = join5(globalPluginsDir, dir);
       const pDirReal = resolveRealDir(pDir);
       if (!pDirReal) continue;
-      try {
-        const pj = JSON.parse(readFileSync2(join5(pDirReal, "plugin.json"), "utf-8"));
-        if (pj?.disabled === true) continue;
-      } catch {
-      }
+      if (!isPluginEnabled(dir, pDirReal, userPluginEnabled)) continue;
       const rDir = join5(pDir, "rules");
       try {
         for (const name of readdirSync3(rDir)) {
@@ -2321,14 +2344,8 @@ function loadRuleDetail(rulePath, workspaceRoots = [], activeDirs = []) {
       const ownerPath = join5(globalPluginsDir, ownerDirName);
       if (isUnderDir(matched.path, ownerPath)) {
         const pReal = resolveRealDir(ownerPath);
-        if (pReal) {
-          let disabled = false;
-          try {
-            const pj = JSON.parse(readFileSync2(join5(pReal, "plugin.json"), "utf-8"));
-            disabled = pj?.disabled === true;
-          } catch {
-          }
-          if (!disabled) allowedRoots.push(pReal);
+        if (pReal && isPluginEnabled(ownerDirName, pReal, readUserPluginEnabledMap(home))) {
+          allowedRoots.push(pReal);
         }
       }
     }
@@ -2511,7 +2528,8 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       cat = "tool";
       const tName = matchedTool?.name || "";
       const tArgs = matchedTool?.args || {};
-      if (tName === "read_file" || tName === "view_file") {
+      const stepFailed = status === "ERROR" || Boolean(errorStr);
+      if (!stepFailed && (tName === "read_file" || tName === "view_file")) {
         const fPath = String(tArgs.Path || tArgs.AbsolutePath || tArgs.TargetFile || tArgs.path || "");
         const skillMatch = fPath.match(SKILL_PATH_RE);
         if (skillMatch) {
@@ -2691,6 +2709,16 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         break;
       }
     }
+    let cpModel = s.model;
+    if (!cpModel) {
+      for (let j = cpIdx - 1; j >= 0; j--) {
+        if (steps[j].type === "PLANNER_RESPONSE" && steps[j].model) {
+          cpModel = steps[j].model;
+          break;
+        }
+      }
+    }
+    if (!cpModel && nextPlanner?.model) cpModel = nextPlanner.model;
     const summaryTokens = s.outputTokens > 0 ? s.outputTokens : estimateTextTokens(s.rawContent);
     const afterTokens = nextPlanner ? nextPlanner.promptTokens : 0;
     const savedTokens = beforeTokens > 0 && afterTokens > 0 ? Math.max(0, beforeTokens - afterTokens) : 0;
@@ -2703,7 +2731,11 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       afterTokens,
       savedTokens,
       preview: oneLine(s.rawContent, 300),
-      isActive: cpIdx === lastCpIdx
+      isActive: cpIdx === lastCpIdx,
+      ...cpModel ? { model: cpModel } : {},
+      ...s.inputTokens > 0 ? { inputTokens: s.inputTokens } : {},
+      ...s.cacheReadTokens > 0 ? { cacheReadTokens: s.cacheReadTokens } : {},
+      ...s.outputTokens > 0 ? { outputTokens: s.outputTokens } : {}
     });
   }
   const reqBreakdownByIdx = /* @__PURE__ */ new Map();
@@ -3001,6 +3033,41 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         detail: observedSaved > 0 ? `Saved ${observedSaved.toLocaleString()} tok` : estSaved > 0 ? `Est. saved ~${estSaved.toLocaleString()} tok` : "Compaction checkpoint",
         value: displaySaved || void 0
       });
+      const cpPrompt = s.inputTokens + s.cacheReadTokens;
+      const cpBilled = cpPrompt + s.outputTokens;
+      if (cpBilled > 0) {
+        sessionInputTokens += s.inputTokens;
+        sessionCacheReadTokens += s.cacheReadTokens;
+        totalOutputTokens += s.outputTokens;
+        generatedAnswerTokens += s.outputTokens;
+        const cpModelKey = cp?.model || prevTurnModel || "unknown";
+        let cpAgg = modelAgg.get(cpModelKey);
+        if (!cpAgg) {
+          cpAgg = {
+            model: cpModelKey,
+            shortName: shortModelName(cpModelKey),
+            turns: 0,
+            activeTurns: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            totalPromptTokens: 0,
+            cacheHitRate: 0,
+            activeInputTokens: 0,
+            activeCacheReadTokens: 0,
+            activeCacheHitRate: 0,
+            latestPromptTokens: 0,
+            latestCacheHitRate: 0,
+            outputTokens: 0,
+            switchInCount: 0,
+            switchColdPrefillTokens: 0
+          };
+          modelAgg.set(cpModelKey, cpAgg);
+        }
+        cpAgg.inputTokens += s.inputTokens;
+        cpAgg.cacheReadTokens += s.cacheReadTokens;
+        cpAgg.totalPromptTokens += cpPrompt;
+        cpAgg.outputTokens += s.outputTokens;
+      }
       prevPromptAny = 0;
       prevTurnModel = "";
       lastPromptByModel.clear();
@@ -3448,32 +3515,34 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
           conversationId: subId,
           ...clippedPrompt ? { prompt: clippedPrompt } : {},
           tokens: stepTok,
-          status: s.status,
+          status: s.hasError ? "ERROR" : s.status,
           time: s.time
         });
-        events.push({
-          id: `ev-agent-${s.stepIndex}`,
-          seq: s.stepIndex,
-          time: s.time,
-          createdAt: s.createdAt,
-          turn: ts.turn,
-          step: ts.step,
-          kind: "agent",
-          label: `Spawned subagent: ${role}`,
-          detail: subId || void 0,
-          tokensDelta: stepTok,
-          agentId: subId || void 0,
-          inActiveWindow: s.inActiveWindow
-        });
-        milestones.push({
-          id: `ms-spawn-${s.stepIndex}`,
-          seq: s.stepIndex,
-          turn: ts.turn,
-          kind: "spawn",
-          anchor: "boundary",
-          label: `Subagent: ${role}`,
-          detail: subId || role
-        });
+        if (!s.hasError) {
+          events.push({
+            id: `ev-agent-${s.stepIndex}`,
+            seq: s.stepIndex,
+            time: s.time,
+            createdAt: s.createdAt,
+            turn: ts.turn,
+            step: ts.step,
+            kind: "agent",
+            label: `Spawned subagent: ${role}`,
+            detail: subId || void 0,
+            tokensDelta: stepTok,
+            agentId: subId || void 0,
+            inActiveWindow: s.inActiveWindow
+          });
+          milestones.push({
+            id: `ms-spawn-${s.stepIndex}`,
+            seq: s.stepIndex,
+            turn: ts.turn,
+            kind: "spawn",
+            anchor: "boundary",
+            label: `Subagent: ${role}`,
+            detail: subId || role
+          });
+        }
       }
     }
     if (s.hasError) {
@@ -3572,6 +3641,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     inActiveWindow: s.inActiveWindow,
     ...s.gone !== void 0 ? { gone: s.gone } : {},
     ...s.pendingInNextPrompt ? { pending: true } : {},
+    ...s.excludeFromPrompt ? { excludeFromPrompt: true } : {},
     tokens: s.tokens,
     estTokens: s.estTokens,
     chars: s.chars,
@@ -3603,7 +3673,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
   let fileImages = 0;
   for (const op of fileOps) {
     if (op.kind === "read") fileReads++;
-    else if (op.kind === "write") fileWrites++;
+    else if (op.kind === "write" && !op.err) fileWrites++;
     else if (op.kind === "search") fileSearches++;
     else if (op.kind === "image") fileImages++;
   }
@@ -3711,7 +3781,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       project,
       workspaceRoot: primaryWorkspaceRoot,
       hasFleet: subagents.length > 0,
-      subagentCount: subagents.length
+      subagentCount: subagents.filter((sub) => sub.status !== "ERROR" || Boolean(sub.conversationId)).length
     },
     counts,
     current: activeCurrentBreakdown,
@@ -5655,9 +5725,60 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
   for (const cp of snap.checkpoints) {
     const ts = cp.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
-    if (day) {
-      trackDayTs(day, ts);
-      getDay(day).compactions += 1;
+    if (!day) continue;
+    trackDayTs(day, ts);
+    const cur = getDay(day);
+    cur.compactions += 1;
+    const cpIn = cp.inputTokens || 0;
+    const cpCache = cp.cacheReadTokens || 0;
+    const cpOut = cp.outputTokens || 0;
+    const cpBilled = cpIn + cpCache + cpOut;
+    if (cpBilled > 0) {
+      cur.billedTokens += cpBilled;
+      cur.inputTokens += cpIn;
+      cur.cacheReadTokens += cpCache;
+      cur.outputTokens += cpOut;
+      cur.billedSlices.checkpoint += cpBilled;
+      sessionSlices.checkpoint += cpBilled;
+      const mKey = cp.model || snap.summary.model || "unknown";
+      if (!isUnsafeObjectKey(mKey)) {
+        const shortName = shortModelName(mKey);
+        if (!cur.models) cur.models = /* @__PURE__ */ Object.create(null);
+        const dm = Object.prototype.hasOwnProperty.call(cur.models, mKey) ? cur.models[mKey] : {
+          shortName,
+          tokens: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          llmMs: 0,
+          calls: 0
+        };
+        dm.tokens += cpBilled;
+        dm.inputTokens += cpIn;
+        dm.cacheReadTokens += cpCache;
+        dm.outputTokens += cpOut;
+        cur.models[mKey] = dm;
+        const sm = Object.prototype.hasOwnProperty.call(models, mKey) ? models[mKey] : {
+          shortName,
+          tokens: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          llmMs: 0,
+          calls: 0
+        };
+        sm.tokens += cpBilled;
+        sm.inputTokens += cpIn;
+        sm.cacheReadTokens += cpCache;
+        sm.outputTokens += cpOut;
+        models[mKey] = sm;
+      }
+      const hr = toLocalHourKey(ts);
+      if (hr) {
+        getHour(hr).billedTokens += cpBilled;
+      }
     }
   }
   const activeDayKeys = Object.keys(daily).sort();

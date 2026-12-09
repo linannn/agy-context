@@ -71,6 +71,7 @@ export interface SurfaceNode {
   inActiveWindow: boolean;
   gone?: number;
   pending?: boolean;
+  excludeFromPrompt?: boolean;
   tokens: number;
   estTokens: number;
   chars: number;
@@ -308,6 +309,10 @@ export interface CheckpointRecord {
   estimatedSavedTokens?: number;
   preview: string;
   isActive: boolean;
+  model?: string;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
 }
 
 export interface SubagentRef {

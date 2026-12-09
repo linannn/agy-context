@@ -275,7 +275,7 @@ export async function buildAndWriteHandoff(opts: {
       : '如需更早期背景，可调用 `claude-mem-search` 按上述关键词检索历史记忆。',
   );
 
-  const pendingReq = cleanBlock(lastUserInput, 800);
+  const pendingReq = cleanBlock(lastUserInput, 8000);
   if (pendingReq) {
     lines.push('');
     lines.push('## 本次待继续的新请求');

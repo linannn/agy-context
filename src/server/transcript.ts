@@ -314,7 +314,8 @@ export function buildContextSnapshot(
       const tArgs = matchedTool?.args || {};
 
       // Isolate skill loads into first-class 'skill' category (matching dsh-context!)
-      if (tName === 'read_file' || tName === 'view_file') {
+      const stepFailed = status === 'ERROR' || Boolean(errorStr);
+      if (!stepFailed && (tName === 'read_file' || tName === 'view_file')) {
         const fPath = String(tArgs.Path || tArgs.AbsolutePath || tArgs.TargetFile || tArgs.path || '');
         const skillMatch = fPath.match(SKILL_PATH_RE);
         if (skillMatch) {
@@ -520,6 +521,16 @@ export function buildContextSnapshot(
         break;
       }
     }
+    let cpModel = s.model;
+    if (!cpModel) {
+      for (let j = cpIdx - 1; j >= 0; j--) {
+        if (steps[j].type === 'PLANNER_RESPONSE' && steps[j].model) {
+          cpModel = steps[j].model;
+          break;
+        }
+      }
+    }
+    if (!cpModel && nextPlanner?.model) cpModel = nextPlanner.model;
     const summaryTokens = s.outputTokens > 0 ? s.outputTokens : estimateTextTokens(s.rawContent);
     const afterTokens = nextPlanner ? nextPlanner.promptTokens : 0;
     const savedTokens = beforeTokens > 0 && afterTokens > 0 ? Math.max(0, beforeTokens - afterTokens) : 0;
@@ -533,6 +544,10 @@ export function buildContextSnapshot(
       savedTokens,
       preview: oneLine(s.rawContent, 300),
       isActive: cpIdx === lastCpIdx,
+      ...(cpModel ? { model: cpModel } : {}),
+      ...(s.inputTokens > 0 ? { inputTokens: s.inputTokens } : {}),
+      ...(s.cacheReadTokens > 0 ? { cacheReadTokens: s.cacheReadTokens } : {}),
+      ...(s.outputTokens > 0 ? { outputTokens: s.outputTokens } : {}),
     });
   }
 
@@ -875,6 +890,41 @@ export function buildContextSnapshot(
               : 'Compaction checkpoint',
         value: displaySaved || undefined,
       });
+      const cpPrompt = s.inputTokens + s.cacheReadTokens;
+      const cpBilled = cpPrompt + s.outputTokens;
+      if (cpBilled > 0) {
+        sessionInputTokens += s.inputTokens;
+        sessionCacheReadTokens += s.cacheReadTokens;
+        totalOutputTokens += s.outputTokens;
+        generatedAnswerTokens += s.outputTokens;
+        const cpModelKey = cp?.model || prevTurnModel || 'unknown';
+        let cpAgg = modelAgg.get(cpModelKey);
+        if (!cpAgg) {
+          cpAgg = {
+            model: cpModelKey,
+            shortName: shortModelName(cpModelKey),
+            turns: 0,
+            activeTurns: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            totalPromptTokens: 0,
+            cacheHitRate: 0,
+            activeInputTokens: 0,
+            activeCacheReadTokens: 0,
+            activeCacheHitRate: 0,
+            latestPromptTokens: 0,
+            latestCacheHitRate: 0,
+            outputTokens: 0,
+            switchInCount: 0,
+            switchColdPrefillTokens: 0,
+          };
+          modelAgg.set(cpModelKey, cpAgg);
+        }
+        cpAgg.inputTokens += s.inputTokens;
+        cpAgg.cacheReadTokens += s.cacheReadTokens;
+        cpAgg.totalPromptTokens += cpPrompt;
+        cpAgg.outputTokens += s.outputTokens;
+      }
       prevPromptAny = 0;
       prevTurnModel = '';
       lastPromptByModel.clear();
@@ -1351,7 +1401,8 @@ export function buildContextSnapshot(
         cmdGroups.set(c.program, cg);
       }
 
-      // Subagents
+      // Subagents (keep failed attempts in snap.subagents so Fleet records failed tasks,
+      // but only emit "Spawned subagent" timeline events/milestones on non-error invocations)
       if (tName === 'invoke_subagent') {
         const rawText = s.rawContent || s.preview || '';
         const explicitMatch = rawText.match(SUBAGENT_CONV_ID_RE);
@@ -1375,32 +1426,34 @@ export function buildContextSnapshot(
           conversationId: subId,
           ...(clippedPrompt ? { prompt: clippedPrompt } : {}),
           tokens: stepTok,
-          status: s.status,
+          status: s.hasError ? 'ERROR' : s.status,
           time: s.time,
         });
-        events.push({
-          id: `ev-agent-${s.stepIndex}`,
-          seq: s.stepIndex,
-          time: s.time,
-          createdAt: s.createdAt,
-          turn: ts.turn,
-          step: ts.step,
-          kind: 'agent',
-          label: `Spawned subagent: ${role}`,
-          detail: subId || undefined,
-          tokensDelta: stepTok,
-          agentId: subId || undefined,
-          inActiveWindow: s.inActiveWindow,
-        });
-        milestones.push({
-          id: `ms-spawn-${s.stepIndex}`,
-          seq: s.stepIndex,
-          turn: ts.turn,
-          kind: 'spawn',
-          anchor: 'boundary',
-          label: `Subagent: ${role}`,
-          detail: subId || role,
-        });
+        if (!s.hasError) {
+          events.push({
+            id: `ev-agent-${s.stepIndex}`,
+            seq: s.stepIndex,
+            time: s.time,
+            createdAt: s.createdAt,
+            turn: ts.turn,
+            step: ts.step,
+            kind: 'agent',
+            label: `Spawned subagent: ${role}`,
+            detail: subId || undefined,
+            tokensDelta: stepTok,
+            agentId: subId || undefined,
+            inActiveWindow: s.inActiveWindow,
+          });
+          milestones.push({
+            id: `ms-spawn-${s.stepIndex}`,
+            seq: s.stepIndex,
+            turn: ts.turn,
+            kind: 'spawn',
+            anchor: 'boundary',
+            label: `Subagent: ${role}`,
+            detail: subId || role,
+          });
+        }
       }
     }
 
@@ -1514,6 +1567,7 @@ export function buildContextSnapshot(
     inActiveWindow: s.inActiveWindow,
     ...(s.gone !== undefined ? { gone: s.gone } : {}),
     ...(s.pendingInNextPrompt ? { pending: true } : {}),
+    ...(s.excludeFromPrompt ? { excludeFromPrompt: true } : {}),
     tokens: s.tokens,
     estTokens: s.estTokens,
     chars: s.chars,
@@ -1548,7 +1602,7 @@ export function buildContextSnapshot(
   let fileImages = 0;
   for (const op of fileOps) {
     if (op.kind === 'read') fileReads++;
-    else if (op.kind === 'write') fileWrites++;
+    else if (op.kind === 'write' && !op.err) fileWrites++;
     else if (op.kind === 'search') fileSearches++;
     else if (op.kind === 'image') fileImages++;
   }
@@ -1664,7 +1718,7 @@ export function buildContextSnapshot(
       project,
       workspaceRoot: primaryWorkspaceRoot,
       hasFleet: subagents.length > 0,
-      subagentCount: subagents.length,
+      subagentCount: subagents.filter((sub) => sub.status !== 'ERROR' || Boolean(sub.conversationId)).length,
     },
     counts,
     current: activeCurrentBreakdown,

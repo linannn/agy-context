@@ -57,7 +57,7 @@ export function assembleAt(
   seq: number | null,
 ): AssembledView {
   if (seq === null) {
-    const activeNodes = nodes.filter((n) => n.inActiveWindow && !n.pending);
+    const activeNodes = nodes.filter((n) => n.inActiveWindow && !n.pending && !n.excludeFromPrompt);
     const total = Object.values(current).reduce((acc, v) => acc + v, 0);
     return {
       live: true,
@@ -71,6 +71,7 @@ export function assembleAt(
 
   const req = requests.find((r) => r.seq === seq) || null;
   const visible = nodes.filter((n) => {
+    if (n.excludeFromPrompt) return false;
     if (req ? n.seq >= seq : n.seq > seq) return false;
     if (!req && n.pending) return false;
     if (n.gone !== undefined && n.gone <= seq) return false;

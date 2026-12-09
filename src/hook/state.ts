@@ -238,13 +238,15 @@ export function saveSessionState(
   stateTtlMs = 14 * 24 * 60 * 60_000,
   gcIntervalMs = 24 * 60 * 60_000,
   handoffsDir = DEFAULT_HANDOFFS_DIR,
-): void {
-  if (!SAFE_CONV_ID_RE.test(convId)) return;
+): boolean {
+  if (!SAFE_CONV_ID_RE.test(convId)) return false;
   try {
     const next: SessionGuardState = { ...state, version: 1, updatedAt: now };
     writeFileAtomicallySync(sessionStatePath(guardRootDir, convId), JSON.stringify(next));
     maybePruneGuardDir(guardRootDir, now, stateTtlMs, gcIntervalMs, handoffsDir);
+    return true;
   } catch {
     // best-effort state persistence; never break PreInvocation
+    return false;
   }
 }

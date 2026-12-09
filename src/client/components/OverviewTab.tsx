@@ -269,8 +269,8 @@ export function OverviewTab(props: {
   );
 
   const cumulativeBreakdown = useMemo(
-    () => accumulateRequestBreakdown(snap.requests, localRef?.rulesEstTokens || 0),
-    [snap.requests, localRef?.rulesEstTokens],
+    () => accumulateRequestBreakdown(snap.requests, localRef?.rulesEstTokens || 0, snap.checkpoints),
+    [snap.requests, localRef?.rulesEstTokens, snap.checkpoints],
   );
   const cumulativeSortedParts = useMemo(() => {
     const out: Array<{ key: OverviewBucketKey; color: string; value: number }> = [
