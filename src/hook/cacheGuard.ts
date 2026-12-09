@@ -266,8 +266,12 @@ export async function evaluatePostInvocation(
       }
 
       if (ctxRatio >= urgentRatio) {
-        hotLevel = 'urgent';
-        state.hotTurnsSinceNotify = 0;
+        // Trigger immediately on first threshold crossing or on each new explicit user turn;
+        // avoid repeating on mid-turn system/subagent wakeups within the same user turn.
+        if (newlyCrossed.length > 0 || isNewExplicitUserTurn) {
+          hotLevel = 'urgent';
+          state.hotTurnsSinceNotify = 0;
+        }
       } else if (newlyCrossed.length > 0) {
         hotLevel = 'warn';
         state.hotTurnsSinceNotify = 0;
@@ -470,6 +474,7 @@ export async function evaluatePreInvocation(
       workspacePaths: payload.workspacePaths,
       cwd: payload.cwd,
       lastUserInput,
+      mediaCount: tail.currentUserMediaCount,
       now,
       claudeMemTimeoutMs: config.claudeMemTimeoutMs,
       claudeMemSettingsPath: deps.claudeMemSettingsPath,

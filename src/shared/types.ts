@@ -262,6 +262,8 @@ export interface TimingStatsData {
   idleCarvedMs: number;
   wallMs: number;
   outputTokens: number;
+  /** Output tokens from timed LLM requests only (matches `llmMs` denominator for `tps`). */
+  timedOutputTokens?: number;
   tps: number;
   llmCalls: number;
   toolCalls: number;
@@ -629,6 +631,7 @@ export interface InsightsSessionCard {
   toolCalls: number;
   breakdown: CategoryBreakdownMap;
   lastUser: string;
+  firstSnippet?: string;
   days: string[];
   modelNames: string[];
   skillNames: string[];

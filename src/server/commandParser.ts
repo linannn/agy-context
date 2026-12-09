@@ -428,6 +428,9 @@ export function extractCommandRecords(input: {
       (isErr || status !== 'DONE') &&
       (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${metaHeader}\n${error}`) ||
         /\bterminated\b/i.test(error));
+    // Tradeoff: status reflects only the tool-call receipt itself. Host exit codes for background tasks
+    // arrive later in unstructured SYSTEM_MESSAGE notifications; we intentionally avoid cross-step regex
+    // backfilling here to stay decoupled from host notification wording.
     const cmdStatus: CommandStatus = killed
       ? 'killed'
       : isErr

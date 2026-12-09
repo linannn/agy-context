@@ -158,7 +158,7 @@ function cleanBlock(raw: unknown, maxLen = 600): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   if (!trimmed) return '';
-  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1).trimEnd()}…` : trimmed;
+  return Number.isFinite(maxLen) && trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1).trimEnd()}…` : trimmed;
 }
 
 export async function buildAndWriteHandoff(opts: {
@@ -167,6 +167,7 @@ export async function buildAndWriteHandoff(opts: {
   workspacePaths?: readonly string[];
   cwd?: string;
   lastUserInput: string;
+  mediaCount?: number;
   now: number;
   claudeMemTimeoutMs: number;
   claudeMemSettingsPath?: string;
@@ -178,6 +179,7 @@ export async function buildAndWriteHandoff(opts: {
     workspacePaths,
     cwd,
     lastUserInput,
+    mediaCount = 0,
     now,
     claudeMemTimeoutMs,
     claudeMemSettingsPath,
@@ -275,11 +277,17 @@ export async function buildAndWriteHandoff(opts: {
       : '如需更早期背景，可调用 `claude-mem-search` 按上述关键词检索历史记忆。',
   );
 
-  const pendingReq = cleanBlock(lastUserInput, 8000);
-  if (pendingReq) {
+  const pendingReq = cleanBlock(lastUserInput, Number.POSITIVE_INFINITY);
+  const safeMediaCount =
+    typeof mediaCount === 'number' && Number.isFinite(mediaCount) && mediaCount > 0 ? Math.floor(mediaCount) : 0;
+  if (pendingReq || safeMediaCount > 0) {
     lines.push('');
     lines.push('## 本次待继续的新请求');
-    lines.push(pendingReq);
+    if (safeMediaCount > 0) {
+      lines.push(`> 注意：原消息附带 ${safeMediaCount} 个图片/附件，复制到新会话时请重新添加。`);
+      if (pendingReq) lines.push('');
+    }
+    if (pendingReq) lines.push(pendingReq);
   }
   lines.push('');
 

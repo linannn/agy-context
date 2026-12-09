@@ -287,6 +287,10 @@ export function OverviewTab(props: {
   }, [cumulativeBreakdown, rulesList.length]);
 
   const isCumulativeBreakdown = breakdownScope === 'cumulative';
+  const bucketLabelOf = (key: OverviewBucketKey): string =>
+    isCumulativeBreakdown && key === 'checkpoint' ? '压缩调用与摘要' : BUCKET_LABEL[key];
+  const bucketShortOf = (key: OverviewBucketKey): string =>
+    isCumulativeBreakdown && key === 'checkpoint' ? '压缩与摘要' : BUCKET_SHORT[key];
   const shownBreakdownParts = isCumulativeBreakdown ? cumulativeSortedParts : usedSortedParts;
   const shownBreakdownTotal = isCumulativeBreakdown ? cumulativeBreakdown.total : usedBreakdownTotal;
   const shownBreakdownHover = isCumulativeBreakdown ? hoverCumCat : hoverCat;
@@ -779,7 +783,7 @@ export function OverviewTab(props: {
               type="button"
               className={`ci-seg-btn ${isCumulativeBreakdown ? 'on' : ''}`}
               aria-pressed={isCumulativeBreakdown}
-              title="全会话每次模型请求累计消耗的输入分类占比（输入 + Cache）"
+              title="全会话模型请求与压缩调用累计消耗的输入分类占比（输入 + Cache）"
               onClick={() => switchBreakdownScope('cumulative')}
             >
               累计
@@ -822,8 +826,8 @@ export function OverviewTab(props: {
                   key: p.key,
                   color: p.color,
                   value: p.value,
-                  label: BUCKET_LABEL[p.key],
-                  shortLabel: BUCKET_SHORT[p.key],
+                  label: bucketLabelOf(p.key),
+                  shortLabel: bucketShortOf(p.key),
                   formatted: fmtCompact(p.value),
                 }))}
                 hoverKey={shownBreakdownHover}
@@ -838,7 +842,7 @@ export function OverviewTab(props: {
                 onSelectKey={(k) => onJumpCategory(k as OverviewBucketKey, isCumulativeBreakdown ? 'all' : 'active')}
                 items={shownBreakdownParts.map((p) => ({
                   key: p.key,
-                  label: BUCKET_LABEL[p.key],
+                  label: bucketLabelOf(p.key),
                   color: p.color,
                   value: p.value,
                   formatted: fmtCompact(p.value),

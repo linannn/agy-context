@@ -13,7 +13,7 @@ const DICT = {
   'cat.free': '剩余窗口',
 
   'ring.system': '系统与工具底座',
-  'ring.checkpoint': '压缩摘要',
+  'ring.checkpoint': '压缩调用与摘要',
   'ring.user': '用户消息',
   'ring.inject': '系统注入',
   'ring.skill': 'Skill 注入',

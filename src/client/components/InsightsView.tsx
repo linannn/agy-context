@@ -111,6 +111,7 @@ export function InsightsView(props: {
       if (
         q &&
         !s.title.toLowerCase().includes(q) &&
+        !(s.firstSnippet || '').toLowerCase().includes(q) &&
         !s.lastUser.toLowerCase().includes(q) &&
         !s.project.toLowerCase().includes(q) &&
         !s.id.toLowerCase().includes(q)

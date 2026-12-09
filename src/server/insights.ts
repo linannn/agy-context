@@ -72,6 +72,7 @@ interface IndexedModelStats {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  timedOutputTokens?: number;
   thinkingTokens: number;
   llmMs: number;
   calls: number;
@@ -84,6 +85,7 @@ interface IndexedDayData extends IndexedHourData {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  timedOutputTokens?: number;
   userTurns: number;
   llmCalls: number;
   compactions: number;
@@ -118,6 +120,7 @@ interface IndexedSessionSummary {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
+  timedOutputTokens?: number;
   currentPromptTokens: number;
   contextWindow: number;
   cacheHitRate: number;
@@ -155,7 +158,7 @@ interface IndexedSessionSummary {
 }
 
 interface DiskCachePayload {
-  version: 11;
+  version: 12;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -192,6 +195,7 @@ function emptyDayData(): IndexedDayData {
     inputTokens: 0,
     cacheReadTokens: 0,
     outputTokens: 0,
+    timedOutputTokens: 0,
     turns: 0,
     userTurns: 0,
     toolCalls: 0,
@@ -250,7 +254,11 @@ function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
-function sanitizeModelsMap(raw: unknown, allowLegacyFields = false): Record<string, IndexedModelStats> | null {
+function sanitizeModelsMap(
+  raw: unknown,
+  allowLegacyFields = false,
+  allowLegacyTimedOutput = false,
+): Record<string, IndexedModelStats> | null {
   if (!isPlainObj(raw)) return null;
   const out = Object.create(null) as Record<string, IndexedModelStats>;
   for (const [k, v] of Object.entries(raw)) {
@@ -271,7 +279,18 @@ function sanitizeModelsMap(raw: unknown, allowLegacyFields = false): Record<stri
       v.cacheReadTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.cacheReadTokens) ? v.cacheReadTokens : NaN;
     const thinkingTokens =
       v.thinkingTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.thinkingTokens) ? v.thinkingTokens : NaN;
-    if (!isFiniteNum(inputTokens) || !isFiniteNum(cacheReadTokens) || !isFiniteNum(thinkingTokens)) {
+    const timedOutputTokens =
+      v.timedOutputTokens === undefined && allowLegacyTimedOutput
+        ? v.outputTokens
+        : isFiniteNum(v.timedOutputTokens)
+          ? v.timedOutputTokens
+          : NaN;
+    if (
+      !isFiniteNum(inputTokens) ||
+      !isFiniteNum(cacheReadTokens) ||
+      !isFiniteNum(thinkingTokens) ||
+      !isFiniteNum(timedOutputTokens)
+    ) {
       return null;
     }
     out[k] = {
@@ -280,6 +299,7 @@ function sanitizeModelsMap(raw: unknown, allowLegacyFields = false): Record<stri
       inputTokens,
       cacheReadTokens,
       outputTokens: v.outputTokens,
+      timedOutputTokens,
       thinkingTokens,
       llmMs: v.llmMs,
       calls: v.calls,
@@ -382,6 +402,7 @@ function sanitizeLoadedSession(
   raw: unknown,
   allowMissingSurvival = false,
   allowLegacyModelFields = false,
+  allowLegacyTimedOutput = false,
 ): IndexedSessionSummary | null {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
@@ -411,6 +432,13 @@ function sanitizeLoadedSession(
   ) {
     return null;
   }
+  const sessionTimedOutput =
+    raw.timedOutputTokens === undefined && allowLegacyTimedOutput
+      ? raw.outputTokens
+      : isFiniteNum(raw.timedOutputTokens)
+        ? raw.timedOutputTokens
+        : NaN;
+  if (!isFiniteNum(sessionTimedOutput)) return null;
   if (
     typeof raw.model !== 'string' ||
     typeof raw.shortModel !== 'string' ||
@@ -489,6 +517,13 @@ function sanitizeLoadedSession(
     ) {
       return null;
     }
+    const dayTimedOutput =
+      d.timedOutputTokens === undefined && allowLegacyTimedOutput
+        ? d.outputTokens
+        : isFiniteNum(d.timedOutputTokens)
+          ? d.timedOutputTokens
+          : NaN;
+    if (!isFiniteNum(dayTimedOutput)) return null;
     const daySlices = sanitizeBilledSlices(d.billedSlices);
     const daySkills = sanitizeNumMapStrict(d.skills);
     const daySkillTokens = sanitizeNumMapStrict(d.skillTokens);
@@ -496,7 +531,7 @@ function sanitizeLoadedSession(
     const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
-    const dayModels = sanitizeModelsMap(d.models, allowLegacyModelFields);
+    const dayModels = sanitizeModelsMap(d.models, allowLegacyModelFields, allowLegacyTimedOutput);
     const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
     if (
       !daySlices ||
@@ -516,6 +551,7 @@ function sanitizeLoadedSession(
       inputTokens: d.inputTokens,
       cacheReadTokens: d.cacheReadTokens,
       outputTokens: d.outputTokens,
+      timedOutputTokens: dayTimedOutput,
       turns: d.turns,
       userTurns: d.userTurns,
       toolCalls: d.toolCalls,
@@ -547,7 +583,7 @@ function sanitizeLoadedSession(
     hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
 
-  const models = sanitizeModelsMap(raw.models, allowLegacyModelFields);
+  const models = sanitizeModelsMap(raw.models, allowLegacyModelFields, allowLegacyTimedOutput);
   const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
   if (!models || !cacheSurvival) return null;
 
@@ -567,6 +603,7 @@ function sanitizeLoadedSession(
     inputTokens: raw.inputTokens,
     cacheReadTokens: raw.cacheReadTokens,
     outputTokens: raw.outputTokens,
+    timedOutputTokens: sessionTimedOutput,
     currentPromptTokens: raw.currentPromptTokens,
     contextWindow: raw.contextWindow,
     cacheHitRate: raw.cacheHitRate,
@@ -604,7 +641,7 @@ function sanitizeLoadedSession(
   };
 }
 
-function cacheFilePath(version: 7 | 8 | 9 | 10 | 11 = 11): string {
+function cacheFilePath(version: 7 | 8 | 9 | 10 | 11 | 12 = 12): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
   return join(dir, `insights-cache.v${version}.json`);
 }
@@ -628,11 +665,11 @@ function weekStartOf(dayStr: string): string {
 function loadDiskCacheOnce(): void {
   if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath(11);
+  const p = cacheFilePath(12);
   try {
     if (existsSync(p)) {
       const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-      if (parsed?.version === 11 && isPlainObj(parsed.sessions)) {
+      if (parsed?.version === 12 && isPlainObj(parsed.sessions)) {
         for (const [id, entry] of Object.entries(parsed.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
           const clean = sanitizeLoadedSession(id, entry);
@@ -641,8 +678,9 @@ function loadDiskCacheOnce(): void {
       }
       return;
     }
-    // Preserve deleted-session ledger when upgrading from v10/v9/v8/v7 -> v11; live sessions rebuild via backfill
-    for (const legacyVer of [10, 9, 8, 7] as const) {
+    // Preserve deleted-session ledger when upgrading from v11..v7 -> v12; live sessions rebuild via backfill
+    // so checkpoint billing and timed-output speed metrics are recomputed consistently.
+    for (const legacyVer of [11, 10, 9, 8, 7] as const) {
       const legacyPath = cacheFilePath(legacyVer);
       if (!existsSync(legacyPath)) continue;
       try {
@@ -651,7 +689,7 @@ function loadDiskCacheOnce(): void {
         let migrated = 0;
         for (const [id, entry] of Object.entries(legacy.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, true);
+          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, legacyVer <= 10, true);
           if (clean && clean.deletedAt && clean.deletedAt > 0) {
             indexMap.set(id, clean);
             migrated++;
@@ -1055,7 +1093,7 @@ function flushDiskCache(targetPath?: string): void {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 11, sessions });
+    const payload = JSON.stringify({ version: 12, sessions });
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -1213,6 +1251,7 @@ function buildIndexedSummaryFromSnap(
   };
 
   let cpCursor = 0;
+  let sessionTimedOutput = 0;
   let survPrevTime = 0;
   let survPrevCtx = 0;
   let survPrevModel = '';
@@ -1269,10 +1308,13 @@ function buildIndexedSummaryFromSnap(
       resetSurvPrev();
     }
     const reqBilled = r.total + r.outputTokens;
+    const reqTimedOut = r.llmMs > 0 ? r.outputTokens : 0;
+    sessionTimedOutput += reqTimedOut;
     cur.billedTokens += reqBilled;
     cur.inputTokens += r.inputTokens;
     cur.cacheReadTokens += r.cacheReadTokens;
     cur.outputTokens += r.outputTokens;
+    cur.timedOutputTokens = (cur.timedOutputTokens || 0) + reqTimedOut;
     cur.turns += 1;
     cur.llmCalls += 1;
     cur.activeMs += r.activeMs;
@@ -1357,6 +1399,7 @@ function buildIndexedSummaryFromSnap(
             inputTokens: 0,
             cacheReadTokens: 0,
             outputTokens: 0,
+            timedOutputTokens: 0,
             thinkingTokens: 0,
             llmMs: 0,
             calls: 0,
@@ -1365,6 +1408,7 @@ function buildIndexedSummaryFromSnap(
       dm.inputTokens += r.inputTokens;
       dm.cacheReadTokens += r.cacheReadTokens;
       dm.outputTokens += r.outputTokens;
+      dm.timedOutputTokens = (dm.timedOutputTokens || 0) + reqTimedOut;
       dm.thinkingTokens += outThink;
       dm.llmMs += r.llmMs;
       dm.calls += 1;
@@ -1378,6 +1422,7 @@ function buildIndexedSummaryFromSnap(
             inputTokens: 0,
             cacheReadTokens: 0,
             outputTokens: 0,
+            timedOutputTokens: 0,
             thinkingTokens: 0,
             llmMs: 0,
             calls: 0,
@@ -1386,6 +1431,7 @@ function buildIndexedSummaryFromSnap(
       sm.inputTokens += r.inputTokens;
       sm.cacheReadTokens += r.cacheReadTokens;
       sm.outputTokens += r.outputTokens;
+      sm.timedOutputTokens = (sm.timedOutputTokens || 0) + reqTimedOut;
       sm.thinkingTokens += outThink;
       sm.llmMs += r.llmMs;
       sm.calls += 1;
@@ -1409,6 +1455,8 @@ function buildIndexedSummaryFromSnap(
       d.userTurns += 1;
     } else if (n.type === 'GENERIC') {
       d.toolCalls += 1;
+      // Tradeoff: tally per-call result size (not re-sent cumulative prompt multiples) to keep
+      // the disk ledger compact; Insights drilldown labels explicitly state single-result size.
       const tok = n.pending ? n.estTokens : n.tokens;
       const tName = n.tool || 'tool';
       if (!isUnsafeObjectKey(tName)) {
@@ -1466,6 +1514,7 @@ function buildIndexedSummaryFromSnap(
               inputTokens: 0,
               cacheReadTokens: 0,
               outputTokens: 0,
+              timedOutputTokens: 0,
               thinkingTokens: 0,
               llmMs: 0,
               calls: 0,
@@ -1484,6 +1533,7 @@ function buildIndexedSummaryFromSnap(
               inputTokens: 0,
               cacheReadTokens: 0,
               outputTokens: 0,
+              timedOutputTokens: 0,
               thinkingTokens: 0,
               llmMs: 0,
               calls: 0,
@@ -1631,6 +1681,7 @@ function buildIndexedSummaryFromSnap(
     inputTokens: snap.summary.sessionInputTokens,
     cacheReadTokens: snap.summary.sessionCacheReadTokens,
     outputTokens: snap.summary.totalOutputTokens,
+    timedOutputTokens: snap.timing.timedOutputTokens ?? sessionTimedOutput,
     currentPromptTokens: snap.summary.currentPromptTokens,
     contextWindow: snap.summary.contextWindow,
     cacheHitRate: snap.summary.sessionCacheHitRate,
@@ -2337,6 +2388,7 @@ export function buildInsightsSnapshot(
   let totalInput = 0;
   let totalCacheRead = 0;
   let totalOutput = 0;
+  let totalTimedOutput = 0;
   let toolCalls = 0;
   let toolBusyMs = 0;
   let activeMs = 0;
@@ -2374,6 +2426,7 @@ export function buildInsightsSnapshot(
       inputTokens: number;
       cacheReadTokens: number;
       outputTokens: number;
+      timedOutputTokens: number;
       thinkingTokens: number;
       llmMs: number;
       calls: number;
@@ -2436,6 +2489,7 @@ export function buildInsightsSnapshot(
         inputTokens: 0,
         cacheReadTokens: 0,
         outputTokens: 0,
+        timedOutputTokens: 0,
         thinkingTokens: 0,
         llmMs: 0,
         calls: 0,
@@ -2444,6 +2498,7 @@ export function buildInsightsSnapshot(
       e.inputTokens += Number(mVal.inputTokens) || 0;
       e.cacheReadTokens += Number(mVal.cacheReadTokens) || 0;
       e.outputTokens += Number(mVal.outputTokens) || 0;
+      e.timedOutputTokens += Number(mVal.timedOutputTokens ?? mVal.outputTokens) || 0;
       e.thinkingTokens += Number(mVal.thinkingTokens) || 0;
       e.llmMs += Number(mVal.llmMs) || 0;
       e.calls += Number(mVal.calls) || 0;
@@ -2575,6 +2630,7 @@ export function buildInsightsSnapshot(
         totalInput += d.inputTokens;
         totalCacheRead += d.cacheReadTokens;
         totalOutput += d.outputTokens;
+        totalTimedOutput += d.timedOutputTokens ?? d.outputTokens;
         toolCalls += d.toolCalls;
         toolBusyMs += d.toolBusyMs;
         activeMs += d.activeMs;
@@ -2641,6 +2697,7 @@ export function buildInsightsSnapshot(
       totalInput += s.inputTokens;
       totalCacheRead += s.cacheReadTokens;
       totalOutput += s.outputTokens;
+      totalTimedOutput += s.timedOutputTokens ?? s.outputTokens;
       toolCalls += s.toolCalls;
       toolBusyMs += s.toolBusyMs;
       activeMs += s.activeMs;
@@ -2912,6 +2969,7 @@ export function buildInsightsSnapshot(
       toolCalls: mergedToolCalls,
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
+      ...(s.firstSnippet ? { firstSnippet: s.firstSnippet } : {}),
       days: [...mergedDays],
       modelNames: [...mergedModels],
       skillNames: [...mergedSkills],
@@ -2924,7 +2982,8 @@ export function buildInsightsSnapshot(
 
   const totalPrompt = totalInput + totalCacheRead;
   const cacheHitRate = totalPrompt > 0 ? totalCacheRead / totalPrompt : 0;
-  const tps = llmMs > 0 && totalOutput > 0 ? Math.round((totalOutput / (llmMs / 1000)) * 10) / 10 : 0;
+  const tps =
+    llmMs > 0 && totalTimedOutput > 0 ? Math.round((totalTimedOutput / (llmMs / 1000)) * 10) / 10 : 0;
 
   const projects: InsightsTallyRow[] = [...projMap.values()]
     .filter((p) => p.sessions > 0)
@@ -2973,11 +3032,12 @@ export function buildInsightsSnapshot(
     .sort((a, b) => b.tokens - a.tokens || b.calls - a.calls)
     .slice(0, 20)
     .map((m) => {
-      const mPrompt = m.inputTokens + m.cacheReadTokens;
+      const { timedOutputTokens, ...row } = m;
+      const mPrompt = row.inputTokens + row.cacheReadTokens;
       return {
-        ...m,
-        cacheHitRate: mPrompt > 0 ? m.cacheReadTokens / mPrompt : 0,
-        tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round((m.outputTokens / (m.llmMs / 1000)) * 10) / 10 : 0,
+        ...row,
+        cacheHitRate: mPrompt > 0 ? row.cacheReadTokens / mPrompt : 0,
+        tps: row.llmMs > 0 && timedOutputTokens > 0 ? Math.round((timedOutputTokens / (row.llmMs / 1000)) * 10) / 10 : 0,
       };
     });
 

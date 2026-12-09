@@ -471,7 +471,7 @@ function cleanBlock(raw, maxLen = 600) {
   if (typeof raw !== "string") return "";
   const trimmed = raw.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   if (!trimmed) return "";
-  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1).trimEnd()}\u2026` : trimmed;
+  return Number.isFinite(maxLen) && trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1).trimEnd()}\u2026` : trimmed;
 }
 async function buildAndWriteHandoff(opts) {
   const {
@@ -480,6 +480,7 @@ async function buildAndWriteHandoff(opts) {
     workspacePaths,
     cwd,
     lastUserInput,
+    mediaCount = 0,
     now,
     claudeMemTimeoutMs,
     claudeMemSettingsPath,
@@ -564,11 +565,16 @@ async function buildAndWriteHandoff(opts) {
   lines.push(
     projectName ? `\u5982\u9700\u66F4\u65E9\u671F\u80CC\u666F\uFF0C\u53EF\u8C03\u7528 \`claude-mem-search\` \u6309\u9879\u76EE \`${projectName}\` \u4E0E\u4E0A\u8FF0\u5173\u952E\u8BCD\u68C0\u7D22\u5386\u53F2\u8BB0\u5FC6\u3002` : "\u5982\u9700\u66F4\u65E9\u671F\u80CC\u666F\uFF0C\u53EF\u8C03\u7528 `claude-mem-search` \u6309\u4E0A\u8FF0\u5173\u952E\u8BCD\u68C0\u7D22\u5386\u53F2\u8BB0\u5FC6\u3002"
   );
-  const pendingReq = cleanBlock(lastUserInput, 8e3);
-  if (pendingReq) {
+  const pendingReq = cleanBlock(lastUserInput, Number.POSITIVE_INFINITY);
+  const safeMediaCount = typeof mediaCount === "number" && Number.isFinite(mediaCount) && mediaCount > 0 ? Math.floor(mediaCount) : 0;
+  if (pendingReq || safeMediaCount > 0) {
     lines.push("");
     lines.push("## \u672C\u6B21\u5F85\u7EE7\u7EED\u7684\u65B0\u8BF7\u6C42");
-    lines.push(pendingReq);
+    if (safeMediaCount > 0) {
+      lines.push(`> \u6CE8\u610F\uFF1A\u539F\u6D88\u606F\u9644\u5E26 ${safeMediaCount} \u4E2A\u56FE\u7247/\u9644\u4EF6\uFF0C\u590D\u5236\u5230\u65B0\u4F1A\u8BDD\u65F6\u8BF7\u91CD\u65B0\u6DFB\u52A0\u3002`);
+      if (pendingReq) lines.push("");
+    }
+    if (pendingReq) lines.push(pendingReq);
   }
   lines.push("");
   const outPath = handoffFilePath(secureDir, conversationId);
@@ -1064,8 +1070,10 @@ async function evaluatePostInvocation(payload, deps = {}) {
         state.hotNotifiedThresholds = [...notifiedSet].sort((a, b) => a - b);
       }
       if (ctxRatio >= urgentRatio) {
-        hotLevel = "urgent";
-        state.hotTurnsSinceNotify = 0;
+        if (newlyCrossed.length > 0 || isNewExplicitUserTurn) {
+          hotLevel = "urgent";
+          state.hotTurnsSinceNotify = 0;
+        }
       } else if (newlyCrossed.length > 0) {
         hotLevel = "warn";
         state.hotTurnsSinceNotify = 0;
@@ -1209,6 +1217,7 @@ async function evaluatePreInvocation(payload, deps = {}) {
       workspacePaths: payload.workspacePaths,
       cwd: payload.cwd,
       lastUserInput,
+      mediaCount: tail.currentUserMediaCount,
       now,
       claudeMemTimeoutMs: config.claudeMemTimeoutMs,
       claudeMemSettingsPath: deps.claudeMemSettingsPath,

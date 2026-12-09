@@ -826,6 +826,7 @@ export function buildContextSnapshot(
   let activeInputTokens = 0;
   let activeCacheReadTokens = 0;
   let totalOutputTokens = 0;
+  let timedOutputTokens = 0;
   let modelSwitches = 0;
   let activeModelSwitches = 0;
   let switchColdPrefillTokensTotal = 0;
@@ -1159,6 +1160,7 @@ export function buildContextSnapshot(
     const tps = llmMs > 0 && s.outputTokens > 0 ? Math.round((s.outputTokens / (llmMs / 1000)) * 10) / 10 : 0;
 
     totalLlmMs += llmMs;
+    if (llmMs > 0) timedOutputTokens += s.outputTokens;
     totalToolBusyMs += toolBusyMs;
     totalOverheadMs += overheadMs;
     if (activeEnd > prevActiveEnd) prevActiveEnd = activeEnd;
@@ -1209,7 +1211,7 @@ export function buildContextSnapshot(
     for (let j = lastPlannerIdx + 1; j < i; j++) {
       const st = steps[j];
       if (st.type === 'USER_INPUT' && opener && st.stepIndex === opener.seq) continue;
-      if (st.cat === 'checkpoint') continue;
+      if (st.cat === 'checkpoint' || st.excludeFromPrompt) continue;
       inputs.push({
         seq: st.stepIndex,
         cat: st.cat,
@@ -1369,6 +1371,7 @@ export function buildContextSnapshot(
         time: s.time,
         toolName: tName,
         args: tc.args,
+        output: s.rawContent || s.rawError,
         err: s.hasError,
         tokens: stepTok,
         inActiveWindow: s.inActiveWindow,
@@ -1547,7 +1550,10 @@ export function buildContextSnapshot(
   const lastTime = maxTime > 0 ? maxTime : firstTime;
   const activeMs = totalLlmMs + totalToolBusyMs + totalOverheadMs;
   const wallMs = firstTime > 0 && lastTime >= firstTime ? Math.max(lastTime - firstTime, activeMs) : activeMs;
-  const overallTps = totalLlmMs > 0 && totalOutputTokens > 0 ? Math.round((totalOutputTokens / (totalLlmMs / 1000)) * 10) / 10 : 0;
+  const overallTps =
+    totalLlmMs > 0 && timedOutputTokens > 0
+      ? Math.round((timedOutputTokens / (totalLlmMs / 1000)) * 10) / 10
+      : 0;
 
   const sessionTotalPromptTokens = sessionInputTokens + sessionCacheReadTokens;
   const sessionCacheHitRate = sessionTotalPromptTokens > 0 ? sessionCacheReadTokens / sessionTotalPromptTokens : 0;
@@ -1637,6 +1643,7 @@ export function buildContextSnapshot(
     idleCarvedMs: totalIdleCarvedMs,
     wallMs,
     outputTokens: totalOutputTokens,
+    timedOutputTokens,
     tps: overallTps,
     llmCalls: requests.length,
     toolCalls: toolCallsCount,

@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join, normalize, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { FileOpKind, FileOpRecord } from '../shared/types.ts';
 
@@ -75,6 +75,46 @@ function resolveLazyMcpFastTool(
   return { effToolName: toolName, effArgs: args };
 }
 
+function parsePartialApplyStatus(
+  output: string | undefined,
+  candidates: ReadonlyArray<{ token: string; fullPath: string }>,
+): { applied: Set<string>; failed: Set<string> } | null {
+  if (!output || !output.slice(0, 320).includes('Partial edit applied')) return null;
+  const sorted = [...candidates].sort((a, b) => b.token.length - a.token.length);
+  const applied = new Set<string>();
+  const failed = new Set<string>();
+  let section: '' | 'applied' | 'failed' = '';
+  for (const rawLine of output.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^Failed(?:\s*\(|:)/i.test(line)) {
+      section = 'failed';
+      continue;
+    }
+    if (/^Applied(?:\s*\(|:)/i.test(line)) {
+      section = 'applied';
+      continue;
+    }
+    if (/^(?:Verify|Checks|```)/i.test(line)) {
+      section = '';
+      continue;
+    }
+    if (!section || !line.startsWith('- ')) continue;
+    const body = line.slice(2);
+    for (const cand of sorted) {
+      if (
+        body.startsWith(`${cand.token}:`) ||
+        (section === 'failed' && body.startsWith(`${cand.token} hunk #`))
+      ) {
+        if (section === 'failed') failed.add(cand.fullPath);
+        else applied.add(cand.fullPath);
+        break;
+      }
+    }
+  }
+  return applied.size > 0 || failed.size > 0 ? { applied, failed } : null;
+}
+
 export function extractFileOps(input: {
   seq: number;
   turn: number;
@@ -82,19 +122,20 @@ export function extractFileOps(input: {
   time: number;
   toolName: string;
   args: Record<string, unknown>;
+  output?: string;
   err: boolean;
   tokens: number;
   inActiveWindow: boolean;
   uriCache?: Map<string, string | null>;
 }): FileOpRecord[] {
-  const { seq, turn, step, time, err, tokens, inActiveWindow, uriCache } = input;
+  const { seq, turn, step, time, output, err, tokens, inActiveWindow, uriCache } = input;
   const { effToolName: toolName, effArgs: args } = resolveLazyMcpFastTool(input.toolName, input.args);
   const out: FileOpRecord[] = [];
 
   const pushOp = (
     path: string,
     kind: FileOpKind,
-    opts: { added?: number; removed?: number; readRange?: string; detail?: string; tok?: number } = {},
+    opts: { added?: number; removed?: number; readRange?: string; detail?: string; tok?: number; err?: boolean } = {},
   ) => {
     const clean = path.trim();
     if (!clean) return;
@@ -113,7 +154,7 @@ export function extractFileOps(input: {
       removed: opts.removed || 0,
       readRange: opts.readRange,
       detail: opts.detail,
-      err,
+      err: opts.err ?? err,
       tokens: opts.tok ?? tokens,
       inActiveWindow,
     });
@@ -163,21 +204,55 @@ export function extractFileOps(input: {
       create?: string;
       hunks?: Array<{ target?: string; replacement?: string }>;
     }>;
+    const candidates: Array<{ token: string; fullPath: string }> = [];
+    const seenTokens = new Set<string>();
+    const addCandidate = (token: string, fullPath: string) => {
+      const clean = token.trim();
+      if (!clean) return;
+      const key = `${clean}\0${fullPath}`;
+      if (seenTokens.has(key)) return;
+      seenTokens.add(key);
+      candidates.push({ token: clean, fullPath });
+    };
+    const normCwd = cwd && isAbsolute(cwd) ? normalize(cwd) : undefined;
+    for (const e of edits) {
+      if (typeof e?.path !== 'string' || !e.path.trim()) continue;
+      const rawPath = e.path.trim();
+      const fullPath = normalize(resolveMaybeRelative(rawPath, normCwd));
+      addCandidate(rawPath, fullPath);
+      const cleanRel = normalize(rawPath).replace(/^\.\//, '');
+      if (cleanRel) addCandidate(cleanRel, fullPath);
+      addCandidate(fullPath, fullPath);
+      if (normCwd && isAbsolute(fullPath)) {
+        const rel = relative(normCwd, fullPath).replace(/\\/g, '/');
+        addCandidate(rel || basename(fullPath), fullPath);
+      }
+    }
+    const partialStatus = parsePartialApplyStatus(output, candidates);
     const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
     for (const e of edits) {
       if (typeof e?.path !== 'string' || !e.path.trim()) continue;
-      const fullPath = resolveMaybeRelative(e.path, cwd);
+      const fullPath = normalize(resolveMaybeRelative(e.path.trim(), normCwd));
       let added = 0;
       let removed = 0;
       if (typeof e.create === 'string') {
         added += linesOf(e.create);
       } else if (Array.isArray(e.hunks)) {
+        // Tradeoff: estimate line counts from hunk templates without disk reads or multi-hunk
+        // `replaceAll` match reconstruction, keeping file-op parsing pure and low-complexity.
         for (const h of e.hunks) {
           added += linesOf(h?.replacement);
           removed += linesOf(h?.target);
         }
       }
-      pushOp(fullPath, 'write', { added, removed, tok: perTok });
+      const fileErr = partialStatus
+        ? partialStatus.failed.has(fullPath)
+          ? true
+          : partialStatus.applied.has(fullPath)
+            ? false
+            : err
+        : err;
+      pushOp(fullPath, 'write', { added, removed, tok: perTok, err: fileErr });
     }
     return out;
   }

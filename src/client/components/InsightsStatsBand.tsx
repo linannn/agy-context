@@ -8,7 +8,7 @@ import { type TipSpec, useTip } from './Tooltip.tsx';
 
 const RING_SHORT_ZH: Record<BilledCategory, string> = {
   system: '系统底座',
-  checkpoint: '压缩摘要',
+  checkpoint: '压缩与摘要',
   user: '用户消息',
   inject: '系统注入',
   skill: 'Skill',
@@ -146,16 +146,26 @@ export function InsightsStatsBand(props: {
         </div>
 
         {/* Interactive Token Drilldown Drawer */}
-        {tokenDrill ? (
+        {tokenDrill ? (() => {
+          // Tradeoff: tool/skill drilldowns rank single-call result size rather than re-sent cumulative
+          // prompt multiples to keep the ledger compact; show the exact metric in the drawer header.
+          const drillIsToolSize = tokenDrill === 'toolCalls' && (data.toolTokenTally || []).length > 0;
+          const drillIsSkillSize = tokenDrill === 'skill' && (data.skillTokenTally || []).length > 0;
+          const drillHead = drillIsToolSize
+            ? '工具结果 · 单次体积排行'
+            : drillIsSkillSize
+              ? 'Skill 注入 · 单次加载体积排行'
+              : `${ringLabelOf(locale, tokenDrill)} · 细项占比`;
+          return (
           <div className="lc-drill-panel">
             <div className="lc-drill-head">
               <span className="lc-sl-dot" style={{ background: RING_COLOR[tokenDrill] }} />
-              <strong>{ringLabelOf(locale, tokenDrill)} · 细项占比</strong>
+              <strong>{drillHead}</strong>
               <button type="button" className="lc-drill-close" onClick={() => setTokenDrill(null)}>
                 收起 ×
               </button>
             </div>
-            {tokenDrill === 'toolCalls' && (data.toolTokenTally || []).length > 0 ? (
+            {drillIsToolSize ? (
               <div className="lc-drill-list">
                 {data.toolTokenTally.slice(0, 8).map((item) => {
                   const pct = ((item.tokens || 0) / toolTokenTotal) * 100;
@@ -181,7 +191,7 @@ export function InsightsStatsBand(props: {
                   );
                 })}
               </div>
-            ) : tokenDrill === 'skill' && (data.skillTokenTally || []).length > 0 ? (
+            ) : drillIsSkillSize ? (
               <div className="lc-drill-list">
                 {data.skillTokenTally.slice(0, 8).map((item) => {
                   const pct = ((item.tokens || 0) / skillTokenTotal) * 100;
@@ -238,7 +248,8 @@ export function InsightsStatsBand(props: {
               <div className="lc-card-sub">当前时间范围内暂无更细粒度的下钻数据</div>
             )}
           </div>
-        ) : null}
+          );
+        })() : null}
       </Card>
   );
 

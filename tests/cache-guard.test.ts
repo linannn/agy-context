@@ -1356,30 +1356,139 @@ test('Cache Guard fails open when state ticket write fails and preserves long pe
     );
     assert.deepEqual(resFailOpen, {}, 'cold-cache guard must fail open when pendingPass cannot be persisted');
 
-    // #28: Long pending request (>800 chars) keeps its trailing acceptance criteria in handoff
+    // #7 / #28: Long pending request (>8000 chars) + media re-attach hint are preserved in handoff
     const settingsPath = join(root, 'claude-mem-settings.json');
     writeFileSync(settingsPath, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: '127.0.0.1', CLAUDE_MEM_WORKER_PORT: 37777 }));
-    const tailMarker = 'FINAL_ACCEPTANCE_CRITERIA_MUST_SURVIVE';
-    const longPrompt = `${'A'.repeat(1100)}\n验收条件: ${tailMarker}`;
+    const tailMarker = 'FINAL_ACCEPTANCE_CRITERIA_BEYOND_8K';
+    const longPrompt = `${'A'.repeat(8500)}\n验收条件: ${tailMarker}`;
+    const mockMemFetch = (async () =>
+      new Response(
+        JSON.stringify({
+          items: [{ content_session_id: convId, request: 'init task', completed: 'step 1' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch;
     const handoff = await buildAndWriteHandoff({
       handoffsDir: join(root, 'handoffs-ok'),
       conversationId: convId,
       cwd: '/tmp/demo-repo',
       lastUserInput: longPrompt,
+      mediaCount: 2,
       now,
       claudeMemTimeoutMs: 500,
       claudeMemSettingsPath: settingsPath,
-      fetchImpl: (async () =>
-        new Response(
-          JSON.stringify({
-            items: [{ content_session_id: convId, request: 'init task', completed: 'step 1' }],
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        )) as typeof fetch,
+      fetchImpl: mockMemFetch,
     });
     assert.equal(handoff.written, true);
     const md = readFileSync(handoff.filePath, 'utf-8');
-    assert.ok(md.includes(tailMarker), 'handoff must retain trailing acceptance criteria beyond 800 chars');
+    assert.ok(md.includes(tailMarker), 'handoff must retain full unexecuted prompt beyond 8000 chars');
+    assert.ok(md.includes('附带 2 个图片/附件'), 'handoff must remind user to re-attach images/attachments');
+    assert.ok(
+      md.includes('> 注意：原消息附带 2 个图片/附件，复制到新会话时请重新添加。\n\nAAAA'),
+      'attachment blockquote must be separated from pending request by a blank line',
+    );
+
+    // Pure-media prompt with empty text still emits pending request section with attachment notice
+    const mediaOnlyHandoff = await buildAndWriteHandoff({
+      handoffsDir: join(root, 'handoffs-media-only'),
+      conversationId: convId,
+      cwd: '/tmp/demo-repo',
+      lastUserInput: '',
+      mediaCount: 1,
+      now,
+      claudeMemTimeoutMs: 500,
+      claudeMemSettingsPath: settingsPath,
+      fetchImpl: mockMemFetch,
+    });
+    assert.equal(mediaOnlyHandoff.written, true);
+    const mdMediaOnly = readFileSync(mediaOnlyHandoff.filePath, 'utf-8');
+    assert.ok(mdMediaOnly.includes('## 本次待继续的新请求'));
+    assert.ok(mdMediaOnly.includes('附带 1 个图片/附件'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Cache Guard deduplicates >=75% urgent reminders within the same explicit user turn across subagent wakeups', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cg-urgent-dedup-'));
+  try {
+    const convId = '99992222-2222-4222-8222-222222222222';
+    const pluginDataDir = join(root, 'plugin-data');
+    const handoffsDir = join(root, 'handoffs');
+    const now = Date.parse('2026-12-09T12:00:00Z');
+    const warmAt = new Date(now - 60_000).toISOString();
+    const nowIso = new Date(now).toISOString();
+    const depsBase = {
+      pluginDataDir,
+      handoffsDir,
+      configFilePath: join(pluginDataDir, 'cache-guard.json'),
+      configOverrides: { enabled: false, softReminders: true },
+    };
+
+    // Turn 1 starts at 54% (270K / 500K) -> fires warn, records userStep=0
+    const rows: Array<Record<string, unknown>> = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: warmAt, content: '<USER_REQUEST>\ndispatch workers\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 265_000, output_tokens: 150, content: 'started workers' },
+    ];
+    const transcriptPath = makeConversationFixture(root, convId, rows);
+    const rWarn = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'dispatch workers', invocationNum: 0 },
+      { ...depsBase, now },
+    );
+    assert.ok(rWarn.injectSteps?.[0]?.errorMessage?.userMessage?.includes('54%'));
+
+    // Same user turn receives subagent report and first crosses 75% (390K / 500K = 78%) -> fires urgent immediately
+    rows.push(
+      { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: nowIso, content: '[Message] sender=sub1 done' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 385_000, output_tokens: 150, content: 'processed sub1' },
+    );
+    makeConversationFixture(root, convId, rows);
+    const rUrgent1 = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'dispatch workers', invocationNum: 0 },
+      { ...depsBase, now: now + 10_000 },
+    );
+    assert.ok(rUrgent1.injectSteps?.[0]?.errorMessage?.userMessage?.includes('78%'), 'first crossing of 75% in same turn must fire urgent');
+
+    // Two more subagent wakeups in the SAME explicit user turn (79%, 80%) -> must NOT repeat urgent reminder
+    rows.push(
+      { step_index: 4, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: nowIso, content: '[Message] sender=sub2 done' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 390_000, output_tokens: 150, content: 'processed sub2' },
+    );
+    makeConversationFixture(root, convId, rows);
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'dispatch workers', invocationNum: 0 },
+        { ...depsBase, now: now + 20_000 },
+      ),
+      {},
+      'mid-turn subagent wakeup #2 must not repeat urgent reminder',
+    );
+
+    rows.push(
+      { step_index: 6, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: nowIso, content: '[Message] sender=sub3 done' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 395_000, output_tokens: 150, content: 'processed sub3' },
+    );
+    makeConversationFixture(root, convId, rows);
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'dispatch workers', invocationNum: 0 },
+        { ...depsBase, now: now + 30_000 },
+      ),
+      {},
+      'mid-turn subagent wakeup #3 must not repeat urgent reminder',
+    );
+
+    // Explicit user turn 2 at 81% (405K / 500K) -> fires urgent reminder once for the new turn
+    rows.push(
+      { step_index: 8, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nnext task\n</USER_REQUEST>' },
+      { step_index: 9, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 400_000, output_tokens: 150, content: 'working on next' },
+    );
+    makeConversationFixture(root, convId, rows);
+    const rUrgent2 = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next task', invocationNum: 0 },
+      { ...depsBase, now: now + 40_000 },
+    );
+    assert.ok(rUrgent2.injectSteps?.[0]?.errorMessage?.userMessage?.includes('81%'), 'new explicit user turn at >=75% must fire urgent again');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
