@@ -118,7 +118,6 @@ export function OverviewTab(props: {
   const [hoverFree, setHoverFree] = useState(false);
   const [hoverBase, setHoverBase] = useState<'line' | 'stat' | null>(null);
   const [hoverIo, setHoverIo] = useState<string | null>(null);
-  const [hoverSubSplit, setHoverSubSplit] = useState<'main' | 'sub' | null>(null);
   const [subUsageOpen, setSubUsageOpen] = useState(false);
   const [gridOpenConvId, setGridOpenConvId] = useState<string | null>(null);
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
@@ -132,7 +131,6 @@ export function OverviewTab(props: {
     setHoverFree(false);
     setHoverBase(null);
     setHoverIo(null);
-    setHoverSubSplit(null);
     setSubUsageOpen(false);
   }, [snap.conversationId]);
 
@@ -1039,6 +1037,14 @@ export function OverviewTab(props: {
           const combinedSafe = Math.max(1, combined);
           const mainPct = (mainBilled / combinedSafe) * 100;
           const subPct = (subBilled / combinedSafe) * 100;
+          const subSafe = Math.max(1, subBilled);
+          const subPrompt = su.inputTokens + su.cacheReadTokens;
+          const subHitPct = subPrompt > 0 ? (su.cacheReadTokens / subPrompt) * 100 : 0;
+          const subIoParts = [
+            { key: 'input', detail: '子代理新输入（未命中 Cache）', value: su.inputTokens, color: 'var(--color-blue-500)' },
+            { key: 'cache', detail: '子代理 Cache 命中读取', value: su.cacheReadTokens, color: 'var(--color-green-500)' },
+            { key: 'output', detail: '子代理模型生成输出', value: su.outputTokens, color: 'var(--color-amber-500)' },
+          ];
           const maxSub = Math.max(1, su.items[0]?.billedTokens || 1);
           return (
             <div className="ci-subusage">
@@ -1068,57 +1074,55 @@ export function OverviewTab(props: {
               </div>
 
               <div
-                className="ci-io-bar ci-subusage-bar"
-                role="img"
-                aria-label="主会话与子代理 Token 占比条"
-                onMouseLeave={() => setHoverSubSplit(null)}
+                className="ci-subusage-split"
+                title={`子代理合计 ${fmtNum(subBilled)} tok（新输入 ${fmtNum(su.inputTokens)} + Cache ${fmtNum(su.cacheReadTokens)} + 输出 ${fmtNum(su.outputTokens)} · 缓存命中 ${fmtPct(subHitPct)}）`}
               >
-                {mainBilled > 0 ? (
-                  <span
-                    className={hoverSubSplit === 'sub' ? 'dim' : hoverSubSplit === 'main' ? 'on' : ''}
-                    style={{ width: `${Math.max(0.8, mainPct).toFixed(2)}%`, background: 'var(--color-blue-500)' }}
-                    title={`主会话自身: ${fmtNum(mainBilled)} tokens (${fmtPct(mainPct)})`}
-                    onMouseEnter={() => setHoverSubSplit('main')}
-                  />
-                ) : null}
-                <span
-                  className={hoverSubSplit === 'main' ? 'dim' : hoverSubSplit === 'sub' ? 'on' : ''}
-                  style={{ width: `${Math.max(0.8, subPct).toFixed(2)}%`, background: 'var(--color-violet-500)' }}
-                  title={`${su.count} 个子代理: ${fmtNum(subBilled)} tokens (${fmtPct(subPct)}) · 新输入 ${fmtNum(su.inputTokens)} + Cache ${fmtNum(su.cacheReadTokens)} + 输出 ${fmtNum(su.outputTokens)}`}
-                  onMouseEnter={() => setHoverSubSplit('sub')}
-                />
+                <span>
+                  主会话 <b>{fmtCompact(mainBilled)}</b> <em>({fmtPct(mainPct, 0)})</em>
+                </span>
+                <span className="ci-subusage-sep" aria-hidden="true">·</span>
+                <span>
+                  {su.count} 子代理 <b className="sub">{fmtCompact(subBilled)}</b> <em>({fmtPct(subPct, 0)})</em>
+                </span>
               </div>
 
-              <div className="ci-io-legend" onMouseLeave={() => setHoverSubSplit(null)}>
-                <span
-                  className={`ci-io-item ${hoverSubSplit === 'main' ? 'on' : ''} ${hoverSubSplit === 'sub' ? 'dim' : ''}`}
-                  title={`主会话自身: ${fmtNum(mainBilled)} tokens (${fmtPct(mainPct)})`}
-                  onMouseEnter={() => setHoverSubSplit('main')}
-                >
-                  <i style={{ background: 'var(--color-blue-500)' }} />
-                  <span>主会话</span>
-                  <strong>{fmtCompact(mainBilled)}</strong>
-                  <em>{fmtPct(mainPct, 1)}</em>
-                </span>
-                <span
-                  className={`ci-io-item ${hoverSubSplit === 'sub' ? 'on' : ''} ${hoverSubSplit === 'main' ? 'dim' : ''}`}
-                  title={`${su.count} 个子代理合计: ${fmtNum(subBilled)} tokens (${fmtPct(subPct)}) · 新输入 ${fmtNum(su.inputTokens)} + Cache ${fmtNum(su.cacheReadTokens)} + 输出 ${fmtNum(su.outputTokens)}`}
-                  onMouseEnter={() => setHoverSubSplit('sub')}
-                >
-                  <i style={{ background: 'var(--color-violet-500)' }} />
-                  <span>{su.count} 个子代理</span>
-                  <strong>{fmtCompact(subBilled)}</strong>
-                  <em>{fmtPct(subPct, 1)}</em>
-                </span>
+              <div
+                className="ci-io-bar ci-subusage-bar"
+                role="img"
+                aria-label="子代理新输入、Cache 与输出 Token 占比条"
+                onMouseLeave={() => setHoverIo(null)}
+              >
+                {subIoParts
+                  .filter((p) => p.value > 0)
+                  .map((p) => (
+                    <span
+                      key={p.key}
+                      className={hoverIo !== null && hoverIo !== p.key ? 'dim' : hoverIo === p.key ? 'on' : ''}
+                      style={{
+                        width: `${Math.max(0.8, (p.value / subSafe) * 100).toFixed(2)}%`,
+                        background: p.color,
+                      }}
+                      title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / subSafe) * 100)}) · 子代理缓存命中 ${fmtPct(subHitPct)}`}
+                      onMouseEnter={() => setHoverIo(p.key)}
+                    />
+                  ))}
               </div>
 
               {subUsageOpen ? (
                 <div className="ci-subusage-list">
                   {su.items.map((it) => {
-                    const barPct = Math.max(3, (it.billedTokens / maxSub) * 100);
+                    const barPct = Math.max(4, (it.billedTokens / maxSub) * 100);
+                    const itSafe = Math.max(1, it.billedTokens);
+                    const itPrompt = it.inputTokens + it.cacheReadTokens;
+                    const itHitPct = itPrompt > 0 ? (it.cacheReadTokens / itPrompt) * 100 : 0;
+                    const itParts = [
+                      { key: 'input', label: '新输入', value: it.inputTokens, color: 'var(--color-blue-500)' },
+                      { key: 'cache', label: 'Cache', value: it.cacheReadTokens, color: 'var(--color-green-500)' },
+                      { key: 'output', label: '输出', value: it.outputTokens, color: 'var(--color-amber-500)' },
+                    ];
                     const itemTip =
                       `${it.label}${it.shortModel ? ` · ${it.shortModel}` : ''}: ${fmtNum(it.billedTokens)} tokens` +
-                      `（新输入 ${fmtNum(it.inputTokens)} + Cache ${fmtNum(it.cacheReadTokens)} + 输出 ${fmtNum(it.outputTokens)}）` +
+                      `（新输入 ${fmtNum(it.inputTokens)} + Cache ${fmtNum(it.cacheReadTokens)} + 输出 ${fmtNum(it.outputTokens)} · 命中 ${fmtPct(itHitPct)}）` +
                       (it.deleted ? ' · 历史账本（transcript 已删）' : ' · 点击检视该子代理');
                     const content = (
                       <>
@@ -1129,7 +1133,20 @@ export function OverviewTab(props: {
                           <span className="ci-subusage-val">{fmtCompact(it.billedTokens)}</span>
                         </span>
                         <span className="ci-subusage-meter">
-                          <span style={{ width: `${barPct.toFixed(1)}%` }} />
+                          <span className="ci-subusage-meter-fill" style={{ width: `${barPct.toFixed(1)}%` }}>
+                            {itParts
+                              .filter((p) => p.value > 0)
+                              .map((p) => (
+                                <span
+                                  key={p.key}
+                                  style={{
+                                    width: `${Math.max(1, (p.value / itSafe) * 100).toFixed(2)}%`,
+                                    background: p.color,
+                                  }}
+                                  title={`${it.label} · ${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / itSafe) * 100)})`}
+                                />
+                              ))}
+                          </span>
                         </span>
                       </>
                     );

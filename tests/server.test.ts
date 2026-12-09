@@ -406,6 +406,21 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
     assert.equal(fleet.source, 'swarm');
     assert.equal(fleet.swarmTitle, 'Test Swarm');
     assert.equal(fleet.agents.length, 2);
+    for (const ag of fleet.agents) {
+      assert.equal(
+        ag.inputTokens + ag.cacheReadTokens + ag.outputTokens,
+        ag.totalBilledTokens,
+        'FleetAgent IO breakdown must strictly conserve totalBilledTokens',
+      );
+    }
+    const rootAg = fleet.agents.find((a) => a.id === c1);
+    const subAg = fleet.agents.find((a) => a.id === c2);
+    assert.equal(rootAg?.inputTokens, 31_000);
+    assert.equal(rootAg?.cacheReadTokens, 10_000);
+    assert.equal(rootAg?.outputTokens, 300);
+    assert.equal(subAg?.inputTokens, 8_000);
+    assert.equal(subAg?.cacheReadTokens, 0);
+    assert.equal(subAg?.outputTokens, 120);
     assert.ok(fleet.events.some((e) => e.kind === 'board'));
     assert.ok(fleet.events.some((e) => e.kind === 'delegation'));
     const delTask = fleet.tasks.find((t) => t.kind === 'subagent');

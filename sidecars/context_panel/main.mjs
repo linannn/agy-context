@@ -4008,6 +4008,8 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       contextWindow,
       occupancyPct,
       totalBilledTokens: snap?.summary.totalBilledTokens || 0,
+      inputTokens: snap?.summary.sessionInputTokens || 0,
+      cacheReadTokens: snap?.summary.sessionCacheReadTokens || 0,
       outputTokens: snap?.summary.totalOutputTokens || 0,
       turns: snap?.counts.turns || 0,
       steps: snap?.counts.steps || 0,

@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { FleetAgent, FleetSnapshot } from '../../shared/types.ts';
-import { fmtCompact, fmtNum, fmtTime } from '../../shared/format.ts';
+import { fmtCompact, fmtNum, fmtPct, fmtTime } from '../../shared/format.ts';
 import { makeT, type Locale } from '../i18n.ts';
 import {
   activityTsOf,
@@ -72,21 +72,58 @@ export function FleetView(props: {
     return agents[0] || null;
   }, [selectedAgentId, agentById, fleet?.currentId, agents]);
 
-  const { totalFleetBilled, rootFleetBilled, subFleetBilled, subFleetCount } = useMemo(() => {
+  const {
+    totalFleetBilled,
+    rootFleetBilled,
+    subFleetBilled,
+    subFleetCount,
+    totalFleetInput,
+    totalFleetCache,
+    totalFleetOutput,
+    subFleetInput,
+    subFleetCache,
+    subFleetOutput,
+  } = useMemo(() => {
     let total = 0;
     let root = 0;
     let sub = 0;
     let subCnt = 0;
+    let totIn = 0;
+    let totCa = 0;
+    let totOut = 0;
+    let subIn = 0;
+    let subCa = 0;
+    let subOut = 0;
     for (const a of agents) {
       const tok = a.totalBilledTokens || 0;
+      const inp = a.inputTokens || 0;
+      const cac = a.cacheReadTokens || 0;
+      const out = a.outputTokens || 0;
       total += tok;
+      totIn += inp;
+      totCa += cac;
+      totOut += out;
       if (a.isRoot) root += tok;
       else {
         sub += tok;
+        subIn += inp;
+        subCa += cac;
+        subOut += out;
         subCnt += 1;
       }
     }
-    return { totalFleetBilled: total, rootFleetBilled: root, subFleetBilled: sub, subFleetCount: subCnt };
+    return {
+      totalFleetBilled: total,
+      rootFleetBilled: root,
+      subFleetBilled: sub,
+      subFleetCount: subCnt,
+      totalFleetInput: totIn,
+      totalFleetCache: totCa,
+      totalFleetOutput: totOut,
+      subFleetInput: subIn,
+      subFleetCache: subCa,
+      subFleetOutput: subOut,
+    };
   }, [agents]);
 
   // Keep root, running, self, selected node, and at most the 2 most recent non-running subagents by default
@@ -304,11 +341,20 @@ export function FleetView(props: {
           </div>
           <div
             className="lc-pulse-stat lc-pulse-stat-msg"
-            title={
-              subFleetCount > 0
-                ? `全队总消耗 ${fmtNum(totalFleetBilled)} tok（主会话 ${fmtNum(rootFleetBilled)} + ${subFleetCount} 个子代理 ${fmtNum(subFleetBilled)}）`
-                : `累计消耗 ${fmtNum(totalFleetBilled)} tok`
-            }
+            title={(() => {
+              const allPrompt = totalFleetInput + totalFleetCache;
+              const allHit = allPrompt > 0 ? fmtPct((totalFleetCache / allPrompt) * 100) : '0%';
+              if (subFleetCount <= 0) {
+                return `累计消耗 ${fmtNum(totalFleetBilled)} tok（新输入 ${fmtNum(totalFleetInput)} + Cache ${fmtNum(totalFleetCache)} + 输出 ${fmtNum(totalFleetOutput)} · 命中 ${allHit}）`;
+              }
+              const subPrompt = subFleetInput + subFleetCache;
+              const subHit = subPrompt > 0 ? fmtPct((subFleetCache / subPrompt) * 100) : '0%';
+              return (
+                `全队总消耗 ${fmtNum(totalFleetBilled)} tok（主会话 ${fmtNum(rootFleetBilled)} + ${subFleetCount} 个子代理 ${fmtNum(subFleetBilled)}）\n` +
+                `全队：新输入 ${fmtNum(totalFleetInput)} + Cache ${fmtNum(totalFleetCache)} + 输出 ${fmtNum(totalFleetOutput)}（命中 ${allHit}）\n` +
+                `子代理：新输入 ${fmtNum(subFleetInput)} + Cache ${fmtNum(subFleetCache)} + 输出 ${fmtNum(subFleetOutput)}（命中 ${subHit}）`
+              );
+            })()}
           >
             <span>总消耗</span>
             <b>{fmtCompact(totalFleetBilled)}</b>

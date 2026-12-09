@@ -717,8 +717,8 @@ export function InsightsView(props: {
                             >
                               <i className="lc-ov-sub-dot" aria-hidden="true" />
                               <span>
-                                含 {s.subagentCount} 子代理 <b>{fmtCompact(s.subagentBilledTokens || 0)}</b> · 主会话{' '}
-                                {fmtCompact(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))}
+                                主会话 {fmtCompact(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))} ·{' '}
+                                {s.subagentCount} 子代理 <b>{fmtCompact(s.subagentBilledTokens || 0)}</b>
                               </span>
                             </div>
                           ) : null}

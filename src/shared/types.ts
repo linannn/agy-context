@@ -515,6 +515,8 @@ export interface FleetAgent {
   contextWindow: number;
   occupancyPct: number;
   totalBilledTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
   outputTokens: number;
   turns: number;
   steps: number;

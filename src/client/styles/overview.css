@@ -462,6 +462,19 @@
 .ci-subusage-btn.accent:hover {
   background: color-mix(in srgb, var(--color-violet-500) 12%, transparent);
 }
+.ci-subusage-split {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ci-subusage-split b { color: var(--ci-fg); font-weight: 600; }
+.ci-subusage-split b.sub { color: var(--color-violet-500); }
+.ci-subusage-split em { font-style: normal; font-size: 10px; opacity: 0.82; }
+.ci-subusage-sep { opacity: 0.5; }
 .ci-subusage-bar { height: 7px; }
 .ci-subusage-list {
   display: flex;
@@ -528,16 +541,20 @@
 .ci-subusage-meter {
   display: block;
   width: 100%;
-  height: 3px;
+  height: 4px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--color-violet-500) 14%, transparent);
+  background: var(--ci-fill);
   overflow: hidden;
 }
-.ci-subusage-meter > span {
-  display: block;
+.ci-subusage-meter-fill {
+  display: flex;
   height: 100%;
   border-radius: 999px;
-  background: var(--color-violet-500);
+  overflow: hidden;
+}
+.ci-subusage-meter-fill > span {
+  display: block;
+  height: 100%;
 }
 
 /* 4-Tile KPI Grid */

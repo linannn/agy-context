@@ -2,7 +2,7 @@ import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useRef } from 'react';
 import type { FleetAgent } from '../../shared/types.ts';
 import { CATS, pressureColorOf } from '../../shared/categories.ts';
-import { fmtCompact, fmtDuration, fmtPct, fmtRelativeTime, fmtTime, initialsOf } from '../../shared/format.ts';
+import { fmtCompact, fmtDuration, fmtNum, fmtPct, fmtRelativeTime, fmtTime, initialsOf } from '../../shared/format.ts';
 import { currentHostConversationId, openHostConversation } from '../api.ts';
 import { makeT, type Locale } from '../i18n.ts';
 import { Card, IconNetwork } from './Primitives.tsx';
@@ -457,14 +457,57 @@ export function FleetNetworkGraph(props: {
               </span>
               <strong title={activeAgent.name}>{activeAgent.name}</strong>
             </div>
-            <div className="lc-agent-actions-sub">
-              {activeAgent.shortModel || '未知模型'} · 累计消耗 {fmtCompact(activeAgent.totalBilledTokens)} ·{' '}
-              {activeAgent.steps} 步
-              {activeAgent.activeMs > 0 ? ` · ${fmtDuration(activeAgent.activeMs)}` : ''}
-              {activityTsOf(activeAgent) > 0
-                ? ` · 活跃于 ${fmtRelativeTime(activityTsOf(activeAgent), locale)}`
-                : ''}
-            </div>
+            {(() => {
+              const billed = activeAgent.totalBilledTokens || 0;
+              const inp = activeAgent.inputTokens || 0;
+              const cac = activeAgent.cacheReadTokens || 0;
+              const out = activeAgent.outputTokens || 0;
+              const promptSum = inp + cac;
+              const hitPct = promptSum > 0 ? (cac / promptSum) * 100 : 0;
+              const safe = Math.max(1, billed);
+              const ioTip =
+                billed > 0
+                  ? `累计消耗 ${fmtNum(billed)} tok（新输入 ${fmtNum(inp)} + Cache ${fmtNum(cac)} + 输出 ${fmtNum(out)} · 缓存命中 ${fmtPct(hitPct)}）`
+                  : undefined;
+              const parts = [
+                { key: 'input', label: '新输入（未命中 Cache）', value: inp, color: 'var(--color-blue-500)' },
+                { key: 'cache', label: 'Cache 命中读取', value: cac, color: 'var(--color-green-500)' },
+                { key: 'output', label: '模型生成输出', value: out, color: 'var(--color-amber-500)' },
+              ];
+              return (
+                <>
+                  <div className="lc-agent-actions-sub" title={ioTip}>
+                    {activeAgent.shortModel || '未知模型'} · 累计消耗 {fmtCompact(billed)} ·{' '}
+                    {activeAgent.steps} 步
+                    {activeAgent.activeMs > 0 ? ` · ${fmtDuration(activeAgent.activeMs)}` : ''}
+                    {activityTsOf(activeAgent) > 0
+                      ? ` · 活跃于 ${fmtRelativeTime(activityTsOf(activeAgent), locale)}`
+                      : ''}
+                  </div>
+                  {billed > 0 ? (
+                    <div
+                      className="lc-agent-io-bar"
+                      role="img"
+                      aria-label="新输入、Cache 与输出 Token 占比条"
+                      title={ioTip}
+                    >
+                      {parts
+                        .filter((p) => p.value > 0)
+                        .map((p) => (
+                          <span
+                            key={p.key}
+                            style={{
+                              width: `${Math.max(1, (p.value / safe) * 100).toFixed(2)}%`,
+                              background: p.color,
+                            }}
+                            title={`${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / safe) * 100)}) · 缓存命中 ${fmtPct(hitPct)}`}
+                          />
+                        ))}
+                    </div>
+                  ) : null}
+                </>
+              );
+            })()}
           </div>
           <div className="lc-agent-actions-btns">
             {activeAgent.hasTranscript ? (

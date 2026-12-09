@@ -301,7 +301,21 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+}
+.lc-agent-io-bar {
+  display: flex;
+  width: 100%;
+  max-width: 240px;
+  height: 4px;
+  margin-top: 2px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--color-neutral-500) 18%, transparent);
+}
+.lc-agent-io-bar > span {
+  display: block;
+  height: 100%;
 }
 .lc-agent-actions-title {
   display: flex;
