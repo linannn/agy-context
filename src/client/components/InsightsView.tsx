@@ -274,14 +274,30 @@ export function InsightsView(props: {
               {k.deletedSessions > 0 ? ` · 已删 ${fmtCompact(k.deletedSessions)}` : ''}
             </span>
           </div>
-          <div
-            className="lc-ov-kpi"
-            title={`总消耗 ${fmtNum(k.billedTokens)} tok（新输入 ${fmtNum(k.inputTokens)} + Cache ${fmtNum(k.cacheReadTokens)} + 输出 ${fmtNum(k.outputTokens)}）· ${fmtNum(k.totalTurns)} 轮对话`}
-          >
-            <span className="lc-ov-kpi-label">{t('insights.billed')}</span>
-            <span className="lc-ov-kpi-val">{fmtCompact(k.billedTokens)}</span>
-            <span className="lc-ov-kpi-sub">{fmtCompact(k.totalTurns)} 轮对话</span>
-          </div>
+          {(() => {
+            const subBilled = k.subagentBilledTokens || 0;
+            const delBilled = k.deletedBilledTokens || 0;
+            const unattrBilled = k.unattributedSubagentBilledTokens || 0;
+            const hiddenParts = [
+              delBilled > 0 ? `已删会话 ${fmtCompact(delBilled)}` : '',
+              unattrBilled > 0 ? `未归属子代理 ${fmtCompact(unattrBilled)}` : '',
+            ].filter(Boolean);
+            const billedTitle =
+              `总消耗 ${fmtNum(k.billedTokens)} tok（新输入 ${fmtNum(k.inputTokens)} + Cache ${fmtNum(k.cacheReadTokens)} + 输出 ${fmtNum(k.outputTokens)}）· ${fmtNum(k.totalTurns)} 轮对话` +
+              (subBilled > 0 ? ` · 含子代理 ${fmtCompact(subBilled)}` : '') +
+              (hiddenParts.length > 0 ? ` · 未列于下方：${hiddenParts.join(' + ')}` : '');
+            return (
+              <div className="lc-ov-kpi" title={billedTitle}>
+                <span className="lc-ov-kpi-label">{t('insights.billed')}</span>
+                <span className="lc-ov-kpi-val">{fmtCompact(k.billedTokens)}</span>
+                <span className="lc-ov-kpi-sub">
+                  {subBilled > 0
+                    ? `${fmtCompact(k.totalTurns)} 轮 · 子代理 ${fmtCompact(subBilled)}`
+                    : `${fmtCompact(k.totalTurns)} 轮对话`}
+                </span>
+              </div>
+            );
+          })()}
           <div className="lc-ov-kpi" title={`累计命中率 · 共 ${fmtNum(k.llmCalls)} 次请求`}>
             <span className="lc-ov-kpi-label">{t('insights.cacheHit')}</span>
             <span
@@ -448,11 +464,21 @@ export function InsightsView(props: {
                 type="button"
                 className="ci-fold-head ci-fold-head-inline"
                 aria-expanded={true}
-                title={
-                  k.deletedSessions > 0
-                    ? `仅列出现存主会话（已隐藏子代理，另有 ${k.deletedSessions} 个已删会话计入上方汇总统计）`
-                    : '仅列出现存主会话（子代理消耗已计入上方汇总）'
-                }
+                title={(() => {
+                  const delBilled = k.deletedBilledTokens || 0;
+                  const unattrBilled = k.unattributedSubagentBilledTokens || 0;
+                  const notes = [
+                    k.deletedSessions > 0
+                      ? `${k.deletedSessions} 个已删会话${delBilled > 0 ? `（${fmtCompact(delBilled)}）` : ''}`
+                      : delBilled > 0
+                        ? `已删会话 ${fmtCompact(delBilled)}`
+                        : '',
+                    unattrBilled > 0 ? `未归属子代理 ${fmtCompact(unattrBilled)}` : '',
+                  ].filter(Boolean);
+                  return notes.length > 0
+                    ? `仅列出现存主会话（子代理消耗已归并入所属主会话；另有 ${notes.join(' + ')} 计入上方汇总）`
+                    : '仅列出现存主会话（子代理消耗已归并入所属主会话）';
+                })()}
                 onClick={() => setSessionsOpen(false)}
               >
                 <span className="ci-chevron open">▸</span>
@@ -675,11 +701,27 @@ export function InsightsView(props: {
                             {fmtCompact(s.turns)} 轮 · 缓存命中 {fmtPct(s.cacheHitRate * 100)}
                           </div>
                           <div
-                            title={`新输入 ${fmtNum(s.inputTokens)} + 缓存读取 ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`}
+                            title={
+                              s.subagentCount && s.subagentCount > 0
+                                ? `总消耗 ${fmtNum(s.billedTokens)} tok（主会话 ${fmtNum(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))} + ${s.subagentCount} 个子代理 ${fmtNum(s.subagentBilledTokens || 0)}）· 新输入 ${fmtNum(s.inputTokens)} + 缓存读取 ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`
+                                : `新输入 ${fmtNum(s.inputTokens)} + 缓存读取 ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`
+                            }
                           >
                             消耗 <b style={{ color: 'var(--lc-fg)' }}>{fmtCompact(s.billedTokens)}</b>（输入{' '}
                             {fmtCompact(s.inputTokens + s.cacheReadTokens)} · 输出 {fmtCompact(s.outputTokens)}）
                           </div>
+                          {s.subagentCount && s.subagentCount > 0 ? (
+                            <div
+                              className="lc-ov-session-subagents"
+                              title={`主会话自身 ${fmtNum(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))} tok + ${s.subagentCount} 个子代理 ${fmtNum(s.subagentBilledTokens || 0)} tok`}
+                            >
+                              <i className="lc-ov-sub-dot" aria-hidden="true" />
+                              <span>
+                                含 {s.subagentCount} 子代理 <b>{fmtCompact(s.subagentBilledTokens || 0)}</b> · 主会话{' '}
+                                {fmtCompact(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))}
+                              </span>
+                            </div>
+                          ) : null}
                           <div className="lc-ov-session-actions">
                             <button
                               type="button"

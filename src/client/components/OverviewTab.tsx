@@ -94,6 +94,7 @@ export function OverviewTab(props: {
   onJumpCategory: (cat: OverviewBucketKey, scope?: 'active' | 'all') => void;
   onJumpRule: (rulePath: string) => void;
   onOpenFleet: () => void;
+  onInspectSession?: (convId: string) => void;
   onOpenCacheGuard: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -107,6 +108,7 @@ export function OverviewTab(props: {
     onJumpCategory,
     onJumpRule,
     onOpenFleet,
+    onInspectSession,
     onOpenCacheGuard,
     onToast,
   } = props;
@@ -116,6 +118,8 @@ export function OverviewTab(props: {
   const [hoverFree, setHoverFree] = useState(false);
   const [hoverBase, setHoverBase] = useState<'line' | 'stat' | null>(null);
   const [hoverIo, setHoverIo] = useState<string | null>(null);
+  const [hoverSubSplit, setHoverSubSplit] = useState<'main' | 'sub' | null>(null);
+  const [subUsageOpen, setSubUsageOpen] = useState(false);
   const [gridOpenConvId, setGridOpenConvId] = useState<string | null>(null);
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
   const [modelsOpen, setModelsOpen] = useState(true);
@@ -128,6 +132,8 @@ export function OverviewTab(props: {
     setHoverFree(false);
     setHoverBase(null);
     setHoverIo(null);
+    setHoverSubSplit(null);
+    setSubUsageOpen(false);
   }, [snap.conversationId]);
 
   const switchBreakdownScope = (next: 'active' | 'cumulative') => {
@@ -1024,6 +1030,130 @@ export function OverviewTab(props: {
             );
           })}
         </div>
+
+        {!s.parentConversationId && s.subagentUsage && s.subagentUsage.count > 0 && s.subagentUsage.billedTokens > 0 ? (() => {
+          const su = s.subagentUsage;
+          const mainBilled = s.totalBilledTokens || 0;
+          const subBilled = su.billedTokens;
+          const combined = mainBilled + subBilled;
+          const combinedSafe = Math.max(1, combined);
+          const mainPct = (mainBilled / combinedSafe) * 100;
+          const subPct = (subBilled / combinedSafe) * 100;
+          const maxSub = Math.max(1, su.items[0]?.billedTokens || 1);
+          return (
+            <div className="ci-subusage">
+              <div className="ci-subusage-head">
+                <div
+                  className="ci-subusage-title"
+                  title={`主会话 ${fmtNum(mainBilled)} + ${su.count} 个子代理 ${fmtNum(subBilled)} = 合计 ${fmtNum(combined)} tokens`}
+                >
+                  <span>含子代理合计</span>
+                  <strong>{fmtCompact(combined)}</strong>
+                </div>
+                <div className="ci-subusage-actions">
+                  <button
+                    type="button"
+                    className="ci-subusage-btn"
+                    aria-expanded={subUsageOpen}
+                    onClick={() => setSubUsageOpen((v) => !v)}
+                  >
+                    明细 {subUsageOpen ? '▴' : '▾'}
+                  </button>
+                  {s.hasFleet ? (
+                    <button type="button" className="ci-subusage-btn accent" onClick={onOpenFleet}>
+                      多代理 →
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div
+                className="ci-io-bar ci-subusage-bar"
+                role="img"
+                aria-label="主会话与子代理 Token 占比条"
+                onMouseLeave={() => setHoverSubSplit(null)}
+              >
+                {mainBilled > 0 ? (
+                  <span
+                    className={hoverSubSplit === 'sub' ? 'dim' : hoverSubSplit === 'main' ? 'on' : ''}
+                    style={{ width: `${Math.max(0.8, mainPct).toFixed(2)}%`, background: 'var(--color-blue-500)' }}
+                    title={`主会话自身: ${fmtNum(mainBilled)} tokens (${fmtPct(mainPct)})`}
+                    onMouseEnter={() => setHoverSubSplit('main')}
+                  />
+                ) : null}
+                <span
+                  className={hoverSubSplit === 'main' ? 'dim' : hoverSubSplit === 'sub' ? 'on' : ''}
+                  style={{ width: `${Math.max(0.8, subPct).toFixed(2)}%`, background: 'var(--color-violet-500)' }}
+                  title={`${su.count} 个子代理: ${fmtNum(subBilled)} tokens (${fmtPct(subPct)}) · 新输入 ${fmtNum(su.inputTokens)} + Cache ${fmtNum(su.cacheReadTokens)} + 输出 ${fmtNum(su.outputTokens)}`}
+                  onMouseEnter={() => setHoverSubSplit('sub')}
+                />
+              </div>
+
+              <div className="ci-io-legend" onMouseLeave={() => setHoverSubSplit(null)}>
+                <span
+                  className={`ci-io-item ${hoverSubSplit === 'main' ? 'on' : ''} ${hoverSubSplit === 'sub' ? 'dim' : ''}`}
+                  title={`主会话自身: ${fmtNum(mainBilled)} tokens (${fmtPct(mainPct)})`}
+                  onMouseEnter={() => setHoverSubSplit('main')}
+                >
+                  <i style={{ background: 'var(--color-blue-500)' }} />
+                  <span>主会话</span>
+                  <strong>{fmtCompact(mainBilled)}</strong>
+                  <em>{fmtPct(mainPct, 1)}</em>
+                </span>
+                <span
+                  className={`ci-io-item ${hoverSubSplit === 'sub' ? 'on' : ''} ${hoverSubSplit === 'main' ? 'dim' : ''}`}
+                  title={`${su.count} 个子代理合计: ${fmtNum(subBilled)} tokens (${fmtPct(subPct)}) · 新输入 ${fmtNum(su.inputTokens)} + Cache ${fmtNum(su.cacheReadTokens)} + 输出 ${fmtNum(su.outputTokens)}`}
+                  onMouseEnter={() => setHoverSubSplit('sub')}
+                >
+                  <i style={{ background: 'var(--color-violet-500)' }} />
+                  <span>{su.count} 个子代理</span>
+                  <strong>{fmtCompact(subBilled)}</strong>
+                  <em>{fmtPct(subPct, 1)}</em>
+                </span>
+              </div>
+
+              {subUsageOpen ? (
+                <div className="ci-subusage-list">
+                  {su.items.map((it) => {
+                    const barPct = Math.max(3, (it.billedTokens / maxSub) * 100);
+                    const itemTip =
+                      `${it.label}${it.shortModel ? ` · ${it.shortModel}` : ''}: ${fmtNum(it.billedTokens)} tokens` +
+                      `（新输入 ${fmtNum(it.inputTokens)} + Cache ${fmtNum(it.cacheReadTokens)} + 输出 ${fmtNum(it.outputTokens)}）` +
+                      (it.deleted ? ' · 历史账本（transcript 已删）' : ' · 点击检视该子代理');
+                    const content = (
+                      <>
+                        <span className="ci-subusage-row-top">
+                          <span className="ci-subusage-name">{it.label}</span>
+                          {it.shortModel ? <span className="ci-subusage-model">{it.shortModel}</span> : null}
+                          {it.deleted ? <span className="ci-subusage-tag">已删</span> : null}
+                          <span className="ci-subusage-val">{fmtCompact(it.billedTokens)}</span>
+                        </span>
+                        <span className="ci-subusage-meter">
+                          <span style={{ width: `${barPct.toFixed(1)}%` }} />
+                        </span>
+                      </>
+                    );
+                    return !it.deleted && onInspectSession ? (
+                      <button
+                        key={it.id}
+                        type="button"
+                        className="ci-subusage-row clickable"
+                        title={itemTip}
+                        onClick={() => onInspectSession(it.id)}
+                      >
+                        {content}
+                      </button>
+                    ) : (
+                      <div key={it.id} className="ci-subusage-row" title={itemTip}>
+                        {content}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          );
+        })() : null}
       </section>
 
       {/* 5. Multi-Model Orchestrator Comparison (collapsible) */}

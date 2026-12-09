@@ -404,6 +404,142 @@
 .ci-io-item strong { color: var(--ci-fg); font-weight: 600; }
 .ci-io-item em { font-style: normal; color: var(--ci-fg-muted); font-size: 10px; }
 
+/* Overview Subagent Cumulative Rollup (embedded inside cumulative billing card) */
+.ci-subusage {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--ci-border);
+}
+.ci-subusage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ci-subusage-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+.ci-subusage-title strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ci-fg);
+}
+.ci-subusage-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.ci-subusage-btn {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--ci-border);
+  background: transparent;
+  color: var(--ci-fg-muted);
+  font-size: 10.5px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+.ci-subusage-btn:hover {
+  border-color: var(--lc-border-4);
+  color: var(--ci-fg);
+  background: var(--ci-hover);
+}
+.ci-subusage-btn.accent {
+  border-color: color-mix(in srgb, var(--color-violet-500) 35%, transparent);
+  color: var(--color-violet-500);
+}
+.ci-subusage-btn.accent:hover {
+  background: color-mix(in srgb, var(--color-violet-500) 12%, transparent);
+}
+.ci-subusage-bar { height: 7px; }
+.ci-subusage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+.ci-subusage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 5px 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--ci-fill) 65%, transparent);
+  text-align: left;
+  font: inherit;
+  color: inherit;
+}
+.ci-subusage-row.clickable {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.ci-subusage-row.clickable:hover {
+  border-color: color-mix(in srgb, var(--color-violet-500) 35%, transparent);
+  background: color-mix(in srgb, var(--color-violet-500) 8%, var(--ci-fill));
+}
+.ci-subusage-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.ci-subusage-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--ci-fg);
+}
+.ci-subusage-model {
+  flex: none;
+  font-size: 10px;
+  color: var(--ci-fg-muted);
+}
+.ci-subusage-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  background: var(--ci-fill);
+  color: var(--ci-fg-muted);
+}
+.ci-subusage-val {
+  flex: none;
+  font-weight: 600;
+  color: var(--color-violet-500);
+}
+.ci-subusage-meter {
+  display: block;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-violet-500) 14%, transparent);
+  overflow: hidden;
+}
+.ci-subusage-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-violet-500);
+}
+
 /* 4-Tile KPI Grid */
 .ci-kpi-grid {
   display: grid;

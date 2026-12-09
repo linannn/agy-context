@@ -1233,6 +1233,7 @@ export function App() {
               onJumpCategory={handleJumpCategory}
               onJumpRule={handleJumpRule}
               onOpenFleet={() => switchTab('fleet')}
+              onInspectSession={(id) => handleInspectSession(id, returnFromTab || undefined)}
               onOpenCacheGuard={handleOpenCacheGuard}
               onToast={showToast}
             />

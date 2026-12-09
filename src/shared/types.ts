@@ -399,6 +399,27 @@ export interface SessionSummary {
   parentTitle?: string;
   hasFleet: boolean;
   subagentCount: number;
+  subagentUsage?: SubagentUsageSummary;
+}
+
+export interface SubagentUsageItem {
+  id: string;
+  label: string;
+  shortModel: string;
+  billedTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  deleted?: boolean;
+}
+
+export interface SubagentUsageSummary {
+  count: number;
+  billedTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  items: SubagentUsageItem[];
 }
 
 export interface SessionSnapshot {
@@ -585,6 +606,9 @@ export interface InsightsSessionCard {
   turns: number;
   steps: number;
   billedTokens: number;
+  ownBilledTokens?: number;
+  subagentCount?: number;
+  subagentBilledTokens?: number;
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
@@ -648,6 +672,9 @@ export interface InsightsSnapshot {
     archivedSessions: number;
     deletedSessions: number;
     billedTokens: number;
+    subagentBilledTokens?: number;
+    deletedBilledTokens?: number;
+    unattributedSubagentBilledTokens?: number;
     inputTokens: number;
     cacheReadTokens: number;
     outputTokens: number;

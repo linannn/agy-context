@@ -22,7 +22,14 @@ import {
   readStepDetail,
   resolveProjectDisplay,
 } from '../src/server/transcript.ts';
-import { extractUserPreview, normalizeArgs, peekConversationIsSubagent, unquote } from '../src/server/transcriptIO.ts';
+import {
+  extractSubagentDispatchSender,
+  extractUserPreview,
+  normalizeArgs,
+  peekConversationIsSubagent,
+  peekConversationSubagentInfo,
+  unquote,
+} from '../src/server/transcriptIO.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
@@ -51,6 +58,8 @@ import {
   buildInsightsSnapshot,
   flushInsightsDiskCacheForTests,
   resetInsightsStateForTests,
+  resolveParentIdFromLedger,
+  summarizeSessionSubagentUsage,
   syncSessionIntoInsights,
   triggerInsightsBackfill,
 } from '../src/server/insights.ts';
@@ -411,7 +420,12 @@ test('Fleet and Insights work against synthetic brain + swarm directory', async 
     assert.equal(repEvs[0]?.text, 'Verified edge case Y: all checks pass.');
 
     const insights = buildInsightsSnapshot([root], { preset: '7d', currentConvId: c1 });
-    assert.equal(insights.kpis.sessions, 2);
+    assert.equal(insights.kpis.sessions, 1, 'swarm/subagent child c2 must roll up into parent c1');
+    assert.equal(insights.sessions.length, 1);
+    assert.equal(insights.sessions[0].id, c1);
+    assert.equal(insights.sessions[0].subagentCount, 1);
+    assert.equal(insights.sessions[0].subagentBilledTokens, 8120);
+    assert.equal(insights.sessions[0].billedTokens, insights.kpis.billedTokens);
     assert.equal(insights.daily7.length, 7);
     assert.equal(insights.trend.length, 7);
     assert.equal(insights.trendUnit, 'day');
@@ -1023,12 +1037,12 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v9 disk cache entries (null hourly, invalid calendar date 2025-99-99, negative deletedAt, __proto__)
+    // Seed malformed v10 disk cache entries (null hourly, invalid date, negative deletedAt, invalid parentId/childIds, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v9.json'),
+      join(cacheDir, 'insights-cache.v10.json'),
       JSON.stringify({
-        version: 9,
+        version: 10,
         sessions: {
           bad: { id: 'bad', mtime: 1 },
           badDeletedAt: {
@@ -1088,6 +1102,66 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             breakdown: emptyBreakdown(),
             billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
             lastUser: '', firstSnippet: 'x', isSubagent: 'yes',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          'aaaa0000-0000-4000-8000-000000000001': {
+            id: 'aaaa0000-0000-4000-8000-000000000001', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', parentId: 'aaaa0000-0000-4000-8000-000000000001',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          'aaaa0000-0000-4000-8000-000000000002': {
+            id: 'aaaa0000-0000-4000-8000-000000000002', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', childIds: ['__proto__'],
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          'aaaa0000-0000-4000-8000-000000000003': {
+            id: 'aaaa0000-0000-4000-8000-000000000003', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', parentId: 'not-a-valid-id',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          'aaaa0000-0000-4000-8000-000000000004': {
+            id: 'aaaa0000-0000-4000-8000-000000000004', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', childIds: 'not-an-array',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          'aaaa0000-0000-4000-8000-000000000005': {
+            id: 'aaaa0000-0000-4000-8000-000000000005', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x', childIds: ['aaaa0000-0000-4000-8000-000000000005'],
             daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           __proto__: { hacked: true },
@@ -2193,10 +2267,10 @@ test('Insights v6 preserves core stats for deleted sessions while excluding them
       assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
     }
 
-    // Verify persisted v9 cache marks c1 deleted and redacts prompt text
+    // Verify persisted v10 cache marks c1 deleted and redacts prompt text
     await flushInsightsDiskCacheForTests();
-    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v9.json'), 'utf-8'));
-    assert.equal(rawCache.version, 9);
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v10.json'), 'utf-8'));
+    assert.equal(rawCache.version, 10);
     assert.ok(rawCache.sessions[c1].deletedAt > 0);
     assert.equal(rawCache.sessions[c1].lastUser, '');
     assert.equal(rawCache.sessions[c1].firstSnippet, '');
@@ -3067,7 +3141,7 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const afterRemove = await buildFleetSnapshot([root], workerId);
     assert.equal(afterRemove.source, 'none', 'removed worker must drop swarm on cache-invalidated rebuild');
 
-    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v9.json
+    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v10.json
     const cacheDir = join(root, 'cache');
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
     resetInsightsStateForTests();
@@ -3080,9 +3154,9 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const ins = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(ins.kpis.sessions >= 1);
     await flushInsightsDiskCacheForTests();
-    const v9Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v9.json'), 'utf-8'));
-    assert.equal(v9Raw.version, 9);
-    assert.ok(v9Raw.sessions[doneSubId], 'v9 cache should index live sessions freshly');
+    const v10Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v10.json'), 'utf-8'));
+    assert.equal(v10Raw.version, 10);
+    assert.ok(v10Raw.sessions[doneSubId], 'v10 cache should index live sessions freshly');
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -3522,18 +3596,18 @@ test('Cache Guard notices are excluded from session error counts and token attri
     assert.equal(ins.cacheSurvival.byModel.length, 1);
     assert.equal(ins.cacheSurvival.byModel[0].family, 'gemini');
 
-    // Verify v9 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
+    // Verify v10 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
     await flushInsightsDiskCacheForTests();
-    const v9Path = join(cacheDir, 'insights-cache.v9.json');
-    const v9Disk = JSON.parse(readFileSync(v9Path, 'utf-8'));
-    assert.equal(v9Disk.version, 9);
-    assert.ok(v9Disk.sessions[deletedId]?.deletedAt > 0);
-    assert.ok(v9Disk.sessions[convId]?.cacheSurvival?.gemini);
+    const v10Path = join(cacheDir, 'insights-cache.v10.json');
+    const v10Disk = JSON.parse(readFileSync(v10Path, 'utf-8'));
+    assert.equal(v10Disk.version, 10);
+    assert.ok(v10Disk.sessions[deletedId]?.deletedAt > 0);
+    assert.ok(v10Disk.sessions[convId]?.cacheSurvival?.gemini);
 
     // Corrupt a cached tuple with alive + zero > total and negative value -> reload must reject & rebuild clean stats
-    v9Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
-    v9Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
-    writeFileSync(v9Path, JSON.stringify(v9Disk));
+    v10Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
+    v10Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
+    writeFileSync(v10Path, JSON.stringify(v10Disk));
     resetInsightsStateForTests();
     const rebuilt = buildInsightsSnapshot([root], { preset: 'all' });
     assert.equal(rebuilt.kpis.deletedSessions, 0, 'corrupted deleted session tuple must be rejected');
@@ -3680,9 +3754,17 @@ test('Insights hides dispatched subagents from session list and counts while kee
     const ins = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
     assert.equal(ins.sessions.length, 1, 'subagent must be hidden from Insights session list');
     assert.equal(ins.sessions[0].id, mainId);
+    assert.equal(ins.sessions[0].billedTokens, 20_500 + 15_400, 'parent card must roll up child subagent billedTokens');
+    assert.equal(ins.sessions[0].ownBilledTokens, 20_500, 'parent card must preserve ownBilledTokens');
+    assert.equal(ins.sessions[0].subagentCount, 1);
+    assert.equal(ins.sessions[0].subagentBilledTokens, 15_400);
+    assert.ok(ins.sessions[0].toolNames.includes('read_file'), 'parent card must merge subagent toolNames');
     assert.equal(ins.kpis.sessions, 1, 'KPI session count must match top-level sessions');
     assert.equal(ins.kpis.activeSessions, 1);
     assert.equal(ins.kpis.billedTokens, 20_500 + 15_400, 'KPI billedTokens must retain subagent consumption');
+    assert.equal(ins.kpis.subagentBilledTokens, 15_400);
+    assert.equal(ins.kpis.deletedBilledTokens, 0);
+    assert.equal(ins.kpis.unattributedSubagentBilledTokens, 0);
     assert.ok(ins.tools.some((t) => t.name === 'read_file' && t.count === 1), 'tool tally must retain subagent tool calls');
     for (const refs of Object.values(ins.categoryTopSessions || {})) {
       assert.ok(!(refs || []).some((r) => r.id === subId), 'category drilldown must exclude subagent');
@@ -3692,7 +3774,7 @@ test('Insights hides dispatched subagents from session list and counts while kee
     assert.equal(todayPoint?.billedTokens, 20_500 + 15_400, 'daily7 billedTokens must include subagent');
     assert.ok(ins.projects.every((p) => p.sessions > 0), 'project tally must not emit 0-session subagent-only buckets');
 
-    // Persisted v9 cache retains isSubagent across disk deletion + restart so deleted subagent never inflates deletedSessions
+    // Persisted v10 cache retains isSubagent + parentId across disk deletion + restart so deleted subagent stays rolled up
     await flushInsightsDiskCacheForTests();
     rmSync(join(root, 'brain', subId), { recursive: true, force: true });
     resetInsightsStateForTests();
@@ -3701,18 +3783,21 @@ test('Insights hides dispatched subagents from session list and counts while kee
     assert.equal(afterSubDelete.kpis.deletedSessions, 0, 'deleted subagent must not be counted as deleted top-level session');
     assert.equal(afterSubDelete.kpis.sessions, 1);
     assert.equal(afterSubDelete.kpis.billedTokens, 20_500 + 15_400, 'deleted subagent historical tokens still preserved');
+    assert.equal(afterSubDelete.kpis.deletedBilledTokens, 0);
+    assert.equal(afterSubDelete.sessions[0].billedTokens, 20_500 + 15_400, 'deleted subagent stays rolled up into live parent');
+    assert.equal(afterSubDelete.sessions[0].subagentCount, 1);
 
-    // Verify v8 -> v9 deleted-session migration preserves deleted top-level session ledger
-    const v8DeletedId = '3333cccc-3333-4333-8333-333333333333';
+    // Verify v9 -> v10 deleted-session migration preserves deleted top-level session ledger
+    const v9DeletedId = '3333cccc-3333-4333-8333-333333333333';
     await flushInsightsDiskCacheForTests();
-    rmSync(join(cacheDir, 'insights-cache.v9.json'), { force: true });
+    rmSync(join(cacheDir, 'insights-cache.v10.json'), { force: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v8.json'),
+      join(cacheDir, 'insights-cache.v9.json'),
       JSON.stringify({
-        version: 8,
+        version: 9,
         sessions: {
-          [v8DeletedId]: {
-            id: v8DeletedId,
+          [v9DeletedId]: {
+            id: v9DeletedId,
             mtime: baseNow - 10_000,
             size: 100,
             createdAt: baseNow - 10_000,
@@ -3758,10 +3843,11 @@ test('Insights hides dispatched subagents from session list and counts while kee
     );
     resetInsightsStateForTests();
     invalidateConversationDirCache();
-    const afterV8Upgrade = buildInsightsSnapshot([root], { preset: 'all' });
-    assert.equal(afterV8Upgrade.kpis.deletedSessions, 1, 'v8 deleted session must migrate cleanly to v9');
-    assert.equal(afterV8Upgrade.kpis.activeSessions, 1);
-    assert.equal(afterV8Upgrade.kpis.billedTokens, 20_500 + 3_000);
+    const afterV9Upgrade = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(afterV9Upgrade.kpis.deletedSessions, 1, 'v9 deleted session must migrate cleanly to v10');
+    assert.equal(afterV9Upgrade.kpis.activeSessions, 1);
+    assert.equal(afterV9Upgrade.kpis.billedTokens, 20_500 + 3_000);
+    assert.equal(afterV9Upgrade.kpis.deletedBilledTokens, 3_000);
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -3899,9 +3985,10 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     const healed1 = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(healed1.sessions.some((s) => s.id === topSelfHealId), 'known top-level session must self-heal and appear in sessions');
     await flushInsightsDiskCacheForTests();
-    const v9Path = join(cacheDir, 'insights-cache.v9.json');
-    const v9Disk = JSON.parse(readFileSync(v9Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean }> };
-    assert.equal(v9Disk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
+    const v10Path = join(cacheDir, 'insights-cache.v10.json');
+    const v10Disk = JSON.parse(readFileSync(v10Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
+    assert.equal(v10Disk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
+    assert.equal(v10Disk.sessions[topSelfHealId]?.parentId, undefined, 'self-healed top-level session must clear persisted parentId');
 
     // Fetch child meta for invokeSubId and call syncSessionIntoInsights on unchanged mtime/size (fast-path)
     await ensureConversationMeta(invokeSubId);
@@ -3910,8 +3997,9 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     const subSt = statSync(subFile);
     syncSessionIntoInsights(root, invokeSubId, subSnap, subSt.mtimeMs, subSt.size);
     await flushInsightsDiskCacheForTests();
-    const v9AfterFastSync = JSON.parse(readFileSync(v9Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean }> };
-    assert.equal(v9AfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
+    const v10AfterFastSync = JSON.parse(readFileSync(v10Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
+    assert.equal(v10AfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
+    assert.equal(v10AfterFastSync.sessions[invokeSubId]?.parentId, topSelfHealId, 'syncSessionIntoInsights fast-path must persist parentId');
 
     // Simulate sidecar restart (metaCache wiped, child meta no longer loaded) + child appends a new step (re-index slow-path)
     resetInsightsStateForTests();
@@ -3933,6 +4021,303 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
     if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
     else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Insights subagent rollup conservation (nested, swarm, cross-day, deleted parent, orphan, cycle) & summarizeSessionSubagentUsage', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-subagent-rollup-'));
+  const cacheDir = join(root, 'cache');
+  const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+  resetInsightsStateForTests();
+  resetConversationServiceForTests();
+  invalidateConversationDirCache();
+
+  const mainId = '1000aaaa-1111-4111-8111-111111111111';
+  const sub1Id = '1000bbbb-2222-4222-8222-222222222222';
+  const grandSubId = '1000cccc-3333-4333-8333-333333333333';
+  const swarmWorkerId = '1000dddd-4444-4444-8444-444444444444';
+  const crossDayParentId = '2000aaaa-1111-4111-8111-111111111111';
+  const crossDaySubId = '2000bbbb-2222-4222-8222-222222222222';
+  const deletedParentId = '3000aaaa-1111-4111-8111-111111111111';
+  const deletedParentSubId = '3000bbbb-2222-4222-8222-222222222222';
+  const orphanSubId = '4000aaaa-1111-4111-8111-111111111111';
+  const cycleAId = '5000aaaa-1111-4111-8111-111111111111';
+  const cycleBId = '5000bbbb-2222-4222-8222-222222222222';
+  const hugeSubId = '6000aaaa-1111-4111-8111-111111111111';
+
+  const now = Date.now();
+  const todayIso = new Date(now).toISOString();
+  const yesterdayIso = new Date(now - 26 * 3600 * 1000).toISOString();
+
+  const writeConv = (id: string, rows: Array<Record<string, unknown>>) => {
+    const dir = join(root, 'brain', id, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript_full.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  };
+
+  try {
+    // 0. Non-greedy sender extraction: never jump past first sender= or coordinator into body text
+    const otherUuid = '9999aaaa-9999-4999-8999-999999999999';
+    assert.equal(
+      extractSubagentDispatchSender(
+        `[Message] timestamp=${todayIso} sender=${mainId} content=inspect log sender=${otherUuid}`,
+      ),
+      mainId,
+      'must extract first sender= rather than greedy match in body',
+    );
+    assert.equal(
+      extractSubagentDispatchSender(
+        `[Message] timestamp=${todayIso} sender=coordinator content=inspect log sender=${otherUuid}`,
+      ),
+      '',
+      'coordinator dispatch mentioning sender=<uuid> in body must not capture bogus parentId',
+    );
+
+    // 1. Main session invoking sub1 + coordinating a Swarm worker (with real repo workspace to verify project rollup)
+    const repoRoot = process.cwd();
+    const expectedMainProj = projectNameFromWorkspaceRoot(repoRoot);
+    writeConv(mainId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: todayIso, content: 'Audit project' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: todayIso,
+        model: 'gemini-3-pro',
+        input_tokens: 10_000,
+        cache_read_tokens: 10_000,
+        output_tokens: 500,
+        tool_calls: [
+          { name: 'read_file', args: { Path: join(repoRoot, 'package.json') } },
+          { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: 'check' } },
+        ],
+        content: '',
+      },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: todayIso, content: '{"name":"agy-context"}' },
+      { step_index: 3, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: todayIso, content: `Subagent started conversationId=${sub1Id}` },
+    ]);
+    const swarmDir = join(root, 'brain', mainId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        members: {
+          'qa-worker': { conversation_id: swarmWorkerId, role: 'QA Verifier' },
+        },
+      }),
+    );
+
+    // sub1 (has USER_INPUT so only parent.childIds / nested link proves it!) invokes grandSub
+    writeConv(sub1Id, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: todayIso, content: 'review code' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: todayIso,
+        model: 'gemini-3-pro',
+        input_tokens: 8_000,
+        cache_read_tokens: 2_000,
+        output_tokens: 300,
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Deep Dive', Prompt: 'nested' } }],
+        content: '',
+      },
+      { step_index: 2, type: 'GENERIC', source: 'MODEL', status: 'DONE', created_at: todayIso, content: `conversationId: ${grandSubId}` },
+    ]);
+
+    // grandSub dispatched via SYSTEM_MESSAGE from sub1
+    writeConv(grandSubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=${sub1Id} content=nested task` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-flash', input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 200, content: 'done' },
+    ]);
+
+    // swarmWorker dispatched via SYSTEM_MESSAGE sender=coordinator (also mentions another sender= in body!)
+    writeConv(swarmWorkerId, [
+      {
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: todayIso,
+        content: `[Message] timestamp=${todayIso} sender=coordinator content=run qa referencing sender=${orphanSubId}`,
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: todayIso,
+        model: 'gemini-3-flash',
+        input_tokens: 6_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        content: 'qa ok',
+      },
+    ]);
+
+    // 2. Cross-day parent (active yesterday only) + subagent active today
+    writeConv(crossDayParentId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: yesterdayIso, content: 'start overnight job' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: yesterdayIso, model: 'gemini-3-pro', input_tokens: 9_000, cache_read_tokens: 0, output_tokens: 100, content: 'started' },
+    ]);
+    writeConv(crossDaySubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=${crossDayParentId} content=overnight child` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 7_000, cache_read_tokens: 0, output_tokens: 150, content: 'finished' },
+    ]);
+
+    // 3. Parent that will be deleted after indexing + its subagent
+    writeConv(deletedParentId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: todayIso, content: 'temp task' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 3_000, cache_read_tokens: 0, output_tokens: 50, content: 'ok' },
+    ]);
+    writeConv(deletedParentSubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=${deletedParentId} content=temp sub` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 2_000, cache_read_tokens: 0, output_tokens: 50, content: 'ok' },
+    ]);
+
+    // 4. Orphan subagent (sender=coordinator with no swarm members.json anywhere)
+    writeConv(orphanSubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=coordinator content=orphan` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 1_500, cache_read_tokens: 0, output_tokens: 50, content: 'ok' },
+    ]);
+
+    // 5. Mutual cycle A <-> B (must terminate cleanly and fall back to unattributed)
+    writeConv(cycleAId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=${cycleBId} content=ping` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 1_000, cache_read_tokens: 0, output_tokens: 20, content: 'ok' },
+    ]);
+    writeConv(cycleBId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=${cycleAId} content=pong` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 1_000, cache_read_tokens: 0, output_tokens: 30, content: 'ok' },
+    ]);
+
+    // 6. >128 KiB truncated dispatch line must still extract parentId from raw JSON line
+    writeConv(hugeSubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: todayIso, content: `[Message] timestamp=${todayIso} sender=${mainId}\n${'B'.repeat(150_000)}` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: todayIso, model: 'gemini-3-pro', input_tokens: 500, cache_read_tokens: 0, output_tokens: 10, content: 'ok' },
+    ]);
+    const hugeInfo = peekConversationSubagentInfo(root, hugeSubId);
+    assert.equal(hugeInfo.isSubagent, true);
+    assert.equal(hugeInfo.parentId, mainId, '>128 KiB truncated dispatch line must extract parentId even before escaped newline');
+
+    // Index all sessions first (drain backfill), then delete deletedParentId from disk
+    buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    for (let wait = 0; wait < 40; wait++) {
+      const st = buildInsightsSnapshot([root], { preset: 'all' });
+      if (!st.backfill.running && st.backfill.indexed === st.backfill.total) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await flushInsightsDiskCacheForTests();
+    rmSync(join(root, 'brain', deletedParentId), { recursive: true, force: true });
+    invalidateConversationDirCache();
+
+    const todaySnap = buildInsightsSnapshot([root], { preset: 'today' });
+    const mainCard = todaySnap.sessions.find((s) => s.id === mainId);
+    const crossCard = todaySnap.sessions.find((s) => s.id === crossDayParentId);
+    assert.ok(mainCard, 'main session must appear in today list');
+    assert.ok(crossCard, 'cross-day parent with active child today must appear in today list');
+    assert.equal(todaySnap.sessions.length, 2, 'only 2 live top-level parents should appear');
+    assert.equal(todaySnap.kpis.activeSessions, 2, 'activeSessions must match listed live parents');
+    assert.equal(todaySnap.kpis.deletedSessions, 1, 'deleted parent counted once');
+
+    // mainCard = own(20_500) + sub1(10_300) + grandSub(5_200) + swarmWorker(6_100) + hugeSub(510)
+    assert.equal(mainCard.ownBilledTokens, 20_500);
+    assert.equal(mainCard.subagentCount, 4);
+    assert.equal(mainCard.subagentBilledTokens, 10_300 + 5_200 + 6_100 + 510);
+    assert.equal(mainCard.billedTokens, 20_500 + 10_300 + 5_200 + 6_100 + 510);
+    assert.equal(mainCard.inputTokens + mainCard.cacheReadTokens + mainCard.outputTokens, mainCard.billedTokens);
+    const mainProjRow = todaySnap.projects.find((p) => p.name === expectedMainProj);
+    assert.ok(mainProjRow, 'expected main project tally must exist');
+    assert.equal(
+      mainProjRow.tokens,
+      mainCard.billedTokens,
+      'all descendant subagent tokens must roll up into live owner project tally',
+    );
+    assert.equal(resolveParentIdFromLedger(swarmWorkerId), mainId, 'ledger fallback must resolve swarmWorker -> mainId');
+    assert.equal(resolveParentIdFromLedger(sub1Id), mainId, 'ledger fallback must resolve sub1 -> mainId');
+
+    // crossCard = own(0 today) + crossDaySub(7_150)
+    assert.equal(crossCard.ownBilledTokens, 0);
+    assert.equal(crossCard.subagentCount, 1);
+    assert.equal(crossCard.subagentBilledTokens, 7_150);
+    assert.equal(crossCard.billedTokens, 7_150);
+
+    // deletedBilledTokens = deletedParent(3_050) + deletedParentSub(2_050)
+    assert.equal(todaySnap.kpis.deletedBilledTokens, 3_050 + 2_050);
+    // unattributed = orphan(1_550) + cycleA(1_020) + cycleB(1_030)
+    assert.equal(todaySnap.kpis.unattributedSubagentBilledTokens, 1_550 + 1_020 + 1_030);
+
+    // Exact global conservation law: sum(sessions.billedTokens) + deleted + unattributed === kpis.billedTokens
+    const listedSum = todaySnap.sessions.reduce((acc, s) => acc + s.billedTokens, 0);
+    assert.equal(
+      listedSum + (todaySnap.kpis.deletedBilledTokens || 0) + (todaySnap.kpis.unattributedSubagentBilledTokens || 0),
+      todaySnap.kpis.billedTokens,
+      'Insights listed sessions + deleted + unattributed must strictly conserve kpis.billedTokens',
+    );
+
+    // Verify summarizeSessionSubagentUsage for Overview tab (matches all 4 descendants, sorted desc, labels populated)
+    const mainSnap = analyzeConversation(root, mainId, { includeLocalConfig: false });
+    assert.ok(mainSnap);
+    const usage = summarizeSessionSubagentUsage([root], mainId, mainSnap);
+    assert.ok(usage);
+    assert.equal(usage.count, 4);
+    assert.equal(usage.billedTokens, 10_300 + 5_200 + 6_100 + 510);
+    assert.equal(usage.items[0].id, sub1Id);
+    assert.equal(usage.items[0].label, 'Code Reviewer');
+    assert.equal(usage.items[1].id, swarmWorkerId);
+    assert.equal(usage.items[1].label, 'qa-worker · QA Verifier');
+    assert.equal(usage.items[2].id, grandSubId);
+    assert.equal(usage.items[2].label, 'Deep Dive');
+
+    // Delete sub1 from disk -> summarizeSessionSubagentUsage must fall back to Insights ledger and flag deleted: true
+    rmSync(join(root, 'brain', sub1Id), { recursive: true, force: true });
+    const usageAfterDelete = summarizeSessionSubagentUsage([root], mainId, mainSnap);
+    assert.ok(usageAfterDelete);
+    assert.equal(usageAfterDelete.count, 4);
+    assert.equal(usageAfterDelete.billedTokens, 10_300 + 5_200 + 6_100 + 510);
+    const delSub1 = usageAfterDelete.items.find((it) => it.id === sub1Id);
+    assert.equal(delSub1?.deleted, true);
+    assert.equal(delSub1?.billedTokens, 10_300);
+
+    // Simulate deleted sub1 migrated without isSubagent/parentId + reload: parent.childIds must still classify sub1 & roll up sub1 + grandSub
+    await flushInsightsDiskCacheForTests();
+    const v10File = join(cacheDir, 'insights-cache.v10.json');
+    const v10Raw = JSON.parse(readFileSync(v10File, 'utf-8')) as {
+      version: number;
+      sessions: Record<
+        string,
+        { isSubagent?: boolean; parentId?: string; deletedAt?: number; childIds?: string[]; projectName?: string }
+      >;
+    };
+    delete v10Raw.sessions[sub1Id].isSubagent;
+    delete v10Raw.sessions[sub1Id].parentId;
+    v10Raw.sessions[sub1Id].deletedAt = now;
+    // Give swarmWorker a distinct projectName to verify cross-project subagent still credits live owner's project
+    v10Raw.sessions[swarmWorkerId].projectName = 'other-repo';
+    // Also inject duplicate childIds on mainId to verify sanitizer deduplicates cleanly
+    v10Raw.sessions[mainId].childIds = [sub1Id, sub1Id, swarmWorkerId];
+    writeFileSync(v10File, JSON.stringify(v10Raw));
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    const reloadedAfterSub1Del = buildInsightsSnapshot([root], { preset: 'today' });
+    assert.equal(reloadedAfterSub1Del.kpis.deletedSessions, 1, 'deleted child in parent.childIds must not inflate deletedSessions');
+    const reloadedMain = reloadedAfterSub1Del.sessions.find((s) => s.id === mainId);
+    assert.equal(reloadedMain?.billedTokens, 20_500 + 10_300 + 5_200 + 6_100 + 510, 'deleted child + live grandchild must both stay rolled up into live root');
+    assert.equal(reloadedMain?.subagentCount, 4);
+    const reloadedProj = reloadedAfterSub1Del.projects.find((p) => p.name === expectedMainProj);
+    assert.equal(reloadedProj?.tokens, reloadedMain?.billedTokens, 'cross-project subagent tokens must credit live owner project rather than other-repo');
+    assert.ok(!reloadedAfterSub1Del.projects.some((p) => p.name === 'other-repo'), 'subagent-only project bucket must not appear');
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    invalidateConversationDirCache();
+    if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
     rmSync(root, { recursive: true, force: true });
   }
 });

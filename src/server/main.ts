@@ -22,7 +22,13 @@ import {
   refreshConversationList,
 } from './conversationService.ts';
 import { buildFleetSnapshot, hasSwarmForConversation, warmSwarmIndex } from './fleet.ts';
-import { buildInsightsSnapshot, syncSessionIntoInsights, triggerInsightsBackfill } from './insights.ts';
+import {
+  buildInsightsSnapshot,
+  resolveParentIdFromLedger,
+  summarizeSessionSubagentUsage,
+  syncSessionIntoInsights,
+  triggerInsightsBackfill,
+} from './insights.ts';
 import { getCacheGuardSettings, updateCacheGuardSettings } from './cacheGuardConfig.ts';
 import { getUiPrefs, updateUiPrefs } from './prefs.ts';
 import { getUsageSnapshot, warmUsageCache } from './usage.ts';
@@ -38,6 +44,7 @@ import {
   resolveProjectDisplay,
   resolveTranscriptPath,
 } from './transcript.ts';
+import { peekConversationSubagentInfo } from './transcriptIO.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -238,6 +245,10 @@ app.api(
     }
 
     let parentConversationId = meta?.parentConversationId || '';
+    if (!parentConversationId && !isKnownTopLevelConversation(conv)) {
+      const diskSub = peekConversationSubagentInfo(appData, conv);
+      parentConversationId = diskSub.parentId || resolveParentIdFromLedger(conv);
+    }
     let parentTitle = '';
     let subagentRole = '';
     if (parentConversationId && ID_RE.test(parentConversationId)) {
@@ -255,8 +266,15 @@ app.api(
       title = subagentRole ? `子代理 · ${subagentRole}` : `子代理 · ${conv.slice(0, 8)}`;
     }
     const running = meta?.runState === 'RUN_STATE_RUNNING';
+    const subagentUsage = !parentConversationId
+      ? summarizeSessionSubagentUsage(appDataDirs, conv, snap)
+      : undefined;
+    const hasLiveSubagent = Boolean(subagentUsage?.items.some((it) => !it.deleted));
     const hasFleet = Boolean(
-      snap.summary.hasFleet || parentConversationId || hasSwarmForConversation(appDataDirs, conv, false),
+      snap.summary.hasFleet ||
+        parentConversationId ||
+        hasLiveSubagent ||
+        hasSwarmForConversation(appDataDirs, conv, false),
     );
     const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, conv);
     const proj = resolveProjectDisplay(
@@ -270,7 +288,10 @@ app.api(
     const cfgTag = cfgRef
       ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}`).join(',')}`
       : '';
-    const rawEtag = `${snap.etag}|${title}|${running ? '1' : '0'}|${hasFleet ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}`;
+    const subTag = subagentUsage
+      ? `${subagentUsage.count}:${subagentUsage.billedTokens}:${subagentUsage.inputTokens}:${subagentUsage.cacheReadTokens}:${subagentUsage.outputTokens}:${subagentUsage.items.map((it) => `${it.id}:${it.billedTokens}:${it.inputTokens}:${it.cacheReadTokens}:${it.outputTokens}:${it.shortModel}:${it.label}:${it.deleted ? 1 : 0}`).join(',')}`
+      : '';
+    const rawEtag = `${snap.etag}|${title}|${running ? '1' : '0'}|${hasFleet ? '1' : '0'}|${proj.name}|${projectId || ''}|${parentConversationId}|${parentTitle}|${compTag}|${cfgTag}|${subTag}`;
     const etag = createHash('sha256').update(rawEtag).digest('hex').slice(0, 32);
     if (!forceRefresh && data.etag && data.etag === etag) {
       return {
@@ -291,6 +312,7 @@ app.api(
         ...snap.summary,
         running,
         hasFleet,
+        ...(subagentUsage ? { subagentUsage } : {}),
         project: proj.id !== '__unlinked__' ? proj.name : undefined,
         projectId,
         ...(parentConversationId ? { parentConversationId } : {}),

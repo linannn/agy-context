@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { FleetAgent, FleetSnapshot } from '../../shared/types.ts';
-import { fmtCompact, fmtTime } from '../../shared/format.ts';
+import { fmtCompact, fmtNum, fmtTime } from '../../shared/format.ts';
 import { makeT, type Locale } from '../i18n.ts';
 import {
   activityTsOf,
@@ -72,10 +72,22 @@ export function FleetView(props: {
     return agents[0] || null;
   }, [selectedAgentId, agentById, fleet?.currentId, agents]);
 
-  const totalFleetBilled = useMemo(
-    () => agents.reduce((acc, a) => acc + (a.totalBilledTokens || 0), 0),
-    [agents],
-  );
+  const { totalFleetBilled, rootFleetBilled, subFleetBilled, subFleetCount } = useMemo(() => {
+    let total = 0;
+    let root = 0;
+    let sub = 0;
+    let subCnt = 0;
+    for (const a of agents) {
+      const tok = a.totalBilledTokens || 0;
+      total += tok;
+      if (a.isRoot) root += tok;
+      else {
+        sub += tok;
+        subCnt += 1;
+      }
+    }
+    return { totalFleetBilled: total, rootFleetBilled: root, subFleetBilled: sub, subFleetCount: subCnt };
+  }, [agents]);
 
   // Keep root, running, self, selected node, and at most the 2 most recent non-running subagents by default
   const foldState = useMemo(() => {
@@ -290,9 +302,21 @@ export function FleetView(props: {
             <span>委派任务</span>
             <b>{fleet.stats.tasks}</b>
           </div>
-          <div className="lc-pulse-stat lc-pulse-stat-msg">
+          <div
+            className="lc-pulse-stat lc-pulse-stat-msg"
+            title={
+              subFleetCount > 0
+                ? `全队总消耗 ${fmtNum(totalFleetBilled)} tok（主会话 ${fmtNum(rootFleetBilled)} + ${subFleetCount} 个子代理 ${fmtNum(subFleetBilled)}）`
+                : `累计消耗 ${fmtNum(totalFleetBilled)} tok`
+            }
+          >
             <span>总消耗</span>
             <b>{fmtCompact(totalFleetBilled)}</b>
+            {subFleetCount > 0 ? (
+              <small className="lc-pulse-stat-sub">
+                主 {fmtCompact(rootFleetBilled)} · 子 {fmtCompact(subFleetBilled)}
+              </small>
+            ) : null}
           </div>
         </div>
       </header>
