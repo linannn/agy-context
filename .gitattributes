@@ -1,0 +1,5 @@
+# Mark esbuild-bundled plugin artifacts as generated so PR/commit diffs collapse them by default
+sidecars/context_panel/main.mjs linguist-generated=true
+sidecars/context_panel/app.js linguist-generated=true
+sidecars/context_panel/styles.css linguist-generated=true
+hooks/cache-guard.mjs linguist-generated=true
