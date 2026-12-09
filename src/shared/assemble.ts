@@ -4,6 +4,7 @@ import { emptyBreakdown } from './categories.ts';
 export interface InspectorExactFilter {
   kind: 'tool' | 'skill' | 'inject';
   name: string;
+  excludePending?: boolean;
 }
 
 /**
@@ -21,9 +22,10 @@ export function hotspotToolGroupOf(n: Pick<SurfaceNode, 'skill' | 'tool' | 'labe
 }
 
 export function matchesInspectorExactFilter(
-  n: Pick<SurfaceNode, 'type' | 'cat' | 'form' | 'skill' | 'tool' | 'label'>,
+  n: Pick<SurfaceNode, 'type' | 'cat' | 'form' | 'skill' | 'tool' | 'label' | 'pending'>,
   filter: InspectorExactFilter,
 ): boolean {
+  if (filter.excludePending && n.pending) return false;
   if (filter.kind === 'skill') {
     return n.skill === filter.name;
   }

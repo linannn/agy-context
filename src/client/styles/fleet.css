@@ -58,6 +58,14 @@
   color: var(--lc-success-fg);
   font-weight: 600;
 }
+.lc-pulse-state.waiting {
+  color: var(--lc-blue-fg);
+  font-weight: 600;
+}
+.lc-pulse-state.blocked {
+  color: var(--lc-warn-fg);
+  font-weight: 600;
+}
 .lc-pulse-metrics {
   display: flex;
   flex-wrap: wrap;

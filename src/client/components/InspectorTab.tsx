@@ -626,7 +626,8 @@ export function InspectorTab(props: {
                 setLimit(PAGE_SIZE);
               }}
             >
-              {exactFilter.kind === 'skill' ? 'Skill' : exactFilter.kind === 'inject' ? '注入' : '工具'}：{exactFilter.name} ×
+              {exactFilter.kind === 'skill' ? 'Skill' : exactFilter.kind === 'inject' ? '注入' : '工具'}：{exactFilter.name}
+              {exactFilter.excludePending ? '（已入窗）' : ''} ×
             </button>
           ) : null}
         </div>

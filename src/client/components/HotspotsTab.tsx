@@ -304,7 +304,7 @@ export function HotspotsTab(props: {
                                       : catItem.cat === 'inject'
                                         ? 'inject'
                                         : 'tool';
-                                  onFilterTool({ kind, name: leaf.query });
+                                  onFilterTool({ kind, name: leaf.query, excludePending: true });
                                 }
                               }}
                             >

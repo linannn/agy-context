@@ -131,8 +131,14 @@ async function buildRecentList(
     const meta = peekCachedConvMeta(item.id);
     if (meta?.archived) continue;
     if (meta?.parentConversationId) continue;
-    if (topReady && !isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
-      continue;
+    if (topReady) {
+      if (!isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
+        continue;
+      }
+    } else if (!isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
+      // RPC list unavailable or incomplete: reuse transcript header + ledger parent links to exclude subagents
+      const diskSub = peekConversationSubagentInfo(item.appData, item.id);
+      if (diskSub.isSubagent || resolveParentIdFromLedger(item.id)) continue;
     }
     const wsRoot = peekConversationWorkspaceRoot(item.appData, item.id);
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);

@@ -63,6 +63,7 @@ export function App() {
   const [initialHotState] = useState(() => consumeReloadState(VALID_TABS, VALID_PRESETS));
   const [tab, setTab] = useState<ActiveTab>(() => initialHotState.tab || 'overview');
   const [manualConv, setManualConv] = useState<string>(() => {
+    if (initialHotState.manualConv !== undefined) return initialHotState.manualConv;
     const param = new URLSearchParams(location.search).get('conversationId') || '';
     const host = currentHostConversationId();
     return param && host && param === host ? '' : param;
@@ -941,7 +942,7 @@ export function App() {
             title="立即刷新"
             aria-label="立即刷新"
             onClick={() => {
-              void reloadIfAssetsChanged({ tab, preset: insightsPreset }).then((reloading) => {
+              void reloadIfAssetsChanged({ tab, preset: insightsPreset, manualConv }).then((reloading) => {
                 if (reloading) return;
                 setQuotaNow(Date.now());
                 void loadRecent(true);

@@ -739,10 +739,33 @@ function readSwarmChildIds(appData: string, convId: string): string[] {
   return readSwarmMembers(appData, convId).map((m) => m.id);
 }
 
+interface CachedSubagentUsageNode {
+  sig: string;
+  billed: number;
+  input: number;
+  cacheRead: number;
+  output: number;
+  shortModel: string;
+  subagents: Array<{ conversationId: string; label?: string }>;
+}
+
+const SUBAGENT_USAGE_CACHE_MAX = 1024;
+const subagentUsageCache = new Map<string, CachedSubagentUsageNode>();
+
+function setSubagentUsageCache(id: string, entry: CachedSubagentUsageNode): void {
+  subagentUsageCache.delete(id);
+  subagentUsageCache.set(id, entry);
+  if (subagentUsageCache.size > SUBAGENT_USAGE_CACHE_MAX) {
+    const oldest = subagentUsageCache.keys().next().value;
+    if (oldest !== undefined) subagentUsageCache.delete(oldest);
+  }
+}
+
 /**
  * Summarize billed token usage across all descendant subagent / swarm sessions
- * belonging to a top-level conversation (reuses parseCache and falls back to
- * Insights disk ledger for deleted child sessions).
+ * belonging to a top-level conversation (reuses lightweight stat-keyed usage cache
+ * to avoid thrashing transcript parseCache on sessions with 64+ subagents, and falls
+ * back to Insights disk ledger for deleted child sessions).
  */
 export function summarizeSessionSubagentUsage(
   appDataDirs: readonly string[],
@@ -753,16 +776,21 @@ export function summarizeSessionSubagentUsage(
   loadDiskCacheOnce();
 
   const convMetaMap = getAllCachedConvMeta();
-  const appDataCache = new Map<string, string | null>();
-  const locateAppData = (id: string): string | null => {
-    if (appDataCache.has(id)) return appDataCache.get(id)!;
+  const locatedCache = new Map<string, { appData: string; sig: string } | null>();
+  const locateTranscript = (id: string): { appData: string; sig: string } | null => {
+    if (locatedCache.has(id)) return locatedCache.get(id)!;
     for (const dir of appDataDirs) {
-      if (resolveTranscriptPath(dir, id)) {
-        appDataCache.set(id, dir);
-        return dir;
+      const resolved = resolveTranscriptPath(dir, id);
+      if (resolved) {
+        const info = {
+          appData: dir,
+          sig: `${resolved.path}:${resolved.stat.mtime}:${resolved.stat.size}:${resolved.stat.ino}`,
+        };
+        locatedCache.set(id, info);
+        return info;
       }
     }
-    appDataCache.set(id, null);
+    locatedCache.set(id, null);
     return null;
   };
 
@@ -832,13 +860,56 @@ export function summarizeSessionSubagentUsage(
     visited.add(cur.id);
     if (cur.id !== rootId) scannedChildren++;
 
-    const curAppData = locateAppData(cur.id);
-    const curSnap =
-      cur.snap ?? (curAppData ? analyzeConversation(curAppData, cur.id, { includeLocalConfig: false }) : null);
+    const located = locateTranscript(cur.id);
+    const curAppData = located?.appData ?? null;
+    let curUsage: CachedSubagentUsageNode | null = null;
 
-    if (curSnap) {
-      for (const sub of curSnap.subagents) {
-        enqueueChild(sub.conversationId, sub.role || sub.typeName || undefined);
+    if (cur.snap) {
+      curUsage = {
+        sig: located?.sig || '',
+        billed: cur.snap.summary.totalBilledTokens,
+        input: cur.snap.summary.sessionInputTokens,
+        cacheRead: cur.snap.summary.sessionCacheReadTokens,
+        output: cur.snap.summary.totalOutputTokens,
+        shortModel: cur.snap.summary.shortModel,
+        subagents: cur.snap.subagents.map((sub) => ({
+          conversationId: sub.conversationId,
+          label: sub.role || sub.typeName || undefined,
+        })),
+      };
+    } else if (located) {
+      const cached = subagentUsageCache.get(cur.id);
+      if (cached && cached.sig === located.sig) {
+        setSubagentUsageCache(cur.id, cached);
+        curUsage = cached;
+      } else {
+        const snap = analyzeConversation(located.appData, cur.id, {
+          includeLocalConfig: false,
+          cacheOnMiss: false,
+        });
+        if (snap) {
+          curUsage = {
+            sig: located.sig,
+            billed: snap.summary.totalBilledTokens,
+            input: snap.summary.sessionInputTokens,
+            cacheRead: snap.summary.sessionCacheReadTokens,
+            output: snap.summary.totalOutputTokens,
+            shortModel: snap.summary.shortModel,
+            subagents: snap.subagents.map((sub) => ({
+              conversationId: sub.conversationId,
+              label: sub.role || sub.typeName || undefined,
+            })),
+          };
+          setSubagentUsageCache(cur.id, curUsage);
+        }
+      }
+    } else {
+      subagentUsageCache.delete(cur.id);
+    }
+
+    if (curUsage) {
+      for (const sub of curUsage.subagents) {
+        enqueueChild(sub.conversationId, sub.label);
       }
     }
 
@@ -876,12 +947,12 @@ export function summarizeSessionSubagentUsage(
     let shortModel = '';
     let deleted = false;
 
-    if (curSnap) {
-      billed = curSnap.summary.totalBilledTokens;
-      input = curSnap.summary.sessionInputTokens;
-      cacheRead = curSnap.summary.sessionCacheReadTokens;
-      output = curSnap.summary.totalOutputTokens;
-      shortModel = curSnap.summary.shortModel;
+    if (curUsage) {
+      billed = curUsage.billed;
+      input = curUsage.input;
+      cacheRead = curUsage.cacheRead;
+      output = curUsage.output;
+      shortModel = curUsage.shortModel;
     } else {
       const ledger = indexMap.get(cur.id);
       if (ledger) {
@@ -1052,6 +1123,7 @@ export function resetInsightsStateForTests(): void {
   indexMap.clear();
   failedIndexMap.clear();
   subagentHintCache.clear();
+  subagentUsageCache.clear();
   backfillState.total = 0;
   backfillState.indexed = 0;
   backfillState.running = false;
@@ -1575,11 +1647,21 @@ export function syncSessionIntoInsights(
   const existing = indexMap.get(id);
   if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
     const meta = peekCachedConvMeta(id);
-    const wsRoot = existing.workspaceRoot || snap.summary.workspaceRoot || undefined;
+    const wsRoot = snap.summary.workspaceRoot || existing.workspaceRoot || undefined;
+    let dirty = false;
+    if (wsRoot && existing.workspaceRoot !== wsRoot) {
+      existing.workspaceRoot = wsRoot;
+      dirty = true;
+    }
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
     const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
-    let dirty = false;
-    if (proj.id !== '__unlinked__' && (!existing.projectName || existing.projectName !== proj.name || (!existing.projectId && meta?.projectId))) {
+    if (
+      proj.id !== '__unlinked__' &&
+      (!existing.projectName ||
+        existing.projectName !== proj.name ||
+        (proj.path && existing.projectPath !== proj.path) ||
+        (meta?.projectId && existing.projectId !== meta.projectId))
+    ) {
       existing.projectName = proj.name;
       if (proj.path) existing.projectPath = proj.path;
       if (meta?.projectId) existing.projectId = meta.projectId;
@@ -1882,7 +1964,7 @@ export function buildInsightsSnapshot(
     if (isDeleted) deletedIds.add(id);
     const meta = isDeleted ? undefined : convMetaMap.get(id);
     const pid = meta?.projectId || s.projectId;
-    if (pid && s.workspaceRoot) {
+    if (!isDeleted && pid && s.workspaceRoot) {
       registerProjectName(pid, s.workspaceRoot, false);
     }
     const metaParentId = sanitizeParentId(meta?.parentConversationId, id);

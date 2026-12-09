@@ -410,6 +410,9 @@ function messageFingerprint(fromId: string, toId: string, text: string): string 
   return `${fromId}->${toId}:${norm}`;
 }
 
+const IN_FLIGHT_TAIL_MAX_AGE_MS = 30 * 60_000;
+const TERMINAL_STEP_STATUSES = new Set(['CANCELLED', 'CANCELED', 'ABORTED', 'ERROR', 'FAILED']);
+
 function deriveStatus(
   runState: string | undefined,
   hasError: boolean,
@@ -419,10 +422,19 @@ function deriveStatus(
   lastTool?: string,
   lastStatus?: string,
   isSwarmMember = false,
+  tailIsFresh = false,
 ): FleetAgentStatus {
   if (killed) return 'killed';
   if (runState === 'RUN_STATE_RUNNING') return 'running';
   if (hasError) return 'failed';
+  const explicitlyIdle = Boolean(runState) && runState !== 'RUN_STATE_UNSPECIFIED';
+  const hasInFlightTail =
+    tailIsFresh &&
+    !TERMINAL_STEP_STATUSES.has((lastStatus || '').toUpperCase()) &&
+    (lastStatus === 'RUNNING' ||
+      lastStatus === 'PENDING' ||
+      (lastType === 'PLANNER_RESPONSE' && lastAssistantKind === 'tool'));
+  if (!explicitlyIdle && hasInFlightTail) return 'running';
   if (isSwarmMember) return 'waiting';
   if (lastType === 'PLANNER_RESPONSE' && lastAssistantKind !== 'tool') return 'done';
   if (lastType === 'GENERIC' && lastTool === 'send_message' && lastStatus === 'DONE') return 'done';
@@ -698,6 +710,9 @@ export async function buildFleetSnapshot(
     const contextWindow = snap?.summary.contextWindow || 1_000_000;
     const occupancyPct = contextWindow > 0 ? Math.min(100, (promptTokens / contextWindow) * 100) : 0;
 
+    const transcriptMtime = appData ? resolveTranscriptPath(appData, id)?.stat.mtime || 0 : 0;
+    const tailIsFresh = transcriptMtime > 0 && Date.now() - transcriptMtime <= IN_FLIGHT_TAIL_MAX_AGE_MS;
+
     agents.push({
       id,
       parentId: isRoot ? null : parentMap.get(id) ?? rootId,
@@ -714,6 +729,7 @@ export async function buildFleetSnapshot(
         lastNode?.tool,
         lastNode?.status,
         swarmMemberIds.has(id),
+        tailIsFresh,
       ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),

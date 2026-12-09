@@ -1701,6 +1701,7 @@ export function analyzeConversation(
   options: {
     includeLocalConfig?: boolean;
     forceLocalConfig?: boolean;
+    cacheOnMiss?: boolean;
     title?: string;
     running?: boolean;
     project?: string;
@@ -1791,19 +1792,21 @@ export function analyzeConversation(
     matchedToolOut: matchedToolByStep,
   });
 
-  const offsetMap = new Map<number, OffsetEntry>();
-  for (const off of offsets) offsetMap.set(off.stepIndex, off);
+  if (options.cacheOnMiss !== false) {
+    const offsetMap = new Map<number, OffsetEntry>();
+    for (const off of offsets) offsetMap.set(off.stepIndex, off);
 
-  setParseCache(path, {
-    key,
-    path,
-    sourceFile,
-    offsets,
-    offsetMap,
-    matchedToolByStep,
-    localConfigBuiltAt: includeCfg ? Date.now() : 0,
-    snapshot,
-  });
+    setParseCache(path, {
+      key,
+      path,
+      sourceFile,
+      offsets,
+      offsetMap,
+      matchedToolByStep,
+      localConfigBuiltAt: includeCfg ? Date.now() : 0,
+      snapshot,
+    });
+  }
 
   return snapshot;
 }

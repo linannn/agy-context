@@ -783,10 +783,11 @@ function parseFastFailBadge(badge) {
   }
   return { status: "unknown", exitCode: void 0 };
 }
-function parseFastRunChecksOutput(output) {
+function parseFastRunChecksOutput(output, expectedNames = []) {
   const byName = /* @__PURE__ */ new Map();
   const ordered = [];
   if (!output) return { byName, ordered, allPassedSummary: false };
+  const expectedByLen = [...new Set(expectedNames.filter(Boolean))].sort((a, b) => b.length - a.length);
   const push = (entry) => {
     ordered.push(entry);
     const list = byName.get(entry.name);
@@ -806,17 +807,35 @@ function parseFastRunChecksOutput(output) {
       }
       continue;
     }
-    const compactPass = /^- \[PASS\s+(\d+)ms\]\s+(.+?)(?:\s+\(`|:\s|$)/.exec(line);
-    if (compactPass) {
-      const name = compactPass[2].trim();
-      const dur = Number.parseInt(compactPass[1], 10);
-      push({
-        name,
-        status: "completed",
-        exitCode: 0,
-        durationMs: Number.isFinite(dur) ? dur : void 0,
-        hasStderr: false
-      });
+    const compactPassHead = /^- \[PASS\s+(\d+)ms\]\s+(.+)$/.exec(line);
+    if (compactPassHead) {
+      const dur = Number.parseInt(compactPassHead[1], 10);
+      const rest = compactPassHead[2].trim();
+      let name = "";
+      for (const exp of expectedByLen) {
+        if (rest === exp || rest.startsWith(`${exp} (\``) || rest.startsWith(`${exp}: `)) {
+          name = exp;
+          break;
+        }
+      }
+      if (!name) {
+        const cmdIdx = rest.indexOf(" (`");
+        if (cmdIdx > 0) {
+          name = rest.slice(0, cmdIdx).trim();
+        } else {
+          const colonIdx = rest.indexOf(": ");
+          name = (colonIdx > 0 ? rest.slice(0, colonIdx) : rest).trim();
+        }
+      }
+      if (name) {
+        push({
+          name,
+          status: "completed",
+          exitCode: 0,
+          durationMs: Number.isFinite(dur) ? dur : void 0,
+          hasStderr: false
+        });
+      }
       continue;
     }
     const compactFail = /^## \[(FAIL(?:\s*\([^)]*\))?|TIMEOUT|ERROR)\s+(\d+)ms\]\s+(.+)$/.exec(line);
@@ -920,7 +939,13 @@ ${error}`) || /\bterminated\b/i.test(error));
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
     const outerErr = status === "ERROR" || Boolean(error);
-    const parsedBatch = parseFastRunChecksOutput(output);
+    const expectedNames = list.map((item, idx) => {
+      const cmd = typeof item?.command === "string" ? item.command.trim() : "";
+      if (!cmd) return "";
+      const explicitName = typeof item.name === "string" ? item.name.trim() : "";
+      return explicitName || `check-${idx + 1}`;
+    }).filter(Boolean);
+    const parsedBatch = parseFastRunChecksOutput(output, expectedNames);
     const consumed = /* @__PURE__ */ new Set();
     const takeOutcome = (expectedName) => {
       const bucket = parsedBatch.byName.get(expectedName);
@@ -1883,14 +1908,16 @@ function projectNameFromWorkspaceRoot(rootPath) {
   }
   return basename4(clean) || clean;
 }
+var MAX_DIR_ASCEND_DEPTH = 24;
 function registerProjectName(projectId, workspaceRoot, authoritative = false) {
   if (!projectId || !workspaceRoot) return;
   const name = projectNameFromWorkspaceRoot(workspaceRoot);
   if (!name) return;
   const prev = projectRegistry.get(projectId);
-  if (!prev || authoritative && !prev.authoritative) {
+  const promotesToAncestorRoot = Boolean(prev?.path) && prev.path !== workspaceRoot && isUnderDir(prev.path, workspaceRoot);
+  if (!prev || promotesToAncestorRoot || authoritative && !prev.authoritative) {
     projectRegistry.delete(projectId);
-    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative });
+    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative: authoritative || Boolean(prev?.authoritative) });
     if (projectRegistry.size > PROJECT_REGISTRY_MAX) {
       const oldest = projectRegistry.keys().next().value;
       if (oldest !== void 0) projectRegistry.delete(oldest);
@@ -1953,7 +1980,7 @@ function inferWorkspaceRootsFromPaths(candidates) {
     let foundRepo = false;
     let firstConfig = "";
     let firstWeak = "";
-    for (let depth = 0; depth < 10; depth++) {
+    for (let depth = 0; depth < MAX_DIR_ASCEND_DEPTH; depth++) {
       if (!cur || cur === "/" || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
       const st = probeDir(cur);
       if (st === "repo") {
@@ -1982,6 +2009,18 @@ function inferWorkspaceRootsFromPaths(candidates) {
   const chosen = repoScore.size > 0 ? repoScore : configScore.size > 0 ? configScore : weakScore;
   return [...chosen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([root]) => root);
 }
+function resolveFileOpDir(op, home, geminiDir) {
+  if (op.kind === "search") {
+    const norm = op.path.replace(/\/+$/, "");
+    if (!isExcludedWorkspacePath(norm, home, geminiDir)) {
+      try {
+        if (statSync4(op.path).isDirectory()) return op.path;
+      } catch {
+      }
+    }
+  }
+  return dirname2(op.path);
+}
 function collectWorkspaceDirs(fileOps, commands) {
   const home = homedir3().replace(/\/+$/, "");
   const geminiDir = join5(home, ".gemini");
@@ -1995,20 +2034,11 @@ function collectWorkspaceDirs(fileOps, commands) {
     seen.add(norm);
     out.push(norm);
   };
-  const resolveOpDir = (op) => {
-    if (op.kind === "search") {
-      try {
-        if (statSync4(op.path).isDirectory()) return op.path;
-      } catch {
-      }
-    }
-    return dirname2(op.path);
-  };
   for (const activeOnly of [true, false]) {
     for (let i = fileOps.length - 1; i >= 0 && out.length < 60; i--) {
       const op = fileOps[i];
       if (Boolean(op.inActiveWindow) !== activeOnly) continue;
-      if (op.path && isAbsolute2(op.path)) push(resolveOpDir(op));
+      if (op.path && isAbsolute2(op.path)) push(resolveFileOpDir(op, home, geminiDir));
     }
     for (let i = commands.length - 1; i >= 0 && out.length < 60; i--) {
       const cmd = commands[i];
@@ -2019,9 +2049,11 @@ function collectWorkspaceDirs(fileOps, commands) {
   return out;
 }
 function inferWorkspaceRoots(fileOps, commands) {
+  const home = homedir3().replace(/\/+$/, "");
+  const geminiDir = join5(home, ".gemini");
   const candidates = [];
   for (const op of fileOps) {
-    if (op.path && isAbsolute2(op.path)) candidates.push(dirname2(op.path));
+    if (op.path && isAbsolute2(op.path)) candidates.push(resolveFileOpDir(op, home, geminiDir));
   }
   for (const cmd of commands) {
     if (cmd.cwd && isAbsolute2(cmd.cwd)) candidates.push(cmd.cwd);
@@ -2218,7 +2250,7 @@ function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], 
     for (const activeDir of cleanActiveDirs) {
       let curReal = resolveRealDir(activeDir);
       let depth = 0;
-      while (curReal && depth < 10 && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
+      while (curReal && depth < MAX_DIR_ASCEND_DEPTH && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
         if (!scannedSubDirs.has(curReal)) {
           scannedSubDirs.add(curReal);
           const relDir = relative(wsReal, curReal).replace(/\\/g, "/");
@@ -2268,30 +2300,7 @@ function loadRuleDetail(rulePath, workspaceRoots = [], activeDirs = []) {
     return null;
   }
   if (!targetReal.toLowerCase().endsWith(".md")) return null;
-  const extraDirs = [...activeDirs];
-  const candidateDirs = /* @__PURE__ */ new Set([dirname2(targetReal)]);
-  const linkDirReal = resolveRealDir(dirname2(rulePath));
-  if (linkDirReal) candidateDirs.add(linkDirReal);
-  for (const ws of workspaceRoots) {
-    if (!ws || !isAbsolute2(ws)) continue;
-    const wsReal = resolveRealDir(ws);
-    if (!wsReal) continue;
-    for (const candDir of candidateDirs) {
-      if (candDir !== wsReal && isPathWithinRoot(candDir, wsReal)) {
-        extraDirs.push(candDir);
-        const parentName = basename4(candDir);
-        if (parentName === "rules") {
-          const grand = dirname2(candDir);
-          const grandName = basename4(grand);
-          if (grandName === ".agent" || grandName === ".gemini") {
-            const ownerDir = dirname2(grand);
-            if (isPathWithinRoot(ownerDir, wsReal)) extraDirs.push(ownerDir);
-          }
-        }
-      }
-    }
-  }
-  const ref = getLocalConfigRef(workspaceRoots, true, extraDirs, false);
+  const ref = getLocalConfigRef(workspaceRoots, true, activeDirs, false);
   const matched = ref.rules.find((r) => {
     try {
       return realpathSync2(r.path) === targetReal;
@@ -3802,18 +3811,20 @@ function analyzeConversation(appData, convId, options = {}) {
     forceLocalConfig: options.forceLocalConfig === true,
     matchedToolOut: matchedToolByStep
   });
-  const offsetMap = /* @__PURE__ */ new Map();
-  for (const off of offsets) offsetMap.set(off.stepIndex, off);
-  setParseCache(path, {
-    key,
-    path,
-    sourceFile,
-    offsets,
-    offsetMap,
-    matchedToolByStep,
-    localConfigBuiltAt: includeCfg ? Date.now() : 0,
-    snapshot
-  });
+  if (options.cacheOnMiss !== false) {
+    const offsetMap = /* @__PURE__ */ new Map();
+    for (const off of offsets) offsetMap.set(off.stepIndex, off);
+    setParseCache(path, {
+      key,
+      path,
+      sourceFile,
+      offsets,
+      offsetMap,
+      matchedToolByStep,
+      localConfigBuiltAt: includeCfg ? Date.now() : 0,
+      snapshot
+    });
+  }
   return snapshot;
 }
 function loadStepDetail(appData, convId, stepIndex) {
@@ -4116,10 +4127,15 @@ function messageFingerprint(fromId, toId, text) {
   const norm = text.replace(/\s+/g, " ").trim().slice(0, 72);
   return `${fromId}->${toId}:${norm}`;
 }
-function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus, isSwarmMember = false) {
+var IN_FLIGHT_TAIL_MAX_AGE_MS = 30 * 6e4;
+var TERMINAL_STEP_STATUSES = /* @__PURE__ */ new Set(["CANCELLED", "CANCELED", "ABORTED", "ERROR", "FAILED"]);
+function deriveStatus(runState, hasError, killed, lastType, lastAssistantKind, lastTool, lastStatus, isSwarmMember = false, tailIsFresh = false) {
   if (killed) return "killed";
   if (runState === "RUN_STATE_RUNNING") return "running";
   if (hasError) return "failed";
+  const explicitlyIdle = Boolean(runState) && runState !== "RUN_STATE_UNSPECIFIED";
+  const hasInFlightTail = tailIsFresh && !TERMINAL_STEP_STATUSES.has((lastStatus || "").toUpperCase()) && (lastStatus === "RUNNING" || lastStatus === "PENDING" || lastType === "PLANNER_RESPONSE" && lastAssistantKind === "tool");
+  if (!explicitlyIdle && hasInFlightTail) return "running";
   if (isSwarmMember) return "waiting";
   if (lastType === "PLANNER_RESPONSE" && lastAssistantKind !== "tool") return "done";
   if (lastType === "GENERIC" && lastTool === "send_message" && lastStatus === "DONE") return "done";
@@ -4334,6 +4350,8 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     const promptTokens = snap?.summary.currentPromptTokens || 0;
     const contextWindow = snap?.summary.contextWindow || 1e6;
     const occupancyPct = contextWindow > 0 ? Math.min(100, promptTokens / contextWindow * 100) : 0;
+    const transcriptMtime = appData ? resolveTranscriptPath(appData, id)?.stat.mtime || 0 : 0;
+    const tailIsFresh = transcriptMtime > 0 && Date.now() - transcriptMtime <= IN_FLIGHT_TAIL_MAX_AGE_MS;
     agents.push({
       id,
       parentId: isRoot ? null : parentMap.get(id) ?? rootId,
@@ -4349,7 +4367,8 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         lastNode?.assistantKind,
         lastNode?.tool,
         lastNode?.status,
-        swarmMemberIds.has(id)
+        swarmMemberIds.has(id),
+        tailIsFresh
       ),
       duty: oneLine(snippet || meta?.summary || displayName, 140),
       hue: memberHueOf(idx, isRoot),
@@ -5072,20 +5091,35 @@ function readSwarmMembers(appData, convId) {
 function readSwarmChildIds(appData, convId) {
   return readSwarmMembers(appData, convId).map((m) => m.id);
 }
+var SUBAGENT_USAGE_CACHE_MAX = 1024;
+var subagentUsageCache = /* @__PURE__ */ new Map();
+function setSubagentUsageCache(id, entry) {
+  subagentUsageCache.delete(id);
+  subagentUsageCache.set(id, entry);
+  if (subagentUsageCache.size > SUBAGENT_USAGE_CACHE_MAX) {
+    const oldest = subagentUsageCache.keys().next().value;
+    if (oldest !== void 0) subagentUsageCache.delete(oldest);
+  }
+}
 function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
   if (!rootId || !ID_RE.test(rootId) || isUnsafeObjectKey(rootId)) return void 0;
   loadDiskCacheOnce();
   const convMetaMap = getAllCachedConvMeta();
-  const appDataCache = /* @__PURE__ */ new Map();
-  const locateAppData2 = (id) => {
-    if (appDataCache.has(id)) return appDataCache.get(id);
+  const locatedCache = /* @__PURE__ */ new Map();
+  const locateTranscript = (id) => {
+    if (locatedCache.has(id)) return locatedCache.get(id);
     for (const dir of appDataDirs) {
-      if (resolveTranscriptPath(dir, id)) {
-        appDataCache.set(id, dir);
-        return dir;
+      const resolved = resolveTranscriptPath(dir, id);
+      if (resolved) {
+        const info = {
+          appData: dir,
+          sig: `${resolved.path}:${resolved.stat.mtime}:${resolved.stat.size}:${resolved.stat.ino}`
+        };
+        locatedCache.set(id, info);
+        return info;
       }
     }
-    appDataCache.set(id, null);
+    locatedCache.set(id, null);
     return null;
   };
   const labelMap = /* @__PURE__ */ new Map();
@@ -5146,11 +5180,54 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
     }
     visited.add(cur.id);
     if (cur.id !== rootId) scannedChildren++;
-    const curAppData = locateAppData2(cur.id);
-    const curSnap = cur.snap ?? (curAppData ? analyzeConversation(curAppData, cur.id, { includeLocalConfig: false }) : null);
-    if (curSnap) {
-      for (const sub of curSnap.subagents) {
-        enqueueChild(sub.conversationId, sub.role || sub.typeName || void 0);
+    const located = locateTranscript(cur.id);
+    const curAppData = located?.appData ?? null;
+    let curUsage = null;
+    if (cur.snap) {
+      curUsage = {
+        sig: located?.sig || "",
+        billed: cur.snap.summary.totalBilledTokens,
+        input: cur.snap.summary.sessionInputTokens,
+        cacheRead: cur.snap.summary.sessionCacheReadTokens,
+        output: cur.snap.summary.totalOutputTokens,
+        shortModel: cur.snap.summary.shortModel,
+        subagents: cur.snap.subagents.map((sub) => ({
+          conversationId: sub.conversationId,
+          label: sub.role || sub.typeName || void 0
+        }))
+      };
+    } else if (located) {
+      const cached = subagentUsageCache.get(cur.id);
+      if (cached && cached.sig === located.sig) {
+        setSubagentUsageCache(cur.id, cached);
+        curUsage = cached;
+      } else {
+        const snap = analyzeConversation(located.appData, cur.id, {
+          includeLocalConfig: false,
+          cacheOnMiss: false
+        });
+        if (snap) {
+          curUsage = {
+            sig: located.sig,
+            billed: snap.summary.totalBilledTokens,
+            input: snap.summary.sessionInputTokens,
+            cacheRead: snap.summary.sessionCacheReadTokens,
+            output: snap.summary.totalOutputTokens,
+            shortModel: snap.summary.shortModel,
+            subagents: snap.subagents.map((sub) => ({
+              conversationId: sub.conversationId,
+              label: sub.role || sub.typeName || void 0
+            }))
+          };
+          setSubagentUsageCache(cur.id, curUsage);
+        }
+      }
+    } else {
+      subagentUsageCache.delete(cur.id);
+    }
+    if (curUsage) {
+      for (const sub of curUsage.subagents) {
+        enqueueChild(sub.conversationId, sub.label);
       }
     }
     const swarmDirs = curAppData ? [curAppData] : appDataDirs;
@@ -5180,12 +5257,12 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
     let output = 0;
     let shortModel = "";
     let deleted = false;
-    if (curSnap) {
-      billed = curSnap.summary.totalBilledTokens;
-      input = curSnap.summary.sessionInputTokens;
-      cacheRead = curSnap.summary.sessionCacheReadTokens;
-      output = curSnap.summary.totalOutputTokens;
-      shortModel = curSnap.summary.shortModel;
+    if (curUsage) {
+      billed = curUsage.billed;
+      input = curUsage.input;
+      cacheRead = curUsage.cacheRead;
+      output = curUsage.output;
+      shortModel = curUsage.shortModel;
     } else {
       const ledger = indexMap.get(cur.id);
       if (ledger) {
@@ -5750,11 +5827,15 @@ function syncSessionIntoInsights(appData, id, snap, mtime, size) {
   const existing = indexMap.get(id);
   if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
     const meta = peekCachedConvMeta(id);
-    const wsRoot = existing.workspaceRoot || snap.summary.workspaceRoot || void 0;
+    const wsRoot = snap.summary.workspaceRoot || existing.workspaceRoot || void 0;
+    let dirty = false;
+    if (wsRoot && existing.workspaceRoot !== wsRoot) {
+      existing.workspaceRoot = wsRoot;
+      dirty = true;
+    }
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
     const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
-    let dirty = false;
-    if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || !existing.projectId && meta?.projectId)) {
+    if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || proj.path && existing.projectPath !== proj.path || meta?.projectId && existing.projectId !== meta.projectId)) {
       existing.projectName = proj.name;
       if (proj.path) existing.projectPath = proj.path;
       if (meta?.projectId) existing.projectId = meta.projectId;
@@ -6004,7 +6085,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     if (isDeleted) deletedIds.add(id);
     const meta = isDeleted ? void 0 : convMetaMap.get(id);
     const pid = meta?.projectId || s.projectId;
-    if (pid && s.workspaceRoot) {
+    if (!isDeleted && pid && s.workspaceRoot) {
       registerProjectName(pid, s.workspaceRoot, false);
     }
     const metaParentId = sanitizeParentId(meta?.parentConversationId, id);
@@ -7605,8 +7686,13 @@ async function buildRecentList(appDataDirs, forceRefresh = false) {
     const meta = peekCachedConvMeta(item.id);
     if (meta?.archived) continue;
     if (meta?.parentConversationId) continue;
-    if (topReady && !isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
-      continue;
+    if (topReady) {
+      if (!isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
+        continue;
+      }
+    } else if (!isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
+      const diskSub = peekConversationSubagentInfo(item.appData, item.id);
+      if (diskSub.isSubagent || resolveParentIdFromLedger(item.id)) continue;
     }
     const wsRoot = peekConversationWorkspaceRoot(item.appData, item.id);
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);

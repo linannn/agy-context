@@ -361,18 +361,35 @@ export function FleetView(props: {
               ? `全队命中 ${allHit || '0%'} · 子代理命中 ${subHit}`
               : `缓存命中率 ${allHit || '0%'}`,
         };
+        const waitingCount = fleet.agents.filter((a) => a.status === 'waiting').length;
+        const blockedTaskCount = fleet.tasks.filter((t) => t.status === 'blocked').length;
+        const activeTaskCount = fleet.tasks.filter((t) => t.status === 'in_progress').length;
+        const headerStateClass =
+          fleet.stats.running > 0
+            ? 'running'
+            : blockedTaskCount > 0
+              ? 'blocked'
+              : waitingCount > 0 || activeTaskCount > 0
+                ? 'waiting'
+                : '';
         return (
           <header className="lc-pulse-header">
             <div className="lc-pulse-head-row">
               <h2 className="lc-pulse-title" title={headerTitle}>
                 {headerTitle}
               </h2>
-              <span className={`lc-pulse-state ${fleet.stats.running > 0 ? 'running' : ''}`}>
+              <span className={`lc-pulse-state ${headerStateClass}`}>
                 {fleet.stats.running > 0 ? (
                   <>
                     <i className="lc-live-dot" aria-hidden="true" />
                     {fleet.stats.running} 运行中
                   </>
+                ) : waitingCount > 0 ? (
+                  blockedTaskCount > 0 ? `${waitingCount} 待命 · ${blockedTaskCount} 阻塞` : `${waitingCount} 待命`
+                ) : blockedTaskCount > 0 ? (
+                  `${blockedTaskCount} 已阻塞`
+                ) : activeTaskCount > 0 ? (
+                  '进行中'
                 ) : (
                   '已结束'
                 )}

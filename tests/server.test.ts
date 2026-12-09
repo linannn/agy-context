@@ -85,6 +85,7 @@ import {
   resetUsageStateForTests,
   setUsageExecForTests,
 } from '../src/server/usage.ts';
+import { consumeReloadState } from '../src/client/hotReload.ts';
 import {
   flushUiPrefsForTests,
   getUiPrefs,
@@ -4975,12 +4976,22 @@ test('workspaceConfig resolves Git repo root over nested AGENTS.md, loads both r
     );
     assert.ok(cfg.rulesEstTokens <= HOST_RULES_AGGREGATE_BUDGET_TOKENS, 'aggregate rules budget must not exceed 20K tokens');
 
-    // Both root and nested rules load via loadRuleDetail; non-rule README.md remains blocked
-    const rootDetail = loadRuleDetail(rootRule, wsRoots);
+    // Root & discovered nested rules load via loadRuleDetail; non-rule README.md & undiscovered sibling rules stay blocked
+    const otherPkg = join(repo, 'packages', 'other');
+    mkdirSync(otherPkg, { recursive: true });
+    const otherPkgRule = join(otherPkg, 'AGENTS.md');
+    writeFileSync(otherPkgRule, '# Undiscovered sibling package rule\n');
+
+    const rootDetail = loadRuleDetail(rootRule, wsRoots, activeDirs);
     assert.ok(rootDetail?.found && rootDetail.content.includes('Root rules'));
-    const pkgDetail = loadRuleDetail(pkgRule, wsRoots);
+    const pkgDetail = loadRuleDetail(pkgRule, wsRoots, activeDirs);
     assert.ok(pkgDetail?.found && pkgDetail.bytes === 96_000);
-    assert.equal(loadRuleDetail(pkgReadme, wsRoots), null, 'non-rule README.md inside repo must stay rejected');
+    assert.equal(loadRuleDetail(pkgReadme, wsRoots, activeDirs), null, 'non-rule README.md inside repo must stay rejected');
+    assert.equal(
+      loadRuleDetail(otherPkgRule, wsRoots, activeDirs),
+      null,
+      'sibling package rule outside session activeDirs must not be expanded into allowlist',
+    );
 
     // Intra-workspace symlinked nested rule & newly created rule must load immediately without stale 30s cache 404
     const sharedDir = join(repo, 'docs');
@@ -4991,13 +5002,47 @@ test('workspaceConfig resolves Git repo root over nested AGENTS.md, loads both r
     mkdirSync(nestedRulesDir, { recursive: true });
     const symlinkedRule = join(nestedRulesDir, 'shared.md');
     symlinkSync(sharedRuleTarget, symlinkedRule);
-    const symDetail = loadRuleDetail(symlinkedRule, wsRoots);
+    const symDetail = loadRuleDetail(symlinkedRule, wsRoots, activeDirs);
     assert.ok(symDetail?.found && symDetail.content.includes('Shared web guideline'), 'intra-workspace symlinked nested rule must load');
 
     // Editing an existing rule immediately reflects fresh bytes & estTokens in loadRuleDetail
     writeFileSync(rootRule, '# Root rules updated\n'.repeat(20));
-    const refreshedRoot = loadRuleDetail(rootRule, wsRoots);
+    const refreshedRoot = loadRuleDetail(rootRule, wsRoots, activeDirs);
     assert.ok(refreshedRoot?.found && refreshedRoot.bytes > rootDetail.bytes && refreshedRoot.estTokens > rootDetail.estTokens);
+
+    // Directory-scoped search at repo root itself and deep (13-level) Java paths both resolve repo root & rules
+    const searchRootOps = [
+      {
+        seq: 2,
+        turn: 1,
+        step: 2,
+        time: 2,
+        kind: 'search' as const,
+        tool: 'find_by_name',
+        path: repo,
+        name: 'repo',
+        uri: null,
+        added: 0,
+        removed: 0,
+        err: false,
+        tokens: 10,
+        inActiveWindow: true,
+      },
+    ];
+    assert.deepEqual(inferWorkspaceRoots(searchRootOps, []), [repo], 'directory search on repo root must resolve repo itself');
+
+    const deepDir = join(repo, 'src', 'main', 'java', 'com', 'acme', 'platform', 'service', 'order', 'v2', 'impl', 'detail', 'sub');
+    mkdirSync(deepDir, { recursive: true });
+    const deepRule = join(deepDir, 'AGENTS.md');
+    const deepJavaFile = join(deepDir, 'OrderHandler.java');
+    writeFileSync(deepRule, '# Deep Java rule\n');
+    writeFileSync(deepJavaFile, 'class OrderHandler {}\n');
+    const deepOps = [{ ...fileOps[0], path: deepJavaFile, name: 'OrderHandler.java' }];
+    const deepRoots = inferWorkspaceRoots(deepOps, []);
+    assert.deepEqual(deepRoots, [repo], '13-level deep Java file must still resolve .git repo root');
+    const deepCfg = getLocalConfigRef(deepRoots, true, collectWorkspaceDirs(deepOps, []));
+    assert.ok(deepCfg.rules.some((r) => r.path === rootRule), 'root rule must be discovered from deep Java path');
+    assert.ok(deepCfg.rules.some((r) => r.path === deepRule), 'deep directory rule must be discovered from deep Java path');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -5220,5 +5265,457 @@ test('refreshConversationList clears loaded flag on first-page RPC 503 failure w
     if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
     else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+});
+
+test('summarizeSessionSubagentUsage caches 68+ subagents without thrashing parseCache or rereading unchanged files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-sub68-cache-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'data');
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const appData = join(root, 'antigravity');
+    const rootId = '55550000-0000-4000-8000-000000000000';
+    const writeConv = (id: string, rows: Array<Record<string, unknown>>) => {
+      const dir = join(appData, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'transcript.jsonl');
+      writeFileSync(file, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+      return file;
+    };
+
+    const ts = '2026-12-09T11:00:00Z';
+    const rootRows: Array<Record<string, unknown>> = [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'launch 68 subagents' },
+    ];
+    let stepIdx = 1;
+    const childPaths: string[] = [];
+    for (let i = 1; i <= 68; i++) {
+      const cid = `55550000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      rootRows.push({
+        step_index: stepIdx++,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: `W${i}`, TypeName: 'research' } }],
+      });
+      rootRows.push({
+        step_index: stepIdx++,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: ts,
+        content: `{"conversationId":"${cid}"}`,
+      });
+      const p = writeConv(cid, [
+        {
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: ts,
+          model: 'gemini-3-flash',
+          input_tokens: 100,
+          cache_read_tokens: 0,
+          output_tokens: 10,
+          content: `done ${i}`,
+        },
+      ]);
+      childPaths.push(p);
+    }
+    writeConv(rootId, rootRows);
+
+    const rootSnap1 = analyzeConversation(appData, rootId, { includeLocalConfig: false });
+    assert.ok(rootSnap1);
+    const sum1 = summarizeSessionSubagentUsage([appData], rootId, rootSnap1);
+    assert.ok(sum1);
+    assert.equal(sum1.count, 68);
+    assert.equal(sum1.billedTokens, 68 * 110);
+
+    // Root snapshot must remain resident in parseCache (not evicted by 68 child scans)
+    const rootSnap2 = analyzeConversation(appData, rootId, { includeLocalConfig: false });
+    assert.strictEqual(rootSnap2, rootSnap1, '68 child subagent scans must not evict root snapshot from parseCache');
+
+    // Unchanged child transcripts must be served from lightweight usage cache with 0 file reads
+    const lockedChild = childPaths[0];
+    chmodSync(lockedChild, 0o000);
+    try {
+      const sum2 = summarizeSessionSubagentUsage([appData], rootId, rootSnap2);
+      assert.ok(sum2);
+      assert.equal(sum2.count, 68);
+      assert.equal(sum2.billedTokens, 68 * 110);
+    } finally {
+      chmodSync(lockedChild, 0o644);
+    }
+
+    // Modifying one child transcript invalidates only that child's cache signature
+    const updatedId = `55550000-0000-4000-8000-${String(1).padStart(12, '0')}`;
+    writeConv(updatedId, [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-flash',
+        input_tokens: 200,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+        content: 'updated 1',
+      },
+    ]);
+    const sum3 = summarizeSessionSubagentUsage([appData], rootId, rootSnap2);
+    assert.ok(sum3);
+    assert.equal(sum3.billedTokens, 67 * 110 + 210);
+  } finally {
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Insights v11 disk cache upgrades legacy nested workspaceRoot to .git repo root without force refresh', () => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-v11-upgrade-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const repo = join(root, 'project');
+    const nested = join(repo, 'packages', 'nestedpkg');
+    mkdirSync(join(repo, '.git'), { recursive: true });
+    mkdirSync(nested, { recursive: true });
+    const nestedFile = join(nested, 'index.ts');
+    writeFileSync(nestedFile, 'export const v = 1;\n');
+
+    const appData = join(root, 'antigravity');
+    const convId = '66660000-0000-4000-8000-000000000001';
+    const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const ts = new Date().toISOString();
+    const transcriptFile = join(logsDir, 'transcript.jsonl');
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'check nested' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: ts,
+          model: 'gemini-3-pro',
+          input_tokens: 500,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+          tool_calls: [{ name: 'read_file', args: { Path: nestedFile } }],
+        }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', created_at: ts, content: 'export const v = 1;' }),
+      ].join('\n') + '\n',
+    );
+    const st = statSync(transcriptFile);
+    const dayKey = toLocalDateKey(st.mtimeMs);
+    const hourKey = `${dayKey} 12`;
+
+    // Seed legacy v11 ledger pointing workspaceRoot/projectName at nestedpkg
+    writeFileSync(
+      join(dataDir, 'insights-cache.v11.json'),
+      JSON.stringify({
+        version: 11,
+        savedAt: Date.now(),
+        sessions: {
+          [convId]: {
+            id: convId,
+            mtime: st.mtimeMs,
+            size: st.size,
+            createdAt: st.mtimeMs,
+            updatedAt: st.mtimeMs,
+            model: 'gemini-3-pro',
+            shortModel: 'Gemini 3 Pro',
+            turns: 1,
+            steps: 3,
+            billedTokens: 550,
+            inputTokens: 500,
+            cacheReadTokens: 0,
+            outputTokens: 50,
+            currentPromptTokens: 500,
+            contextWindow: 1_000_000,
+            cacheHitRate: 0,
+            compactions: 0,
+            activeMs: 1000,
+            llmMs: 500,
+            toolBusyMs: 200,
+            overheadMs: 300,
+            idleCarvedMs: 0,
+            wallMs: 1000,
+            llmCalls: 1,
+            toolCalls: 1,
+            breakdown: emptyBreakdown(),
+            billedSlices: {
+              system: 0,
+              checkpoint: 0,
+              user: 0,
+              inject: 0,
+              skill: 0,
+              assistant: 0,
+              tool: 0,
+              output: 50,
+            },
+            lastUser: 'check nested',
+            firstSnippet: 'check nested',
+            workspaceRoot: nested,
+            projectName: 'nestedpkg',
+            projectPath: nested,
+            daily: { [dayKey]: { billedTokens: 550, turns: 1, userTurns: 1, toolCalls: 1 } },
+            hourly: { [hourKey]: { billedTokens: 550, turns: 1, toolCalls: 1 } },
+            skills: {},
+            skillTokens: {},
+            tools: {},
+            toolTokens: {},
+            cmds: {},
+            cmdDurationMs: {},
+            models: {
+              'gemini-3-pro': {
+                shortName: 'Gemini 3 Pro',
+                tokens: 550,
+                inputTokens: 500,
+                cacheReadTokens: 0,
+                outputTokens: 50,
+                thinkingTokens: 0,
+                llmMs: 500,
+                calls: 1,
+              },
+            },
+            cacheSurvival: {},
+          },
+        },
+      }),
+    );
+
+    const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
+    assert.ok(snap);
+    assert.equal(snap.summary.workspaceRoot, repo);
+    syncSessionIntoInsights(appData, convId, snap, st.mtimeMs, st.size);
+
+    const insights = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: false });
+    const card = insights.sessions.find((s) => s.id === convId);
+    assert.ok(card);
+    assert.equal(card.project, 'project', 'upgraded Insights session must report git repo root project name');
+    assert.ok(
+      insights.projects.some((p) => p.name === 'project') && !insights.projects.some((p) => p.name === 'nestedpkg'),
+      'Insights project leaderboard must use upgraded repo root rather than legacy nestedpkg',
+    );
+  } finally {
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildFleetSnapshot treats Swarm member with in-flight tool call and no RPC state as running', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-swarm-inflight-'));
+  try {
+    const appData = join(root, 'antigravity');
+    const coordId = '77770000-0000-4000-8000-000000000001';
+    const activeWorkerId = '77770000-0000-4000-8000-000000000002';
+    const standbyWorkerId = '77770000-0000-4000-8000-000000000003';
+    const ts = '2026-12-09T11:30:00Z';
+
+    const writeConv = (id: string, rows: Array<Record<string, unknown>>) => {
+      const dir = join(appData, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+    };
+
+    writeConv(coordId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: '/swarm build' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 600, cache_read_tokens: 0, output_tokens: 30, content: 'waiting' },
+    ]);
+    // Last step is PLANNER_RESPONSE invoking run_command with no tool result yet
+    writeConv(activeWorkerId, [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 900,
+        cache_read_tokens: 0,
+        output_tokens: 40,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+      },
+    ]);
+    writeConv(standbyWorkerId, [
+      { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 500, cache_read_tokens: 0, output_tokens: 20, content: 'standing by' },
+    ]);
+
+    const staleWorkerId = '77770000-0000-4000-8000-000000000004';
+    const cancelledWorkerId = '77770000-0000-4000-8000-000000000005';
+    writeConv(staleWorkerId, [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 900,
+        cache_read_tokens: 0,
+        output_tokens: 40,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+      },
+    ]);
+    const staleFile = join(appData, 'brain', staleWorkerId, '.system_generated', 'logs', 'transcript.jsonl');
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    utimesSync(staleFile, twoHoursAgo, twoHoursAgo);
+
+    writeConv(cancelledWorkerId, [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        status: 'CANCELLED',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 900,
+        cache_read_tokens: 0,
+        output_tokens: 40,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'pnpm test' } }],
+      },
+    ]);
+
+    const swarmDir = join(appData, 'brain', coordId, '.system_generated', 'swarm');
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'In-flight Swarm',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator' },
+          runner: { conversation_id: activeWorkerId, role: 'worker' },
+          standby: { conversation_id: standbyWorkerId, role: 'worker' },
+          stale: { conversation_id: staleWorkerId, role: 'worker' },
+          cancelled: { conversation_id: cancelledWorkerId, role: 'worker' },
+        },
+      }),
+    );
+
+    const fleet = await buildFleetSnapshot([appData], coordId, { force: true });
+    const runner = fleet.agents.find((a) => a.id === activeWorkerId);
+    const standby = fleet.agents.find((a) => a.id === standbyWorkerId);
+    const stale = fleet.agents.find((a) => a.id === staleWorkerId);
+    const cancelled = fleet.agents.find((a) => a.id === cancelledWorkerId);
+    assert.equal(runner?.status, 'running', 'Swarm member with fresh unreturned run_command must be running');
+    assert.equal(standby?.status, 'waiting', 'completed standby Swarm member must remain waiting');
+    assert.equal(stale?.status, 'waiting', 'stale (>30m) interrupted tool call without RPC must not stick in running');
+    assert.equal(cancelled?.status, 'waiting', 'CANCELLED tool call without RPC must not be marked running');
+    assert.equal(fleet.stats.running, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extractCommandRecords parses fast_run_checks names containing colon + space in compact and shrunk output', () => {
+  const args = {
+    commands: [
+      { name: 'web: typecheck', command: 'pnpm -C web typecheck' },
+      { name: 'web: lint', command: 'pnpm -C web lint' },
+      { name: 'web: test', command: 'pnpm -C web test' },
+    ],
+  };
+  const output = [
+    'Checks: 2/3 passed, 1 failed',
+    '- [PASS 120ms] web: typecheck (`pnpm -C web typecheck`): ok',
+    '- [PASS 85ms] web: lint: 0 warnings',
+    '## [FAIL (exit 7) 340ms] web: test',
+    'assertion failed',
+  ].join('\n');
+
+  const recs = extractCommandRecords({
+    seq: 1,
+    turn: 1,
+    step: 1,
+    time: 1000,
+    toolName: 'mcp_agy-fast_fast_run_checks',
+    args,
+    output,
+    error: '',
+    status: 'DONE',
+    tokens: 90,
+    chars: 300,
+    inActiveWindow: true,
+  });
+  assert.equal(recs.length, 3);
+  assert.equal(recs[0].status, 'completed');
+  assert.equal(recs[0].exitCode, 0);
+  assert.equal(recs[0].durationMs, 120);
+  assert.equal(recs[1].status, 'completed');
+  assert.equal(recs[1].exitCode, 0);
+  assert.equal(recs[1].durationMs, 85);
+  assert.equal(recs[2].status, 'failed');
+  assert.equal(recs[2].exitCode, 7);
+});
+
+test('matchesInspectorExactFilter supports excludePending for treemap drill-down while keeping list ranking inclusive', () => {
+  const nodes = [
+    { type: 'GENERIC', cat: 'tool' as const, tool: 'read_file', label: 'read_file', pending: false },
+    { type: 'GENERIC', cat: 'tool' as const, tool: 'read_file', label: 'read_file', pending: false },
+    { type: 'GENERIC', cat: 'tool' as const, tool: 'read_file', label: 'read_file', pending: true },
+  ];
+  const fromList = nodes.filter((n) => matchesInspectorExactFilter(n, { kind: 'tool', name: 'read_file' }));
+  const fromTreemap = nodes.filter((n) =>
+    matchesInspectorExactFilter(n, { kind: 'tool', name: 'read_file', excludePending: true }),
+  );
+  assert.equal(fromList.length, 3);
+  assert.equal(fromTreemap.length, 2);
+});
+
+test('consumeReloadState restores manualConv UUID or empty auto-follow mode and rejects malformed IDs', () => {
+  const prevStorage = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  const store = new Map<string, string>();
+  (globalThis as { sessionStorage?: Storage }).sessionStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (k: string) => store.get(k) ?? null,
+    key: (i: number) => [...store.keys()][i] ?? null,
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+  };
+
+  try {
+    const betaId = '88880000-0000-4000-8000-000000000002';
+    store.set(
+      'agy-context:hot-reload-state:v1',
+      JSON.stringify({ tab: 'timeline', preset: '30d', manualConv: betaId }),
+    );
+    const restored = consumeReloadState(['overview', 'timeline'], ['today', '7d', '30d', 'all']);
+    assert.equal(restored.tab, 'timeline');
+    assert.equal(restored.preset, '30d');
+    assert.equal(restored.manualConv, betaId);
+
+    store.set('agy-context:hot-reload-state:v1', JSON.stringify({ tab: 'overview', preset: '7d', manualConv: '' }));
+    const autoFollow = consumeReloadState(['overview', 'timeline'], ['today', '7d', '30d', 'all']);
+    assert.equal(autoFollow.manualConv, '');
+
+    store.set(
+      'agy-context:hot-reload-state:v1',
+      JSON.stringify({ tab: 'overview', preset: '7d', manualConv: '../not-a-uuid' }),
+    );
+    const bad = consumeReloadState(['overview', 'timeline'], ['today', '7d', '30d', 'all']);
+    assert.equal(bad.manualConv, undefined);
+  } finally {
+    if (prevStorage === undefined) delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+    else (globalThis as { sessionStorage?: Storage }).sessionStorage = prevStorage;
   }
 });

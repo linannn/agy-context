@@ -266,7 +266,10 @@ function parseFastFailBadge(badge: string): { status: CommandStatus; exitCode?: 
   return { status: 'unknown', exitCode: undefined };
 }
 
-function parseFastRunChecksOutput(output: string): {
+function parseFastRunChecksOutput(
+  output: string,
+  expectedNames: readonly string[] = [],
+): {
   byName: Map<string, ParsedFastCheckOutcome[]>;
   ordered: ParsedFastCheckOutcome[];
   allPassedSummary: boolean;
@@ -274,6 +277,7 @@ function parseFastRunChecksOutput(output: string): {
   const byName = new Map<string, ParsedFastCheckOutcome[]>();
   const ordered: ParsedFastCheckOutcome[] = [];
   if (!output) return { byName, ordered, allPassedSummary: false };
+  const expectedByLen = [...new Set(expectedNames.filter(Boolean))].sort((a, b) => b.length - a.length);
 
   const push = (entry: ParsedFastCheckOutcome): void => {
     ordered.push(entry);
@@ -299,17 +303,35 @@ function parseFastRunChecksOutput(output: string): {
     }
 
     // Compact PASS: "- [PASS 123ms] name (`cmd`): ...", shrunk "- [PASS 123ms] name: ...", or bare "- [PASS 123ms] name"
-    const compactPass = /^- \[PASS\s+(\d+)ms\]\s+(.+?)(?:\s+\(`|:\s|$)/.exec(line);
-    if (compactPass) {
-      const name = compactPass[2].trim();
-      const dur = Number.parseInt(compactPass[1], 10);
-      push({
-        name,
-        status: 'completed',
-        exitCode: 0,
-        durationMs: Number.isFinite(dur) ? dur : undefined,
-        hasStderr: false,
-      });
+    const compactPassHead = /^- \[PASS\s+(\d+)ms\]\s+(.+)$/.exec(line);
+    if (compactPassHead) {
+      const dur = Number.parseInt(compactPassHead[1], 10);
+      const rest = compactPassHead[2].trim();
+      let name = '';
+      for (const exp of expectedByLen) {
+        if (rest === exp || rest.startsWith(`${exp} (\``) || rest.startsWith(`${exp}: `)) {
+          name = exp;
+          break;
+        }
+      }
+      if (!name) {
+        const cmdIdx = rest.indexOf(' (`');
+        if (cmdIdx > 0) {
+          name = rest.slice(0, cmdIdx).trim();
+        } else {
+          const colonIdx = rest.indexOf(': ');
+          name = (colonIdx > 0 ? rest.slice(0, colonIdx) : rest).trim();
+        }
+      }
+      if (name) {
+        push({
+          name,
+          status: 'completed',
+          exitCode: 0,
+          durationMs: Number.isFinite(dur) ? dur : undefined,
+          hasStderr: false,
+        });
+      }
       continue;
     }
 
@@ -448,7 +470,15 @@ export function extractCommandRecords(input: {
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
     const outerErr = status === 'ERROR' || Boolean(error);
-    const parsedBatch = parseFastRunChecksOutput(output);
+    const expectedNames = list
+      .map((item, idx) => {
+        const cmd = typeof item?.command === 'string' ? item.command.trim() : '';
+        if (!cmd) return '';
+        const explicitName = typeof item.name === 'string' ? item.name.trim() : '';
+        return explicitName || `check-${idx + 1}`;
+      })
+      .filter(Boolean);
+    const parsedBatch = parseFastRunChecksOutput(output, expectedNames);
     const consumed = new Set<ParsedFastCheckOutcome>();
     const takeOutcome = (expectedName: string): ParsedFastCheckOutcome | undefined => {
       const bucket = parsedBatch.byName.get(expectedName);

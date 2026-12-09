@@ -145,6 +145,8 @@ export function projectNameFromWorkspaceRoot(rootPath: string): string {
   return basename(clean) || clean;
 }
 
+const MAX_DIR_ASCEND_DEPTH = 24;
+
 export function registerProjectName(
   projectId: string | undefined,
   workspaceRoot: string | undefined,
@@ -154,9 +156,11 @@ export function registerProjectName(
   const name = projectNameFromWorkspaceRoot(workspaceRoot);
   if (!name) return;
   const prev = projectRegistry.get(projectId);
-  if (!prev || (authoritative && !prev.authoritative)) {
+  const promotesToAncestorRoot =
+    Boolean(prev?.path) && prev!.path !== workspaceRoot && isUnderDir(prev!.path, workspaceRoot);
+  if (!prev || promotesToAncestorRoot || (authoritative && !prev.authoritative)) {
     projectRegistry.delete(projectId);
-    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative });
+    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative: authoritative || Boolean(prev?.authoritative) });
     if (projectRegistry.size > PROJECT_REGISTRY_MAX) {
       const oldest = projectRegistry.keys().next().value;
       if (oldest !== undefined) projectRegistry.delete(oldest);
@@ -227,7 +231,7 @@ function inferWorkspaceRootsFromPaths(candidates: readonly string[]): string[] {
     let foundRepo = false;
     let firstConfig = '';
     let firstWeak = '';
-    for (let depth = 0; depth < 10; depth++) {
+    for (let depth = 0; depth < MAX_DIR_ASCEND_DEPTH; depth++) {
       if (!cur || cur === '/' || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
       const st = probeDir(cur);
       if (st === 'repo') {
@@ -261,6 +265,20 @@ function inferWorkspaceRootsFromPaths(candidates: readonly string[]): string[] {
     .map(([root]) => root);
 }
 
+function resolveFileOpDir(op: FileOpRecord, home: string, geminiDir: string): string {
+  if (op.kind === 'search') {
+    const norm = op.path.replace(/\/+$/, '');
+    if (!isExcludedWorkspacePath(norm, home, geminiDir)) {
+      try {
+        if (statSync(op.path).isDirectory()) return op.path;
+      } catch {
+        // fall through to dirname
+      }
+    }
+  }
+  return dirname(op.path);
+}
+
 export function collectWorkspaceDirs(fileOps: readonly FileOpRecord[], commands: readonly CommandRecord[]): string[] {
   const home = homedir().replace(/\/+$/, '');
   const geminiDir = join(home, '.gemini');
@@ -274,22 +292,12 @@ export function collectWorkspaceDirs(fileOps: readonly FileOpRecord[], commands:
     seen.add(norm);
     out.push(norm);
   };
-  const resolveOpDir = (op: FileOpRecord): string => {
-    if (op.kind === 'search') {
-      try {
-        if (statSync(op.path).isDirectory()) return op.path;
-      } catch {
-        // fall through to dirname
-      }
-    }
-    return dirname(op.path);
-  };
   // Prioritize active-window newest ops first so long sessions never drop recent monorepo subdirs
   for (const activeOnly of [true, false]) {
     for (let i = fileOps.length - 1; i >= 0 && out.length < 60; i--) {
       const op = fileOps[i];
       if (Boolean(op.inActiveWindow) !== activeOnly) continue;
-      if (op.path && isAbsolute(op.path)) push(resolveOpDir(op));
+      if (op.path && isAbsolute(op.path)) push(resolveFileOpDir(op, home, geminiDir));
     }
     for (let i = commands.length - 1; i >= 0 && out.length < 60; i--) {
       const cmd = commands[i];
@@ -301,9 +309,11 @@ export function collectWorkspaceDirs(fileOps: readonly FileOpRecord[], commands:
 }
 
 export function inferWorkspaceRoots(fileOps: readonly FileOpRecord[], commands: readonly CommandRecord[]): string[] {
+  const home = homedir().replace(/\/+$/, '');
+  const geminiDir = join(home, '.gemini');
   const candidates: string[] = [];
   for (const op of fileOps) {
-    if (op.path && isAbsolute(op.path)) candidates.push(dirname(op.path));
+    if (op.path && isAbsolute(op.path)) candidates.push(resolveFileOpDir(op, home, geminiDir));
   }
   for (const cmd of commands) {
     if (cmd.cwd && isAbsolute(cmd.cwd)) candidates.push(cmd.cwd);
@@ -539,7 +549,7 @@ export function getLocalConfigRef(
     for (const activeDir of cleanActiveDirs) {
       let curReal = resolveRealDir(activeDir);
       let depth = 0;
-      while (curReal && depth < 10 && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
+      while (curReal && depth < MAX_DIR_ASCEND_DEPTH && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
         if (!scannedSubDirs.has(curReal)) {
           scannedSubDirs.add(curReal);
           const relDir = relative(wsReal, curReal).replace(/\\/g, '/');
@@ -599,34 +609,9 @@ export function loadRuleDetail(
   }
   if (!targetReal.toLowerCase().endsWith('.md')) return null;
 
-  // Strict allowlist + realpath containment: only read files discovered by getLocalConfigRef within allowed roots
-  const extraDirs: string[] = [...activeDirs];
-  const candidateDirs = new Set<string>([dirname(targetReal)]);
-  const linkDirReal = resolveRealDir(dirname(rulePath));
-  if (linkDirReal) candidateDirs.add(linkDirReal);
-
-  for (const ws of workspaceRoots) {
-    if (!ws || !isAbsolute(ws)) continue;
-    const wsReal = resolveRealDir(ws);
-    if (!wsReal) continue;
-    for (const candDir of candidateDirs) {
-      if (candDir !== wsReal && isPathWithinRoot(candDir, wsReal)) {
-        // Handle both dir/AGENTS.md and dir/.agent/rules/foo.md (including intra-workspace symlinks)
-        extraDirs.push(candDir);
-        const parentName = basename(candDir);
-        if (parentName === 'rules') {
-          const grand = dirname(candDir);
-          const grandName = basename(grand);
-          if (grandName === '.agent' || grandName === '.gemini') {
-            const ownerDir = dirname(grand);
-            if (isPathWithinRoot(ownerDir, wsReal)) extraDirs.push(ownerDir);
-          }
-        }
-      }
-    }
-  }
-  // Always read fresh rule metadata without polluting the session localConfigCache with one-off keys
-  const ref = getLocalConfigRef(workspaceRoots, true, extraDirs, false);
+  // Strict allowlist + realpath containment: only read files discovered for this session's
+  // (workspaceRoots, activeDirs) scope — never expand discovery using the untrusted rulePath input.
+  const ref = getLocalConfigRef(workspaceRoots, true, activeDirs, false);
   const matched = ref.rules.find((r) => {
     try {
       return realpathSync(r.path) === targetReal;
