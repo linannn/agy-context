@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -13,10 +13,9 @@ const CONFIG_FILENAME = 'cache-guard.json';
 
 let cachedSettings: CacheGuardSettings | null = null;
 let loadedFromPath: string | null = null;
+let loadedStatKey: string | null = null;
 let writeSeq = 0;
-let writeInFlight = false;
-let writePending: { path: string; payload: DiskCacheGuardConfig } | null = null;
-let writePromise: Promise<void> | null = null;
+let writeChain: Promise<void> = Promise.resolve();
 
 /**
  * Resolve the shared plugin data directory visible to both the PreInvocation hook (`PLUGIN_DATA`)
@@ -62,10 +61,23 @@ export function readCacheGuardSettingsSync(configFilePath?: string): CacheGuardS
   return { ...DEFAULT_CACHE_GUARD_SETTINGS };
 }
 
-function loadSettingsOnce(): CacheGuardSettings {
+function statSignature(p: string): string {
+  try {
+    const st = statSync(p, { bigint: true });
+    return `${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function loadSettings(): CacheGuardSettings {
   const p = cacheGuardConfigPath();
-  if (cachedSettings && loadedFromPath === p) return cachedSettings;
+  const sig = statSignature(p);
+  if (cachedSettings && loadedFromPath === p && loadedStatKey === sig) {
+    return cachedSettings;
+  }
   loadedFromPath = p;
+  loadedStatKey = sig;
   cachedSettings = readCacheGuardSettingsSync(p);
   return cachedSettings;
 }
@@ -86,53 +98,35 @@ async function writeConfigAtomically(path: string, payload: DiskCacheGuardConfig
   }
 }
 
-function scheduleWrite(path: string, payload: DiskCacheGuardConfig): Promise<void> {
-  writePending = { path, payload };
-  if (writeInFlight && writePromise) return writePromise;
-  writeInFlight = true;
-  let run!: Promise<void>;
-  run = (async () => {
-    try {
-      while (writePending) {
-        const next = writePending;
-        writePending = null;
-        try {
-          await writeConfigAtomically(next.path, next.payload);
-        } catch {
-          // best-effort persistence; never crash sidecar
-        }
-      }
-    } finally {
-      writeInFlight = false;
-      if (writePromise === run) writePromise = null;
-    }
-  })();
-  writePromise = run;
+export function getCacheGuardSettings(): CacheGuardSettings {
+  return { ...loadSettings() };
+}
+
+export function updateCacheGuardSettings(patch: Record<string, unknown>): Promise<CacheGuardSettings> {
+  const run = writeChain.then(async () => {
+    const cur = loadSettings();
+    const next = sanitizeCacheGuardSettings(patch, cur);
+    const p = cacheGuardConfigPath();
+    await writeConfigAtomically(p, { version: 1, ...next });
+    cachedSettings = next;
+    loadedFromPath = p;
+    loadedStatKey = statSignature(p);
+    return { ...next };
+  });
+  writeChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
   return run;
 }
 
-export function getCacheGuardSettings(): CacheGuardSettings {
-  return { ...loadSettingsOnce() };
-}
-
-export async function updateCacheGuardSettings(patch: Record<string, unknown>): Promise<CacheGuardSettings> {
-  const cur = loadSettingsOnce();
-  const next = sanitizeCacheGuardSettings(patch, cur);
-  const p = cacheGuardConfigPath();
-  cachedSettings = next;
-  loadedFromPath = p;
-  await scheduleWrite(p, { version: 1, ...next });
-  return { ...next };
-}
-
 export async function flushCacheGuardSettingsForTests(): Promise<void> {
-  while (writePromise) {
-    await writePromise;
-  }
+  await writeChain;
 }
 
 export function resetCacheGuardSettingsForTests(): void {
   cachedSettings = null;
   loadedFromPath = null;
-  writePending = null;
+  loadedStatKey = null;
+  writeChain = Promise.resolve();
 }

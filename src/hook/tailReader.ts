@@ -19,7 +19,6 @@ export interface CheckpointAnchor {
 
 export interface TranscriptTailSummary {
   sourcePath: string;
-  firstStep: { type: string; source: string } | null;
   /** True when the latest turn-defining step is USER_INPUT(USER_EXPLICIT) (PreInvocation new turn). */
   isNewUserTurn: boolean;
   /** True when the trailing step is a completed final PLANNER_RESPONSE without tool_calls (PostInvocation final reply). */
@@ -99,28 +98,6 @@ export function resolveFullTranscriptPath(transcriptPath: string): string {
   return '';
 }
 
-function readFirstStep(fd: number, fileSize: number): { type: string; source: string } | null {
-  const headLen = Math.min(fileSize, 8192);
-  if (headLen <= 0) return null;
-  const buf = Buffer.allocUnsafe(headLen);
-  const n = readSync(fd, buf, 0, headLen, 0);
-  if (n <= 0) return null;
-  const text = buf.subarray(0, n).toString('utf-8').replace(/^\uFEFF/, '');
-  const nl = text.indexOf('\n');
-  const firstLine = (nl >= 0 ? text.slice(0, nl) : text).trim();
-  if (!firstLine) return null;
-  try {
-    const obj = JSON.parse(firstLine) as Record<string, unknown>;
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-    return {
-      type: typeof obj.type === 'string' ? obj.type : '',
-      source: typeof obj.source === 'string' ? obj.source : '',
-    };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Extract the full JSONL line containing `hitOffset` inside a file using a bounded read.
  */
@@ -177,10 +154,11 @@ function findLatestCheckpointBefore(fd: number, fileSize: number, beforeByteOffs
     const buf = Buffer.allocUnsafe(len);
     const n = readSync(fd, buf, 0, len, start);
     if (n <= 0) break;
+    const slice = buf.subarray(0, n);
 
     let searchFrom = Math.min(n - 1, end - start);
     while (searchFrom >= 0) {
-      const idx = buf.lastIndexOf(CHECKPOINT_NEEDLE, searchFrom);
+      const idx = slice.lastIndexOf(CHECKPOINT_NEEDLE, searchFrom);
       if (idx === -1) break;
       const absPos = start + idx;
       if (absPos < beforeByteOffset) {
@@ -208,11 +186,12 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
     if (!st.isFile() || st.size <= 0) return null;
     fd = openSync(sourcePath, 'r');
 
-    const firstStep = readFirstStep(fd, st.size);
-
     let windowBytes = Math.min(st.size, INITIAL_TAIL_BYTES);
     let isNewUserTurn = false;
     let isFinalReplyTurn = false;
+    let trailingNonMetaType = '';
+    let trailingPlannerNoTools = false;
+    let hitNonExplicitUser = false;
     let currentUserStepIndex = -1;
     let currentUserMediaCount = 0;
     let currentUserCreatedAtMs = 0;
@@ -228,23 +207,26 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
       const buf = Buffer.allocUnsafe(readLen);
       const n = readSync(fd, buf, 0, readLen, tailStartOffset);
       if (n <= 0) break;
+      const slice = buf.subarray(0, n);
 
-      const rawText = buf.subarray(0, n).toString('utf-8');
+      const rawText = slice.toString('utf-8');
       const text = tailStartOffset === 0 ? rawText.replace(/^\uFEFF/, '') : rawText;
       const lines = text.split('\n');
       // Drop potentially truncated leading line when reading from mid-file; record its exact end offset
       // so findLatestCheckpointBefore covers any CHECKPOINT straddling tailStartOffset without a blind spot.
       const startLineIdx = tailStartOffset > 0 ? 1 : 0;
       if (tailStartOffset > 0) {
-        const firstNl = buf.indexOf(0x0a);
-        checkpointScanEndOffset = firstNl >= 0 ? tailStartOffset + firstNl + 1 : st.size;
+        const firstNl = slice.indexOf(0x0a);
+        checkpointScanEndOffset = firstNl >= 0 ? tailStartOffset + firstNl + 1 : tailStartOffset + n;
       } else {
         checkpointScanEndOffset = 0;
       }
 
       let seenTurnDecision = false;
-      let trailingNonMetaType = '';
-      let trailingPlannerNoTools = false;
+      trailingNonMetaType = '';
+      trailingPlannerNoTools = false;
+      hitNonExplicitUser = false;
+      let crossedPriorFinalReply = false;
       isNewUserTurn = false;
       isFinalReplyTurn = false;
       currentUserStepIndex = -1;
@@ -320,6 +302,29 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
           continue;
         }
 
+        if (
+          trailingPlannerNoTools &&
+          currentUserStepIndex < 0 &&
+          !lastCheckpoint &&
+          type === 'USER_INPUT' &&
+          source !== 'USER_EXPLICIT'
+        ) {
+          // Do not bridge a PostInvocation reply across a non-explicit USER_INPUT into an older explicit turn
+          hitNonExplicitUser = true;
+          break;
+        }
+
+        if (
+          trailingPlannerNoTools &&
+          currentUserStepIndex < 0 &&
+          !lastCheckpoint &&
+          type === 'PLANNER_RESPONSE' &&
+          status !== 'ERROR' &&
+          !hasNonEmptyToolCalls(obj.tool_calls)
+        ) {
+          crossedPriorFinalReply = true;
+        }
+
         if (!lastPlanner && type === 'PLANNER_RESPONSE') {
           const inTok = safeNonNegInt(obj.input_tokens);
           const cacheTok = safeNonNegInt(obj.cache_read_tokens);
@@ -338,14 +343,22 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
         }
 
         if (type === 'USER_INPUT' && source === 'USER_EXPLICIT') {
+          const mediaLen = Array.isArray(obj.media) ? obj.media.length : 0;
           if (currentUserStepIndex < 0 && !lastCheckpoint) {
             currentUserStepIndex = stepIdx;
-            currentUserMediaCount = Array.isArray(obj.media) ? obj.media.length : 0;
             currentUserCreatedAtMs = parseTimestampMs(obj.created_at);
+            if (crossedPriorFinalReply) {
+              // Reactive wakeup reply (e.g. SYSTEM_MESSAGE after an earlier completed reply):
+              // do not re-attribute the earlier explicit turn's media as current-turn media.
+              currentUserMediaCount = 0;
+              if (mediaLen > 0) priorMediaInWindow = true;
+            } else {
+              currentUserMediaCount = mediaLen;
+            }
             continue;
           }
           if (!lastCheckpoint && stepIdx !== currentUserStepIndex) {
-            if (Array.isArray(obj.media) && obj.media.length > 0) {
+            if (mediaLen > 0) {
               priorMediaInWindow = true;
             }
           }
@@ -353,12 +366,17 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
         }
       }
 
+      const postCheckpointFinalReply =
+        !hitNonExplicitUser &&
+        Boolean(lastCheckpoint && lastPlanner && lastPlanner.stepIndex > lastCheckpoint.stepIndex);
       isFinalReplyTurn =
         trailingNonMetaType === 'PLANNER_RESPONSE' &&
         trailingPlannerNoTools &&
-        currentUserStepIndex >= 0 &&
-        lastPlanner !== null;
+        lastPlanner !== null &&
+        !hitNonExplicitUser &&
+        (currentUserStepIndex >= 0 || postCheckpointFinalReply);
 
+      if (hitNonExplicitUser) break;
       if (seenTurnDecision && !isNewUserTurn && !trailingPlannerNoTools) break;
       if (tailStartOffset === 0) break;
       if (isNewUserTurn && (lastPlanner || lastCheckpoint)) break;
@@ -369,8 +387,23 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
     }
 
     // Keep epochId stable even when the latest CHECKPOINT scrolled beyond (or straddled) the tail window
-    if ((isNewUserTurn || isFinalReplyTurn) && !lastCheckpoint && checkpointScanEndOffset > 0) {
+    if (
+      (isNewUserTurn || isFinalReplyTurn || (trailingPlannerNoTools && !hitNonExplicitUser && lastPlanner !== null)) &&
+      !lastCheckpoint &&
+      checkpointScanEndOffset > 0
+    ) {
       lastCheckpoint = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset);
+      if (
+        !isFinalReplyTurn &&
+        trailingNonMetaType === 'PLANNER_RESPONSE' &&
+        trailingPlannerNoTools &&
+        !hitNonExplicitUser &&
+        lastPlanner !== null &&
+        lastCheckpoint !== null &&
+        lastPlanner.stepIndex > lastCheckpoint.stepIndex
+      ) {
+        isFinalReplyTurn = true;
+      }
     }
 
     const epochId = lastCheckpoint ? lastCheckpoint.stepIndex : 0;
@@ -386,7 +419,6 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
 
     return {
       sourcePath,
-      firstStep,
       isNewUserTurn,
       isFinalReplyTurn,
       currentUserStepIndex,

@@ -78,8 +78,10 @@ export function CacheSurvivalCard(props: {
     return modelGroups.find((g) => g.family === effectiveFamily) || null;
   }, [effectiveFamily, modelGroups]);
 
-  const buckets = activeGroup ? activeGroup.buckets : survival?.all || [];
-  const totalSamples = activeGroup ? activeGroup.total : survival?.total || 0;
+  const allBuckets = survival?.all || [];
+  const allTotalSamples = survival?.total || 0;
+  const buckets = activeGroup ? activeGroup.buckets : allBuckets;
+  const totalSamples = activeGroup ? activeGroup.total : allTotalSamples;
 
   const commitMinutesDraft = () => {
     const clamped = clampColdIdleMinutes(minutesDraft, settings.coldIdleMinutes);
@@ -101,10 +103,11 @@ export function CacheSurvivalCard(props: {
   const coldMinLabel = fmtCompact(CACHE_GUARD_COLD_MIN_TOKENS);
 
   // Dynamic 3-metric KPI summary for collapsed state split around the current cutoff threshold
+  // Always aggregates all-model stats because model-family filter pills are hidden while collapsed.
   const collapsedStats = useMemo(() => {
     const safeList: CacheSurvivalBucketStat[] = [];
     const coldList: CacheSurvivalBucketStat[] = [];
-    for (const b of buckets) {
+    for (const b of allBuckets) {
       if (b.maxMin !== null && b.maxMin <= threshold) {
         safeList.push(b);
       } else if (b.minMin >= threshold) {
@@ -133,7 +136,7 @@ export function CacheSurvivalCard(props: {
       coldLabel: `>${coldStart}m 有效存活`,
       cold: sumOf(coldList),
     };
-  }, [buckets, threshold]);
+  }, [allBuckets, threshold]);
 
   const anyProtectionOn = settings.enabled || settings.softReminders;
   const headerStatusLabel = settings.enabled
@@ -197,10 +200,10 @@ export function CacheSurvivalCard(props: {
             </div>
             <div
               className="lc-cg-summary-cell"
-              title={`当前范围内上下文 ≥${fmtCompact(survival?.minPrevCtxTokens || 50_000)} 的同模型续聊样本共 ${fmtNum(totalSamples)} 次`}
+              title={`当前范围内上下文 ≥${fmtCompact(survival?.minPrevCtxTokens || 50_000)} 的同模型续聊样本共 ${fmtNum(allTotalSamples)} 次`}
             >
               <span className="lc-cg-summary-label">统计样本</span>
-              <span className="lc-cg-summary-val">{totalSamples > 0 ? fmtCompact(totalSamples) : '0'}</span>
+              <span className="lc-cg-summary-val">{allTotalSamples > 0 ? fmtCompact(allTotalSamples) : '0'}</span>
             </div>
           </div>
         ) : (

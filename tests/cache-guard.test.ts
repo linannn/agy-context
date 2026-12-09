@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -770,16 +770,27 @@ test('Review regressions: symlink handoff dir guard, GC safety, claude-mem host/
       output_tokens: 3000,
       content: 'x'.repeat(200),
     });
-    // Guarantee `tailStartOffset` lands strictly inside `adjustedCp` before `"CHECKPOINT"`
+    // Guarantee `tailStartOffset` lands strictly inside `adjustedCp` BEFORE `"CHECKPOINT"`
+    const cpStart = Buffer.byteLength(prefix, 'utf-8');
     const afterCpBytes = Buffer.byteLength(`\n${tailBody}`, 'utf-8');
     const cpBuf = Buffer.from(adjustedCp, 'utf-8');
     const needleIdx = cpBuf.indexOf('"CHECKPOINT"');
-    const desiredTailAfterNeedle = 262_144 - Math.max(1, needleIdx - 2);
-    const padFiller =
-      afterCpBytes < desiredTailAfterNeedle
-        ? JSON.stringify({ step_index: 69, type: 'GENERIC', status: 'DONE', content: 'z'.repeat(desiredTailAfterNeedle - afterCpBytes - 60) }) + '\n'
-        : '';
-    writeFileSync(fullPath, `${prefix}${adjustedCp}\n${padFiller}${tailBody}`, 'utf-8');
+    assert.ok(needleIdx > 4, 'fixture CHECKPOINT needle must sit past line start');
+    const cutInsideCp = Math.floor(needleIdx / 2);
+    const desiredAfterCp = 262_144 - (cpBuf.length - cutInsideCp);
+    const padNeedForExact = desiredAfterCp - afterCpBytes;
+    assert.ok(padNeedForExact > 100, 'fixture must need filler bytes after CHECKPOINT');
+    const padShell = JSON.stringify({ step_index: 69, type: 'GENERIC', status: 'DONE', content: '' }) + '\n';
+    const zCount = Math.max(0, padNeedForExact - Buffer.byteLength(padShell, 'utf-8'));
+    const padFiller = JSON.stringify({ step_index: 69, type: 'GENERIC', status: 'DONE', content: 'z'.repeat(zCount) }) + '\n';
+    const fullContent = `${prefix}${adjustedCp}\n${padFiller}${tailBody}`;
+    const fullBytes = Buffer.byteLength(fullContent, 'utf-8');
+    const tailStartOffset = fullBytes - 262_144;
+    assert.ok(
+      tailStartOffset > cpStart && tailStartOffset < cpStart + needleIdx,
+      `tailStartOffset (${tailStartOffset}) must cut inside CHECKPOINT line (${cpStart}..${cpStart + needleIdx}) before "CHECKPOINT"`,
+    );
+    writeFileSync(fullPath, fullContent, 'utf-8');
     const straddleTail = readTranscriptTail(join(logsDir, 'transcript.jsonl'));
     assert.equal(straddleTail?.epochId, 42, 'CHECKPOINT straddling tailStartOffset must still be found');
 
@@ -1040,6 +1051,217 @@ test('Scenario 2 cadence: repeats every 4 turns in [50%, 75%), fires every turn 
     const first50On1M = await runSwitchTurn(4, 'gemini-3-pro', 260_000); // 260K / 500K = 52% -> fires immediately
     assert.ok((first50On1M.injectSteps?.[0]?.errorMessage?.userMessage || '').startsWith('[Cache Guard] 建议 /compact（上下文已达 260K/500K · 52%）'));
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PostInvocation handles mid-turn CHECKPOINT, non-explicit USER_INPUT boundary, reactive SYSTEM_MESSAGE wakeup, and failed CHECKPOINT', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cg-post-edge-'));
+  const pluginDataDir = join(root, 'plugin_data', 'agy-context');
+  const handoffsDir = join(root, 'handoffs');
+  mkdirSync(pluginDataDir, { recursive: true });
+  writeFileSync(
+    join(pluginDataDir, 'cache-guard.json'),
+    JSON.stringify({ version: 1, enabled: false, coldIdleMinutes: 30, softReminders: true }),
+  );
+  const now = Date.UTC(2026, 11, 8, 12, 0, 0);
+  const nowIso = new Date(now).toISOString();
+
+  try {
+    // 1. Mid-turn auto-compaction (CHECKPOINT) still emits PostInvocation urgent reminder and does not re-fire pre-checkpoint media
+    const midCpConv = '1111aaaa-2222-4333-8444-555555555501';
+    const midCpPath = makeConversationFixture(root, midCpConv, [
+      {
+        step_index: 10,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: nowIso,
+        media: [{ mime_type: 'image/png', uri: '/tmp/pre-compact.png' }],
+        content: '<USER_REQUEST>\nlong task\n</USER_REQUEST>',
+      },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: nowIso,
+        model: 'gemini-3-pro',
+        input_tokens: 5_000,
+        cache_read_tokens: 490_000,
+        output_tokens: 200,
+        tool_calls: [{ name: 'run_command', args: {} }],
+        content: '',
+      },
+      {
+        step_index: 13,
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: nowIso,
+        output_tokens: 3_000,
+        content: 'mid-turn auto compact summary',
+      },
+      {
+        step_index: 36,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: nowIso,
+        model: 'gemini-3-pro',
+        input_tokens: 10_000,
+        cache_read_tokens: 370_000,
+        output_tokens: 300,
+        content: 'all done after mid-turn compaction',
+      },
+    ]);
+    const midCpTail = readTranscriptTail(midCpPath);
+    assert.equal(midCpTail?.isFinalReplyTurn, true);
+    assert.equal(midCpTail?.postCompactPending, false);
+    assert.equal(midCpTail?.epochId, 13);
+    assert.equal(midCpTail?.currentUserMediaCount, 0);
+
+    const midCpOut = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: midCpConv, rootConversationId: midCpConv, transcriptPath: midCpPath, lastUserInput: 'long task', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    const midCpMsg = midCpOut.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.equal(midCpMsg, '[Cache Guard] 上下文已达 380K/500K · 76%，建议尽快 /compact 或新开会话');
+    // Same-step replay stays idempotent
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: midCpConv, rootConversationId: midCpConv, transcriptPath: midCpPath, lastUserInput: 'long task', invocationNum: 0 },
+        { now: now + 5_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // 2. Failed CHECKPOINT must be ignored and must not split epoch
+    const errCpConv = '1111aaaa-2222-4333-8444-555555555502';
+    const errCpPath = makeConversationFixture(root, errCpConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      { step_index: 1, type: 'CHECKPOINT', source: 'SYSTEM', status: 'ERROR', error: 'timeout', created_at: nowIso, content: '' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 260_000, output_tokens: 100, content: 'ok' },
+    ]);
+    const errCpTail = readTranscriptTail(errCpPath);
+    assert.equal(errCpTail?.epochId, 0);
+    assert.equal(errCpTail?.isFinalReplyTurn, true);
+
+    // 3. Non-explicit USER_INPUT must not bridge PostInvocation back to an older explicit turn or steal its media
+    const nonExpConv = '1111aaaa-2222-4333-8444-555555555503';
+    const nonExpPath = makeConversationFixture(root, nonExpConv, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, media: [{ mime_type: 'image/png', uri: '/tmp/old.png' }], content: '<USER_REQUEST>\nfirst\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 100_000, output_tokens: 100, content: 'reply 1' },
+      { step_index: 2, type: 'USER_INPUT', source: 'SYSTEM', status: 'DONE', created_at: nowIso, content: 'auto-injected non-explicit input' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 390_000, output_tokens: 100, content: 'reply 2' },
+    ]);
+    const nonExpTail = readTranscriptTail(nonExpPath);
+    assert.equal(nonExpTail?.isFinalReplyTurn, false);
+    assert.equal(nonExpTail?.currentUserMediaCount, 0);
+    assert.deepEqual(
+      await evaluatePostInvocation(
+        { hookEventName: 'PostInvocation', conversationId: nonExpConv, rootConversationId: nonExpConv, transcriptPath: nonExpPath, lastUserInput: '', invocationNum: 0 },
+        { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+      ),
+      {},
+    );
+
+    // 4. Reactive SYSTEM_MESSAGE wakeup reply after an earlier completed turn emits urgent reminder without re-attributing earlier media
+    const wakeConv = '1111aaaa-2222-4333-8444-555555555504';
+    const wakeRows: Array<Record<string, unknown>> = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, media: [{ mime_type: 'image/png', uri: '/tmp/a.png' }], content: '<USER_REQUEST>\nstart subagent\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 255_000, output_tokens: 100, content: 'launched subagent' },
+    ];
+    let wakePath = makeConversationFixture(root, wakeConv, wakeRows);
+    const wakeFirst = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: wakeConv, rootConversationId: wakeConv, transcriptPath: wakePath, lastUserInput: 'start subagent', invocationNum: 0 },
+      { now, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    const wakeFirstMsg = wakeFirst.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(wakeFirstMsg.includes('52%'), 'initial turn should warn at 52%');
+    assert.ok(wakeFirstMsg.includes('含图会大幅缩减 Gemini 缓存保存时间'), 'initial turn should note image upload');
+
+    wakeRows.push(
+      { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: nowIso, content: '[Message] sender=subagent done' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 340_000, output_tokens: 100, tool_calls: [{ name: 'read_file', args: {} }], content: '' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 390_000, output_tokens: 150, content: 'subagent summary ready' },
+    );
+    wakePath = makeConversationFixture(root, wakeConv, wakeRows);
+    const wakeTail = readTranscriptTail(wakePath);
+    assert.equal(wakeTail?.isFinalReplyTurn, true);
+    assert.equal(wakeTail?.currentUserMediaCount, 0, 'reactive wakeup must not re-attribute earlier turn media');
+    assert.equal(wakeTail?.priorMediaInWindow, true);
+    const wakeSecond = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: wakeConv, rootConversationId: wakeConv, transcriptPath: wakePath, lastUserInput: 'start subagent', invocationNum: 0 },
+      { now: now + 30_000, pluginDataDir, handoffsDir, configFilePath: join(pluginDataDir, 'cache-guard.json') },
+    );
+    assert.equal(
+      wakeSecond.injectSteps?.[0]?.errorMessage?.userMessage,
+      '[Cache Guard] 上下文已达 395K/500K · 79%，建议尽快 /compact 或新开会话',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('cacheGuardConfig detects external disk edits and propagates write failures without mutating cached state', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cg-cfg-sync-'));
+  const prevData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = root;
+  resetCacheGuardSettingsForTests();
+
+  try {
+    const cfgPath = join(root, 'cache-guard.json');
+    await updateCacheGuardSettings({ enabled: true, coldIdleMinutes: 25, softReminders: true });
+    assert.deepEqual(getCacheGuardSettings(), { enabled: true, coldIdleMinutes: 25, softReminders: true });
+
+    // Same-size pretty-printed atomic rename (e.g. another sidecar window saving 25 -> 15) must invalidate cache via inode/ctimeNs
+    const extTmp = join(root, 'cache-guard.json.ext.tmp');
+    writeFileSync(
+      extTmp,
+      JSON.stringify({ version: 1, enabled: true, coldIdleMinutes: 15, softReminders: true }, null, 2),
+      'utf-8',
+    );
+    renameSync(extTmp, cfgPath);
+    assert.deepEqual(getCacheGuardSettings(), { enabled: true, coldIdleMinutes: 15, softReminders: true });
+
+    // Partial update merges onto latest disk state rather than clobbering coldIdleMinutes back to 25
+    const merged = await updateCacheGuardSettings({ softReminders: false });
+    assert.deepEqual(merged, { enabled: true, coldIdleMinutes: 15, softReminders: false });
+
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      // Read-only parent dir leaves cfgPath untouched on disk while writeFile(tmp) fails with EACCES
+      chmodSync(root, 0o500);
+      try {
+        await assert.rejects(() => updateCacheGuardSettings({ enabled: false }), 'read-only dir write must reject');
+        assert.deepEqual(
+          getCacheGuardSettings(),
+          { enabled: true, coldIdleMinutes: 15, softReminders: false },
+          'failed write must not mutate in-memory cache while cfgPath is unchanged',
+        );
+      } finally {
+        chmodSync(root, 0o700);
+      }
+    }
+
+    // Queue recovers cleanly after a rejected write (also covers EISDIR target conflict)
+    rmSync(cfgPath, { force: true });
+    mkdirSync(cfgPath);
+    await assert.rejects(() => updateCacheGuardSettings({ enabled: false }), 'directory conflict must reject');
+    rmSync(cfgPath, { recursive: true, force: true });
+    writeFileSync(cfgPath, JSON.stringify({ version: 1, enabled: true, coldIdleMinutes: 15, softReminders: false }, null, 2), 'utf-8');
+    const recovered = await updateCacheGuardSettings({ enabled: false });
+    assert.deepEqual(recovered, { enabled: false, coldIdleMinutes: 15, softReminders: false });
+  } finally {
+    try {
+      chmodSync(root, 0o700);
+    } catch {
+      // ignore
+    }
+    await flushCacheGuardSettingsForTests();
+    resetCacheGuardSettingsForTests();
+    if (prevData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevData;
     rmSync(root, { recursive: true, force: true });
   }
 });

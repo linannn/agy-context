@@ -943,6 +943,13 @@
   font-weight: 600;
   text-align: center;
   font-variant-numeric: tabular-nums;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.lc-cg-num-input::-webkit-inner-spin-button,
+.lc-cg-num-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 .lc-cg-num-input:focus {
   outline: none;

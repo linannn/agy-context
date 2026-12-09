@@ -536,7 +536,9 @@ export function peekConversationPromptSnippet(appData: string, convId: string): 
   }
 }
 
-const SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
+export const SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
+const TRUNCATED_USER_INPUT_RE = /"type"\s*:\s*"USER_INPUT"/;
+const TRUNCATED_SYSTEM_MSG_RE = /"type"\s*:\s*"SYSTEM_MESSAGE"/;
 
 /**
  * Inspect the head of a transcript to detect subagent / swarm worker sessions
@@ -552,12 +554,13 @@ export function peekConversationIsSubagent(appData: string, convId: string): boo
     if (maxBytes <= 0) return false;
     const buf = Buffer.allocUnsafe(maxBytes);
     const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const truncated = bytesRead < resolved.stat.size;
     const text = buf.subarray(0, bytesRead).toString('utf-8').replace(/^\uFEFF/, '');
     const lines = text.split('\n');
     let scanned = 0;
     let sawSubagentDispatch = false;
-    for (const line of lines) {
-      const trimmed = line.trim();
+    for (let idx = 0; idx < lines.length; idx++) {
+      const trimmed = lines[idx].trim();
       if (!trimmed) continue;
       scanned++;
       if (scanned > 32) break;
@@ -574,7 +577,14 @@ export function peekConversationIsSubagent(appData: string, convId: string): boo
           sawSubagentDispatch = true;
         }
       } catch {
-        // ignore truncated final line or corrupt entry
+        // Handle a single line > 128 KiB truncated at the end of our head read
+        if (truncated && idx === lines.length - 1 && trimmed.startsWith('{')) {
+          const headProbe = trimmed.slice(0, 512);
+          if (TRUNCATED_USER_INPUT_RE.test(headProbe)) return false;
+          if (TRUNCATED_SYSTEM_MSG_RE.test(headProbe) && SUBAGENT_DISPATCH_MSG_RE.test(trimmed)) {
+            sawSubagentDispatch = true;
+          }
+        }
       }
     }
     return sawSubagentDispatch;

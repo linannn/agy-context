@@ -3772,3 +3772,167 @@ test('Insights hides dispatched subagents from session list and counts while kee
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch head peek, and cache survival boundary resets', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-subagent-selfheal-'));
+  const cacheDir = join(root, 'cache');
+  const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+  resetInsightsStateForTests();
+  resetConversationServiceForTests();
+  invalidateConversationDirCache();
+
+  const topSelfHealId = 'aaaa1111-1111-4111-8111-111111111111';
+  const invokeSubId = 'bbbb2222-2222-4222-8222-222222222222';
+  const hugeSubId = 'cccc3333-3333-4333-8333-333333333333';
+  const parentReportId = 'dddd4444-4444-4444-8444-444444444444';
+  const survivalEdgeId = 'eeee5555-5555-4555-8555-555555555555';
+
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = raw ? (JSON.parse(raw) as { conversationId?: string }) : {};
+      if (req.url?.endsWith('/ListConversations')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          conversations: [
+            { id: topSelfHealId, annotations: {}, metadata: {} },
+            { id: survivalEdgeId, annotations: { title: 'Survival Edge' }, metadata: {} },
+          ],
+        }));
+        return;
+      }
+      if (req.url?.endsWith('/GetConversation') && body.conversationId === invokeSubId) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          id: invokeSubId,
+          annotations: { title: 'Child Worker' },
+          metadata: { parentConversationId: topSelfHealId, rootConversationId: topSelfHealId },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    process.env.ANTIGRAVITY_LS_ADDRESS = `127.0.0.1:${addr.port}`;
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf';
+    resetConversationServiceForTests();
+
+    const now = Date.now();
+    const t0 = new Date(now - 60 * 60_000).toISOString();
+    const t20 = new Date(now - 40 * 60_000).toISOString();
+    const t35 = new Date(now - 25 * 60_000).toISOString();
+    const t30Back = new Date(now - 30 * 60_000).toISOString();
+    const t50 = new Date(now - 10 * 60_000).toISOString();
+
+    const writeConv = (id: string, rows: Array<Record<string, unknown>>) => {
+      const dir = join(root, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const p = join(dir, 'transcript_full.jsonl');
+      writeFileSync(p, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      return p;
+    };
+
+    // 1. Known top-level session without title/USER_INPUT that happens to start with a matching SYSTEM_MESSAGE
+    writeConv(topSelfHealId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: t0, content: `[Message] timestamp=${t0} sender=coordinator priority=HIGH content=cron trigger` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t0, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 200, content: 'ok' },
+    ]);
+
+    // 2. invoke_subagent child (has USER_INPUT, so disk heuristic returns false; identified only via meta.parentConversationId)
+    const subRows: Array<Record<string, unknown>> = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t0, content: 'review module' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t0, model: 'gemini-3-pro', input_tokens: 12_000, cache_read_tokens: 0, output_tokens: 300, content: 'checked' },
+    ];
+    const subFile = writeConv(invokeSubId, subRows);
+
+    // 3. Subagent with >128 KiB dispatch SYSTEM_MESSAGE line
+    writeConv(hugeSubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: t0, content: `[Message] timestamp=${t0} sender=${topSelfHealId} content=${'A'.repeat(150_000)}` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t0, model: 'gemini-3-pro', input_tokens: 8_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok' },
+    ]);
+
+    // 4. Parent transcript with USER_INPUT followed by subagent report SYSTEM_MESSAGE must NOT be misclassified
+    writeConv(parentReportId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t0, content: 'run audit' },
+      { step_index: 1, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: t0, content: `[Message] timestamp=${t0} sender=${invokeSubId} content=audit done` },
+    ]);
+
+    // 5. Cache survival boundary cases: untimestamped intermediate req, same-family model switch, <50k prevCtx, negative clock skew
+    writeConv(survivalEdgeId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: t0, content: 'survival edge' },
+      // Prev ctx < 50k -> must NOT pair with next
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t0, model: 'gemini-3-pro', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100, content: 'a' },
+      // Valid 80k anchor at t20
+      { step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t20, model: 'gemini-3-pro', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 100, content: 'b' },
+      // Missing created_at (r.time === 0) -> must RESET survPrev* so step 4 does NOT pair with step 2
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', model: 'gemini-3-pro', input_tokens: 85_000, cache_read_tokens: 0, output_tokens: 100, content: 'c' },
+      // 15m after t20 (t35), but preceded by untimestamped step 3 -> must NOT produce a sample
+      { step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t35, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 75_000, output_tokens: 100, content: 'd' },
+      // Negative clock skew (t30Back < t35) -> must NOT produce a sample, becomes new anchor at t30Back
+      { step_index: 5, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t30Back, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 75_000, output_tokens: 100, content: 'e' },
+      // Same-family model switch (gemini-3-pro -> gemini-3-flash) at t50 -> must NOT produce a sample
+      { step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t50, model: 'gemini-3-flash', input_tokens: 10_000, cache_read_tokens: 75_000, output_tokens: 100, content: 'f' },
+    ]);
+
+    assert.equal(peekConversationIsSubagent(root, hugeSubId), true, '>128 KiB dispatch SYSTEM_MESSAGE must still be detected');
+    assert.equal(peekConversationIsSubagent(root, parentReportId), false, 'parent with USER_INPUT before subagent report must not be detected as subagent');
+
+    // First snapshot BEFORE ListConversations: topSelfHealId is initially flagged by disk heuristic; invokeSubId is unflagged
+    const preRpc = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    assert.ok(!preRpc.sessions.some((s) => s.id === topSelfHealId), 'before top-level RPC, dispatch-only session is flagged');
+    assert.ok(!preRpc.sessions.some((s) => s.id === hugeSubId), '>128 KiB subagent must be hidden');
+    assert.ok(preRpc.sessions.some((s) => s.id === invokeSubId), 'before child meta, USER_INPUT subagent is visible');
+    assert.equal(preRpc.cacheSurvival?.total, 0, 'untimestamped/switched/<50k/skewed transitions must yield 0 survival samples');
+
+    // Load top-level list via RPC -> topSelfHealId must self-heal and NOT be re-flagged on the same or next pass
+    await refreshConversationList(true);
+    const healed1 = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.ok(healed1.sessions.some((s) => s.id === topSelfHealId), 'known top-level session must self-heal and appear in sessions');
+    await flushInsightsDiskCacheForTests();
+    const v9Path = join(cacheDir, 'insights-cache.v9.json');
+    const v9Disk = JSON.parse(readFileSync(v9Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean }> };
+    assert.equal(v9Disk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
+
+    // Fetch child meta for invokeSubId and call syncSessionIntoInsights on unchanged mtime/size (fast-path)
+    await ensureConversationMeta(invokeSubId);
+    const subSnap = analyzeConversation(root, invokeSubId, { includeLocalConfig: false });
+    assert.ok(subSnap);
+    const subSt = statSync(subFile);
+    syncSessionIntoInsights(root, invokeSubId, subSnap, subSt.mtimeMs, subSt.size);
+    await flushInsightsDiskCacheForTests();
+    const v9AfterFastSync = JSON.parse(readFileSync(v9Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean }> };
+    assert.equal(v9AfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
+
+    // Simulate sidecar restart (metaCache wiped, child meta no longer loaded) + child appends a new step (re-index slow-path)
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    invalidateConversationDirCache();
+    subRows.push({ step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: t20, model: 'gemini-3-pro', input_tokens: 15_000, cache_read_tokens: 0, output_tokens: 200, content: 'more work' });
+    writeConv(invokeSubId, subRows);
+    const afterReindex = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.ok(!afterReindex.sessions.some((s) => s.id === invokeSubId), 're-indexing a confirmed subagent without child meta must retain isSubagent');
+  } finally {
+    server.close();
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    invalidateConversationDirCache();
+    if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
+    if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+    if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

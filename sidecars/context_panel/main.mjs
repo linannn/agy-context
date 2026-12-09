@@ -1454,6 +1454,8 @@ function peekConversationPromptSnippet(appData, convId) {
   }
 }
 var SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
+var TRUNCATED_USER_INPUT_RE = /"type"\s*:\s*"USER_INPUT"/;
+var TRUNCATED_SYSTEM_MSG_RE = /"type"\s*:\s*"SYSTEM_MESSAGE"/;
 function peekConversationIsSubagent(appData, convId) {
   const resolved = resolveTranscriptPath(appData, convId);
   if (!resolved) return false;
@@ -1464,12 +1466,13 @@ function peekConversationIsSubagent(appData, convId) {
     if (maxBytes <= 0) return false;
     const buf = Buffer.allocUnsafe(maxBytes);
     const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const truncated = bytesRead < resolved.stat.size;
     const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
     const lines = text.split("\n");
     let scanned = 0;
     let sawSubagentDispatch = false;
-    for (const line of lines) {
-      const trimmed = line.trim();
+    for (let idx = 0; idx < lines.length; idx++) {
+      const trimmed = lines[idx].trim();
       if (!trimmed) continue;
       scanned++;
       if (scanned > 32) break;
@@ -1482,6 +1485,13 @@ function peekConversationIsSubagent(appData, convId) {
           sawSubagentDispatch = true;
         }
       } catch {
+        if (truncated && idx === lines.length - 1 && trimmed.startsWith("{")) {
+          const headProbe = trimmed.slice(0, 512);
+          if (TRUNCATED_USER_INPUT_RE.test(headProbe)) return false;
+          if (TRUNCATED_SYSTEM_MSG_RE.test(headProbe) && SUBAGENT_DISPATCH_MSG_RE.test(trimmed)) {
+            sawSubagentDispatch = true;
+          }
+        }
       }
     }
     return sawSubagentDispatch;
@@ -4723,7 +4733,7 @@ function setIndexMapEntry(id, summary) {
     if (victim !== void 0) indexMap.delete(victim);
   }
 }
-function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
+function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existingIsSubagent) {
   const daily = /* @__PURE__ */ Object.create(null);
   const hourly = /* @__PURE__ */ Object.create(null);
   const getDay = (day) => {
@@ -4766,6 +4776,11 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
   let survPrevTime = 0;
   let survPrevCtx = 0;
   let survPrevModel = "";
+  const resetSurvPrev = () => {
+    survPrevTime = 0;
+    survPrevCtx = 0;
+    survPrevModel = "";
+  };
   for (const r of snap.requests) {
     while (cpCursor < snap.checkpoints.length && snap.checkpoints[cpCursor].stepIndex < r.seq) {
       survPrevTime = snap.checkpoints[cpCursor].time || 0;
@@ -4773,9 +4788,15 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
       survPrevModel = "";
       cpCursor++;
     }
+    if (r.isPostCheckpoint) {
+      resetSurvPrev();
+    }
     const ts = r.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
-    if (!day) continue;
+    if (!day) {
+      resetSurvPrev();
+      continue;
+    }
     trackDayTs(day, ts);
     const cur = getDay(day);
     if (r.total > 0 && r.time > 0 && survPrevTime > 0 && survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX && r.model && r.model === survPrevModel && r.time >= survPrevTime) {
@@ -4793,6 +4814,8 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
       survPrevTime = r.time;
       survPrevCtx = r.total;
       survPrevModel = r.model || "";
+    } else {
+      resetSurvPrev();
     }
     const reqBilled = r.total + r.outputTokens;
     cur.billedTokens += reqBilled;
@@ -5001,7 +5024,10 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size) {
   const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
   const updatedMs = snap.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : mtime;
   const meta = peekCachedConvMeta(id);
-  const isSubagent = Boolean(meta?.parentConversationId) || !meta?.title && !lastUserNode?.preview && !firstSnippet && peekConversationIsSubagent(appData, id);
+  const isKnownTopLevel = !meta?.parentConversationId && isKnownTopLevelConversation(id);
+  const hasUserInputNode = snap.nodes.some((n) => n.type === "USER_INPUT");
+  const hasSubagentDispatchNode = !hasUserInputNode && snap.nodes.some((n) => n.type === "SYSTEM_MESSAGE" && SUBAGENT_DISPATCH_MSG_RE.test(n.preview));
+  const isSubagent = Boolean(meta?.parentConversationId) || !isKnownTopLevel && (Boolean(existingIsSubagent) || !meta?.title && !lastUserNode?.preview && !firstSnippet && hasSubagentDispatchNode);
   const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0;
   if (meta?.projectId && wsRoot) {
     registerProjectName(meta.projectId, wsRoot, false);
@@ -5064,7 +5090,7 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
   }
   const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
   if (!snap) return null;
-  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing?.isSubagent);
   failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   return summary;
@@ -5079,15 +5105,26 @@ function syncSessionIntoInsights(appData, id, snap, mtime, size) {
     const wsRoot = existing.workspaceRoot || snap.summary.workspaceRoot || void 0;
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
     const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    let dirty = false;
     if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || !existing.projectId && meta?.projectId)) {
       existing.projectName = proj.name;
       if (proj.path) existing.projectPath = proj.path;
       if (meta?.projectId) existing.projectId = meta.projectId;
-      saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+      dirty = true;
     }
+    if (meta?.parentConversationId) {
+      if (!existing.isSubagent) {
+        existing.isSubagent = true;
+        dirty = true;
+      }
+    } else if (existing.isSubagent && isKnownTopLevelConversation(id)) {
+      delete existing.isSubagent;
+      dirty = true;
+    }
+    if (dirty) saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
     return;
   }
-  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing?.isSubagent);
   failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   if (!existing || existing.deletedAt) {
@@ -5307,19 +5344,20 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     if (pid && s.workspaceRoot) {
       registerProjectName(pid, s.workspaceRoot, false);
     }
-    if (s.isSubagent && !isDeleted && !meta?.parentConversationId && isKnownTopLevelConversation(id)) {
+    const isKnownTopLevel = !isDeleted && !meta?.parentConversationId && isKnownTopLevelConversation(id);
+    if (s.isSubagent && isKnownTopLevel) {
       delete s.isSubagent;
       cacheDirty = true;
     }
     if (s.isSubagent) {
       subagentIds.add(id);
     } else if (!isDeleted) {
-      const confirmedSubagent = Boolean(meta?.parentConversationId) || !meta?.title && !s.firstSnippet && !s.lastUser && detectSubagentFromDisk(appDataDirs, id, s.mtime);
+      const confirmedSubagent = Boolean(meta?.parentConversationId) || !isKnownTopLevel && !meta?.title && !s.firstSnippet && !s.lastUser && detectSubagentFromDisk(appDataDirs, id, s.mtime);
       if (confirmedSubagent) {
         s.isSubagent = true;
         cacheDirty = true;
         subagentIds.add(id);
-      } else if (!meta?.title && !s.firstSnippet && !s.lastUser && topReady && !isKnownTopLevelConversation(id)) {
+      } else if (!isKnownTopLevel && !meta?.title && !s.firstSnippet && !s.lastUser && topReady) {
         subagentIds.add(id);
       }
     }
@@ -5915,17 +5953,16 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
 }
 
 // src/server/cacheGuardConfig.ts
-import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5 } from "node:fs";
+import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync5, statSync as statSync6 } from "node:fs";
 import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
 import { basename as basename5, dirname as dirname4, join as join7 } from "node:path";
 var CONFIG_FILENAME = "cache-guard.json";
 var cachedSettings = null;
 var loadedFromPath = null;
+var loadedStatKey = null;
 var writeSeq = 0;
-var writeInFlight = false;
-var writePending = null;
-var writePromise = null;
+var writeChain = Promise.resolve();
 function resolveSharedPluginDataDir(env = process.env) {
   if (env.PLUGIN_DATA) return env.PLUGIN_DATA;
   const execDir = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -5961,10 +5998,22 @@ function readCacheGuardSettingsSync(configFilePath) {
   }
   return { ...DEFAULT_CACHE_GUARD_SETTINGS };
 }
-function loadSettingsOnce() {
+function statSignature(p) {
+  try {
+    const st = statSync6(p, { bigint: true });
+    return `${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+function loadSettings() {
   const p = cacheGuardConfigPath();
-  if (cachedSettings && loadedFromPath === p) return cachedSettings;
+  const sig = statSignature(p);
+  if (cachedSettings && loadedFromPath === p && loadedStatKey === sig) {
+    return cachedSettings;
+  }
   loadedFromPath = p;
+  loadedStatKey = sig;
   cachedSettings = readCacheGuardSettingsSync(p);
   return cachedSettings;
 }
@@ -5982,40 +6031,25 @@ async function writeConfigAtomically(path, payload) {
     throw err;
   }
 }
-function scheduleWrite(path, payload) {
-  writePending = { path, payload };
-  if (writeInFlight && writePromise) return writePromise;
-  writeInFlight = true;
-  let run;
-  run = (async () => {
-    try {
-      while (writePending) {
-        const next = writePending;
-        writePending = null;
-        try {
-          await writeConfigAtomically(next.path, next.payload);
-        } catch {
-        }
-      }
-    } finally {
-      writeInFlight = false;
-      if (writePromise === run) writePromise = null;
-    }
-  })();
-  writePromise = run;
-  return run;
-}
 function getCacheGuardSettings() {
-  return { ...loadSettingsOnce() };
+  return { ...loadSettings() };
 }
-async function updateCacheGuardSettings(patch) {
-  const cur = loadSettingsOnce();
-  const next = sanitizeCacheGuardSettings(patch, cur);
-  const p = cacheGuardConfigPath();
-  cachedSettings = next;
-  loadedFromPath = p;
-  await scheduleWrite(p, { version: 1, ...next });
-  return { ...next };
+function updateCacheGuardSettings(patch) {
+  const run = writeChain.then(async () => {
+    const cur = loadSettings();
+    const next = sanitizeCacheGuardSettings(patch, cur);
+    const p = cacheGuardConfigPath();
+    await writeConfigAtomically(p, { version: 1, ...next });
+    cachedSettings = next;
+    loadedFromPath = p;
+    loadedStatKey = statSignature(p);
+    return { ...next };
+  });
+  writeChain = run.then(
+    () => void 0,
+    () => void 0
+  );
+  return run;
 }
 
 // src/server/prefs.ts
@@ -6135,7 +6169,7 @@ async function updateUiPrefs(patch) {
 
 // src/server/usage.ts
 import { execFile } from "node:child_process";
-import { accessSync as accessSync2, constants as constants2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, statSync as statSync6 } from "node:fs";
+import { accessSync as accessSync2, constants as constants2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync7, statSync as statSync7 } from "node:fs";
 import { rename as rename4, unlink as unlink4, writeFile as writeFile4 } from "node:fs/promises";
 import { homedir as homedir7 } from "node:os";
 import { dirname as dirname6, join as join9 } from "node:path";
@@ -6182,7 +6216,7 @@ function usageCachePath() {
 }
 function isExecutableFile(p) {
   try {
-    if (!statSync6(p).isFile()) return false;
+    if (!statSync7(p).isFile()) return false;
     accessSync2(p, constants2.X_OK);
     return true;
   } catch {
@@ -6922,7 +6956,12 @@ app.api(
         return jsonError(400, "coldIdleMinutes must be a finite number");
       }
     }
-    return updateCacheGuardSettings(data);
+    try {
+      return await updateCacheGuardSettings(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to save cache guard settings";
+      return jsonError(500, `Failed to save cache guard settings: ${msg}`);
+    }
   },
   "POST"
 );

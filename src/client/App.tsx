@@ -91,46 +91,104 @@ export function App() {
   const quotaPrefPendingRef = useRef<string[] | null>(null);
   const quotaPrefSavingRef = useRef(false);
 
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number>(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
+  }, []);
+
   const [cacheGuard, setCacheGuard] = useState<CacheGuardSettings>(() => ({ ...DEFAULT_CACHE_GUARD_SETTINGS }));
   const cacheGuardRef = useRef<CacheGuardSettings>({ ...DEFAULT_CACHE_GUARD_SETTINGS });
-  const cacheGuardDirtyRef = useRef(false);
-  const cacheGuardPendingRef = useRef<CacheGuardSettings | null>(null);
+  const cacheGuardConfirmedRef = useRef<CacheGuardSettings>({ ...DEFAULT_CACHE_GUARD_SETTINGS });
+  const cacheGuardPendingPatchRef = useRef<Partial<CacheGuardSettings> | null>(null);
   const cacheGuardSavingRef = useRef(false);
   const cacheGuardSaveSeqRef = useRef(0);
+  const cacheGuardFetchSeqRef = useRef(0);
   const [scrollCacheGuardNonce, setScrollCacheGuardNonce] = useState(0);
+
+  const loadCacheGuardNow = useCallback(async () => {
+    if (cacheGuardSavingRef.current || cacheGuardPendingPatchRef.current) return;
+    const seq = ++cacheGuardFetchSeqRef.current;
+    const saveSeqAtStart = cacheGuardSaveSeqRef.current;
+    try {
+      const cfg = await fetchCacheGuardSettings();
+      if (
+        !mountedRef.current ||
+        seq !== cacheGuardFetchSeqRef.current ||
+        saveSeqAtStart !== cacheGuardSaveSeqRef.current ||
+        cacheGuardSavingRef.current ||
+        cacheGuardPendingPatchRef.current
+      ) {
+        return;
+      }
+      const clean = sanitizeCacheGuardSettings(cfg);
+      cacheGuardConfirmedRef.current = clean;
+      cacheGuardRef.current = clean;
+      setCacheGuard(clean);
+    } catch {
+      // ignore background cache guard hydration errors
+    }
+  }, []);
 
   const flushCacheGuardSave = useCallback(() => {
     if (cacheGuardSavingRef.current) return;
-    const next = cacheGuardPendingRef.current;
-    if (!next) return;
-    cacheGuardPendingRef.current = null;
+    const patch = cacheGuardPendingPatchRef.current;
+    if (!patch) return;
+    cacheGuardPendingPatchRef.current = null;
     cacheGuardSavingRef.current = true;
     const seq = ++cacheGuardSaveSeqRef.current;
-    void saveCacheGuardSettings(next)
+    void saveCacheGuardSettings(patch)
       .then((saved) => {
-        if (seq === cacheGuardSaveSeqRef.current && !cacheGuardPendingRef.current) {
-          cacheGuardRef.current = saved;
-          setCacheGuard(saved);
+        if (!mountedRef.current) return;
+        const clean = sanitizeCacheGuardSettings(saved);
+        cacheGuardConfirmedRef.current = clean;
+        if (seq === cacheGuardSaveSeqRef.current && !cacheGuardPendingPatchRef.current) {
+          cacheGuardRef.current = clean;
+          setCacheGuard(clean);
         }
       })
-      .catch(() => {
-        // keep optimistic UI state if save transiently fails
+      .catch((err) => {
+        if (!mountedRef.current) return;
+        if (seq === cacheGuardSaveSeqRef.current && !cacheGuardPendingPatchRef.current) {
+          cacheGuardRef.current = cacheGuardConfirmedRef.current;
+          setCacheGuard(cacheGuardConfirmedRef.current);
+        }
+        if (err instanceof ApiError && err.status === 404) {
+          showToast('保存失败：后台服务版本较旧，请重载窗口后再试');
+        } else {
+          showToast('缓存提醒设置保存失败，已恢复原值');
+        }
       })
       .finally(() => {
         cacheGuardSavingRef.current = false;
-        if (cacheGuardPendingRef.current) {
+        if (cacheGuardPendingPatchRef.current && mountedRef.current) {
           flushCacheGuardSave();
         }
       });
-  }, []);
+  }, [showToast]);
 
   const handleUpdateCacheGuard = useCallback(
     (patch: Partial<CacheGuardSettings>) => {
-      cacheGuardDirtyRef.current = true;
       const next = sanitizeCacheGuardSettings(patch, cacheGuardRef.current);
       cacheGuardRef.current = next;
       setCacheGuard(next);
-      cacheGuardPendingRef.current = next;
+      const cleanPatch: Partial<CacheGuardSettings> = {};
+      if (patch.enabled !== undefined) cleanPatch.enabled = next.enabled;
+      if (patch.coldIdleMinutes !== undefined) cleanPatch.coldIdleMinutes = next.coldIdleMinutes;
+      if (patch.softReminders !== undefined) cleanPatch.softReminders = next.softReminders;
+      if (Object.keys(cleanPatch).length === 0) return;
+      cacheGuardPendingPatchRef.current = { ...(cacheGuardPendingPatchRef.current || {}), ...cleanPatch };
       flushCacheGuardSave();
     },
     [flushCacheGuardSave],
@@ -184,20 +242,17 @@ export function App() {
       .catch(() => {
         // ignore prefs hydration errors
       });
-    void fetchCacheGuardSettings()
-      .then((cfg) => {
-        if (!alive || cacheGuardDirtyRef.current) return;
-        const clean = sanitizeCacheGuardSettings(cfg);
-        cacheGuardRef.current = clean;
-        setCacheGuard(clean);
-      })
-      .catch(() => {
-        // ignore cache guard config hydration errors
-      });
+    void loadCacheGuardNow();
     return () => {
       alive = false;
     };
-  }, [flushQuotaPrefSave]);
+  }, [flushQuotaPrefSave, loadCacheGuardNow]);
+
+  useEffect(() => {
+    if (tab === 'insights') {
+      void loadCacheGuardNow();
+    }
+  }, [tab, loadCacheGuardNow]);
 
   useEffect(() => {
     if (tab !== 'insights') {
@@ -215,8 +270,6 @@ export function App() {
     return () => cancelAnimationFrame(raf);
   }, [tab, insights, scrollCacheGuardNonce]);
 
-  const [toast, setToast] = useState<string | null>(null);
-  const toastTimerRef = useRef<number>(0);
   const shellRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
 
@@ -262,12 +315,6 @@ export function App() {
     ro?.observe(hdr);
     return () => ro?.disconnect();
   }, [initialLoading]);
-
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 2200);
-  }, []);
 
   const targetConv = useCallback(() => manualConv || currentHostConversationId(), [manualConv]);
 
@@ -599,9 +646,11 @@ export function App() {
     };
     const timer = window.setInterval(syncNow, 60_000);
     document.addEventListener('visibilitychange', syncNow);
+    window.addEventListener('focus', syncNow);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', syncNow);
+      window.removeEventListener('focus', syncNow);
     };
   }, [usage?.available, usage?.fetchedAt, loadUsageNow]);
 
@@ -888,7 +937,9 @@ export function App() {
             title="立即刷新"
             aria-label="立即刷新"
             onClick={() => {
+              setQuotaNow(Date.now());
               void loadRecent(true);
+              void loadCacheGuardNow();
               if (tab === 'fleet') {
                 void loadFleetNow(true);
                 void loadUsageNow(false);

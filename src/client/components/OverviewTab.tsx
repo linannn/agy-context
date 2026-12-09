@@ -168,6 +168,15 @@ export function OverviewTab(props: {
           ? `${Math.floor(idleMin / 60)}h${idleMin % 60}m`
           : `${Math.floor(idleMin / 60)}h`;
 
+    if (s.parentConversationId) {
+      return {
+        tone: 'off' as const,
+        label: '子代理不拦截',
+        tipHead: '当前正在查看子代理会话',
+        tipBody: '缓存提醒与冷缓存拦截仅作用于主会话，不会拦截子代理执行',
+        tipFoot: '点击前往「洞察」查看缓存统计与配置 →',
+      };
+    }
     if (!cacheGuard.enabled) {
       return {
         tone: 'off' as const,
@@ -233,6 +242,7 @@ export function OverviewTab(props: {
     cacheGuard.enabled,
     cacheGuard.softReminders,
     cacheGuard.coldIdleMinutes,
+    s.parentConversationId,
     s.lastActivityTime,
     s.running,
     nowMs,
@@ -630,7 +640,7 @@ export function OverviewTab(props: {
                 </span>
               )}
               {baseTokens > 0 ? (
-                <span className="ci-base-stat-wrap">
+                <div className="ci-base-stat-wrap">
                   <button
                     type="button"
                     className={`ci-base-stat ${isHoverBase ? 'on' : ''}`}
@@ -667,7 +677,7 @@ export function OverviewTab(props: {
                         : '当前基本只占固定底座，暂无需换新会话'}
                     </div>
                   </div>
-                </span>
+                </div>
               ) : (
                 <span title={thresholdHint}>压缩阈值 ~{fmtCompact(effectiveBudget)}</span>
               )}
@@ -688,7 +698,7 @@ export function OverviewTab(props: {
             </span>
           </button>
 
-          <span className="ci-cg-pill-wrap">
+          <div className="ci-cg-pill-wrap">
             <button
               type="button"
               className={`ci-cg-pill tone-${cacheGuardPill.tone}`}
@@ -704,7 +714,7 @@ export function OverviewTab(props: {
               <div className="ci-cg-pop-body">{cacheGuardPill.tipBody}</div>
               <div className="ci-cg-pop-foot">{cacheGuardPill.tipFoot}</div>
             </div>
-          </span>
+          </div>
         </div>
 
         {gridOpen ? (

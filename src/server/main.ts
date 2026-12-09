@@ -448,7 +448,12 @@ app.api(
         return jsonError(400, 'coldIdleMinutes must be a finite number');
       }
     }
-    return updateCacheGuardSettings(data);
+    try {
+      return await updateCacheGuardSettings(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save cache guard settings';
+      return jsonError(500, `Failed to save cache guard settings: ${msg}`);
+    }
   },
   'POST',
 );

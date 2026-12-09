@@ -46,7 +46,7 @@ import {
   resolveProjectDisplay,
   resolveTranscriptPath,
 } from './transcript.ts';
-import { isUnsafeObjectKey, peekConversationIsSubagent } from './transcriptIO.ts';
+import { isUnsafeObjectKey, peekConversationIsSubagent, SUBAGENT_DISPATCH_MSG_RE } from './transcriptIO.ts';
 
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -790,6 +790,7 @@ function buildIndexedSummaryFromSnap(
   snap: IndexableSessionSnapshot,
   mtime: number,
   size: number,
+  existingIsSubagent?: boolean,
 ): IndexedSessionSummary {
 
   const daily = Object.create(null) as Record<string, IndexedDayData>;
@@ -836,6 +837,11 @@ function buildIndexedSummaryFromSnap(
   let survPrevTime = 0;
   let survPrevCtx = 0;
   let survPrevModel = '';
+  const resetSurvPrev = (): void => {
+    survPrevTime = 0;
+    survPrevCtx = 0;
+    survPrevModel = '';
+  };
 
   for (const r of snap.requests) {
     while (cpCursor < snap.checkpoints.length && snap.checkpoints[cpCursor].stepIndex < r.seq) {
@@ -844,10 +850,16 @@ function buildIndexedSummaryFromSnap(
       survPrevModel = '';
       cpCursor++;
     }
+    if (r.isPostCheckpoint) {
+      resetSurvPrev();
+    }
 
     const ts = r.time || mtime;
     const day = toLocalDateKey(ts) || toLocalDateKey(mtime);
-    if (!day) continue;
+    if (!day) {
+      resetSurvPrev();
+      continue;
+    }
     trackDayTs(day, ts);
     const cur = getDay(day);
 
@@ -874,6 +886,8 @@ function buildIndexedSummaryFromSnap(
       survPrevTime = r.time;
       survPrevCtx = r.total;
       survPrevModel = r.model || '';
+    } else {
+      resetSurvPrev();
     }
     const reqBilled = r.total + r.outputTokens;
     cur.billedTokens += reqBilled;
@@ -1100,9 +1114,16 @@ function buildIndexedSummaryFromSnap(
   const updatedMs = snap.summary.lastTimestamp ? Date.parse(snap.summary.lastTimestamp) : mtime;
 
   const meta = peekCachedConvMeta(id);
+  const isKnownTopLevel = !meta?.parentConversationId && isKnownTopLevelConversation(id);
+  const hasUserInputNode = snap.nodes.some((n) => n.type === 'USER_INPUT');
+  const hasSubagentDispatchNode =
+    !hasUserInputNode &&
+    snap.nodes.some((n) => n.type === 'SYSTEM_MESSAGE' && SUBAGENT_DISPATCH_MSG_RE.test(n.preview));
   const isSubagent =
     Boolean(meta?.parentConversationId) ||
-    (!meta?.title && !lastUserNode?.preview && !firstSnippet && peekConversationIsSubagent(appData, id));
+    (!isKnownTopLevel &&
+      (Boolean(existingIsSubagent) ||
+        (!meta?.title && !lastUserNode?.preview && !firstSnippet && hasSubagentDispatchNode)));
   const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || undefined;
   if (meta?.projectId && wsRoot) {
     registerProjectName(meta.projectId, wsRoot, false);
@@ -1175,7 +1196,7 @@ function indexSingleSession(
   const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
   if (!snap) return null;
 
-  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing?.isSubagent);
   failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   return summary;
@@ -1202,15 +1223,26 @@ export function syncSessionIntoInsights(
     const wsRoot = existing.workspaceRoot || snap.summary.workspaceRoot || undefined;
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
     const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    let dirty = false;
     if (proj.id !== '__unlinked__' && (!existing.projectName || existing.projectName !== proj.name || (!existing.projectId && meta?.projectId))) {
       existing.projectName = proj.name;
       if (proj.path) existing.projectPath = proj.path;
       if (meta?.projectId) existing.projectId = meta.projectId;
-      saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+      dirty = true;
     }
+    if (meta?.parentConversationId) {
+      if (!existing.isSubagent) {
+        existing.isSubagent = true;
+        dirty = true;
+      }
+    } else if (existing.isSubagent && isKnownTopLevelConversation(id)) {
+      delete existing.isSubagent;
+      dirty = true;
+    }
+    if (dirty) saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
     return;
   }
-  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size);
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing?.isSubagent);
   failedIndexMap.delete(id);
   setIndexMapEntry(id, summary);
   if (!existing || existing.deletedAt) {
@@ -1483,7 +1515,8 @@ export function buildInsightsSnapshot(
     if (pid && s.workspaceRoot) {
       registerProjectName(pid, s.workspaceRoot, false);
     }
-    if (s.isSubagent && !isDeleted && !meta?.parentConversationId && isKnownTopLevelConversation(id)) {
+    const isKnownTopLevel = !isDeleted && !meta?.parentConversationId && isKnownTopLevelConversation(id);
+    if (s.isSubagent && isKnownTopLevel) {
       delete s.isSubagent;
       cacheDirty = true;
     }
@@ -1492,12 +1525,16 @@ export function buildInsightsSnapshot(
     } else if (!isDeleted) {
       const confirmedSubagent =
         Boolean(meta?.parentConversationId) ||
-        (!meta?.title && !s.firstSnippet && !s.lastUser && detectSubagentFromDisk(appDataDirs, id, s.mtime));
+        (!isKnownTopLevel &&
+          !meta?.title &&
+          !s.firstSnippet &&
+          !s.lastUser &&
+          detectSubagentFromDisk(appDataDirs, id, s.mtime));
       if (confirmedSubagent) {
         s.isSubagent = true;
         cacheDirty = true;
         subagentIds.add(id);
-      } else if (!meta?.title && !s.firstSnippet && !s.lastUser && topReady && !isKnownTopLevelConversation(id)) {
+      } else if (!isKnownTopLevel && !meta?.title && !s.firstSnippet && !s.lastUser && topReady) {
         // Soft fallback while RPC/topLevelIds is settled; do not persist to avoid sticky misdetection on fresh sessions
         subagentIds.add(id);
       }

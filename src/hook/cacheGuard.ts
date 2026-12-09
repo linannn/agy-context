@@ -219,7 +219,7 @@ export async function evaluatePostInvocation(
   if (state.hotNotifiedEpoch !== tail.epochId) {
     state.hotNotifiedEpoch = tail.epochId;
     state.hotNotifiedThresholds = [];
-    delete state.hotLastSeenUserStep;
+    delete state.hotLastSeenPlannerStep;
     delete state.hotTurnsSinceNotify;
     stateDirty = true;
   }
@@ -247,9 +247,10 @@ export async function evaluatePostInvocation(
 
   const ctxRatio = tail.currentCtxTokens / budgetTokens;
   if (warnRatio !== undefined && urgentRatio !== undefined && ctxRatio >= warnRatio) {
-    const isNewStep = state.hotLastSeenUserStep !== tail.currentUserStepIndex;
+    const plannerStep = tail.lastPlanner.stepIndex;
+    const isNewStep = state.hotLastSeenPlannerStep !== plannerStep;
     if (isNewStep) {
-      state.hotLastSeenUserStep = tail.currentUserStepIndex;
+      state.hotLastSeenPlannerStep = plannerStep;
       stateDirty = true;
 
       const newlyCrossed = sortedRatios
@@ -288,7 +289,7 @@ export async function evaluatePostInvocation(
   const isGeminiModel = inferCacheSurvivalFamily(model) === 'gemini';
 
   // Scenario 3: Image upload lightweight reminder (Gemini only: images sharply shorten KV cache TTL)
-  if (tail.currentUserMediaCount > 0) {
+  if (tail.currentUserMediaCount > 0 && tail.currentUserStepIndex >= 0) {
     if (state.mediaEpoch !== tail.epochId) {
       state.mediaEpoch = tail.epochId;
       stateDirty = true;
