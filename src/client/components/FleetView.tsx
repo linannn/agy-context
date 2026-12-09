@@ -304,102 +304,101 @@ export function FleetView(props: {
       ) : null}
 
       {/* Compact Header */}
-      <header className="lc-pulse-header">
-        <div>
-          <div className="lc-pulse-eyebrow">
-            {fleet.source === 'swarm'
-              ? 'SWARM 协作'
-              : fleet.source === 'hybrid'
-                ? 'SWARM · 子代理协作'
-                : '主会话 · 子代理拓扑'}
-          </div>
-          <div className="lc-pulse-title-row">
-            <span className="lc-pulse-beacon" aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
-            <h2>{fleet.swarmTitle || '多代理拓扑'}</h2>
-          </div>
-          <p className="lc-pulse-sub">点击节点联动下方任务与时间线：选主会话看全局，选子代理看其明细</p>
-        </div>
-
-        <div className="lc-pulse-stats">
-          <div className="lc-pulse-stat">
-            <span>智能体</span>
-            <b>{fleet.stats.agents}</b>
-          </div>
-          <div className="lc-pulse-stat lc-pulse-stat-run">
-            <span>运行中</span>
-            <b>{fleet.stats.running}</b>
-          </div>
-          <div className="lc-pulse-stat">
-            <span>委派任务</span>
-            <b>{fleet.stats.tasks}</b>
-          </div>
-          {(() => {
-            const allPrompt = totalFleetInput + totalFleetCache;
-            const allHit = allPrompt > 0 ? fmtPct((totalFleetCache / allPrompt) * 100) : '0%';
-            const allSafe = Math.max(1, totalFleetBilled);
-            const subPrompt = subFleetInput + subFleetCache;
-            const subHit = subPrompt > 0 ? fmtPct((subFleetCache / subPrompt) * 100) : '0%';
-            const billedTip: TipSpec = {
-              head: `全队总消耗 · ${fmtCompact(totalFleetBilled)}`,
-              rows: [
-                ...(subFleetCount > 0
-                  ? [
-                      {
-                        label: '主会话',
-                        value: fmtCompact(rootFleetBilled),
-                        sub: fmtPct((rootFleetBilled / allSafe) * 100, 0),
-                        color: 'var(--color-slate-500)',
-                      },
-                      {
-                        label: `${subFleetCount} 子代理`,
-                        value: fmtCompact(subFleetBilled),
-                        sub: fmtPct((subFleetBilled / allSafe) * 100, 0),
-                        color: 'var(--color-violet-500)',
-                      },
-                    ]
-                  : []),
-                {
-                  label: '全队新输入',
-                  value: fmtCompact(totalFleetInput),
-                  sub: fmtPct((totalFleetInput / allSafe) * 100),
-                  color: 'var(--color-blue-500)',
-                },
-                {
-                  label: '全队 Cache',
-                  value: fmtCompact(totalFleetCache),
-                  sub: fmtPct((totalFleetCache / allSafe) * 100),
-                  color: 'var(--color-green-500)',
-                },
-                {
-                  label: '全队输出',
-                  value: fmtCompact(totalFleetOutput),
-                  sub: fmtPct((totalFleetOutput / allSafe) * 100),
-                  color: 'var(--color-amber-500)',
-                },
-              ],
-              foot:
-                subFleetCount > 0
-                  ? `全队命中 ${allHit} · 子代理命中 ${subHit}`
-                  : `缓存命中率 ${allHit}`,
-            };
-            return (
-              <div className="lc-pulse-stat lc-pulse-stat-msg" {...tip<HTMLDivElement>(billedTip)}>
-                <span>总消耗</span>
-                <b>{fmtCompact(totalFleetBilled)}</b>
+      {(() => {
+        const allPrompt = totalFleetInput + totalFleetCache;
+        const allHit = allPrompt > 0 ? fmtPct((totalFleetCache / allPrompt) * 100) : '';
+        const allSafe = Math.max(1, totalFleetBilled);
+        const subPrompt = subFleetInput + subFleetCache;
+        const subHit = subPrompt > 0 ? fmtPct((subFleetCache / subPrompt) * 100) : '0%';
+        const headerTitle =
+          fleet.swarmTitle ||
+          (fleet.source === 'swarm'
+            ? 'Swarm 协作'
+            : fleet.source === 'hybrid'
+              ? 'Swarm · 子代理'
+              : '子代理协作');
+        const billedTip: TipSpec = {
+          head: `全队总消耗 · ${fmtCompact(totalFleetBilled)}`,
+          rows: [
+            ...(subFleetCount > 0
+              ? [
+                  {
+                    label: '主会话',
+                    value: fmtCompact(rootFleetBilled),
+                    sub: fmtPct((rootFleetBilled / allSafe) * 100, 0),
+                    color: 'var(--color-slate-500)',
+                  },
+                  {
+                    label: `${subFleetCount} 子代理`,
+                    value: fmtCompact(subFleetBilled),
+                    sub: fmtPct((subFleetBilled / allSafe) * 100, 0),
+                    color: 'var(--color-violet-500)',
+                  },
+                ]
+              : []),
+            {
+              label: '全队新输入',
+              value: fmtCompact(totalFleetInput),
+              sub: fmtPct((totalFleetInput / allSafe) * 100),
+              color: 'var(--color-blue-500)',
+            },
+            {
+              label: '全队 Cache',
+              value: fmtCompact(totalFleetCache),
+              sub: fmtPct((totalFleetCache / allSafe) * 100),
+              color: 'var(--color-green-500)',
+            },
+            {
+              label: '全队输出',
+              value: fmtCompact(totalFleetOutput),
+              sub: fmtPct((totalFleetOutput / allSafe) * 100),
+              color: 'var(--color-amber-500)',
+            },
+          ],
+          foot:
+            subFleetCount > 0
+              ? `全队命中 ${allHit || '0%'} · 子代理命中 ${subHit}`
+              : `缓存命中率 ${allHit || '0%'}`,
+        };
+        return (
+          <header className="lc-pulse-header">
+            <div className="lc-pulse-head-row">
+              <h2 className="lc-pulse-title" title={headerTitle}>
+                {headerTitle}
+              </h2>
+              <span className={`lc-pulse-state ${fleet.stats.running > 0 ? 'running' : ''}`}>
+                {fleet.stats.running > 0 ? (
+                  <>
+                    <i className="lc-live-dot" aria-hidden="true" />
+                    {fleet.stats.running} 运行中
+                  </>
+                ) : (
+                  '已结束'
+                )}
+              </span>
+            </div>
+            <div className="lc-pulse-metrics">
+              <span className="lc-pulse-metric">
+                <b>{fleet.stats.agents}</b> 代理
+              </span>
+              <span className="lc-pulse-metric">
+                <b>{fleet.stats.tasks}</b> 任务
+              </span>
+              <span className="lc-pulse-metric lc-pulse-metric-billed" {...tip<HTMLSpanElement>(billedTip)}>
+                消耗 <b>{fmtCompact(totalFleetBilled)}</b>
                 {subFleetCount > 0 ? (
-                  <small className="lc-pulse-stat-sub">
-                    主 {fmtCompact(rootFleetBilled)} · 子 {fmtCompact(subFleetBilled)}
-                  </small>
+                  <em>（主 {fmtCompact(rootFleetBilled)} · 子 {fmtCompact(subFleetBilled)}）</em>
                 ) : null}
-              </div>
-            );
-          })()}
-        </div>
-      </header>
+              </span>
+              {allHit ? (
+                <span className="lc-pulse-metric">
+                  命中 <b>{allHit}</b>
+                </span>
+              ) : null}
+            </div>
+          </header>
+        );
+      })()}
 
       {/* 1. Agent Network Tree */}
       <FleetNetworkGraph

@@ -140,13 +140,11 @@ export function CacheSurvivalCard(props: {
 
   const anyProtectionOn = settings.enabled || settings.softReminders;
   const headerStatusLabel = settings.enabled
-    ? settings.softReminders
-      ? `空闲>${threshold}分拦截 · 压缩提醒`
-      : `空闲>${threshold}分拦截`
+    ? '拦截已开'
     : settings.softReminders
-      ? '压缩提醒已开'
-      : '保护已关';
-  const headerStatusTip = `冷缓存拦截：${settings.enabled ? `已开（空闲超 ${threshold} 分钟且上下文 ≥${coldMinLabel}）` : '已关'} · 压缩提醒：${settings.softReminders ? `已开（达压缩线 50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、75% 每轮或 Gemini 含图）` : '已关'}`;
+      ? '仅压缩提醒'
+      : '已关闭';
+  const headerStatusTip = `冷拦截：${settings.enabled ? `>${threshold}m 且 ≥${coldMinLabel}` : '关'} · 压缩提醒：${settings.softReminders ? '开' : '关'}`;
 
   return (
     <div id="ci-cache-guard-card" className="lc-cg-wrap">
@@ -216,9 +214,9 @@ export function CacheSurvivalCard(props: {
                     <span className="lc-cg-set-title">冷缓存拦截</span>
                     <span
                       className="lc-cg-set-desc"
-                      title={`空闲超 ${threshold} 分钟且上下文 ≥${coldMinLabel} 时发前拦截，10 分钟内重发自动放行`}
+                      title={`空闲 >${threshold}m 且 ≥${coldMinLabel} 时拦截，10 分钟内重发放行`}
                     >
-                      空闲 &gt;{threshold}分 且 ≥{coldMinLabel} 时发前拦截
+                      空闲 &gt;{threshold}分 且 ≥{coldMinLabel} 时拦截
                     </span>
                   </div>
                   <button
@@ -278,7 +276,7 @@ export function CacheSurvivalCard(props: {
                     <span className="lc-cg-set-title">压缩提醒</span>
                     <span
                       className="lc-cg-set-desc"
-                      title={`达到压缩线 50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、75% 每轮，或 Gemini 会话含图（会大幅缩减缓存保存时间）时在回复末尾轻提示，不拦截发送`}
+                      title={`达压缩线 50% 每 ${CACHE_GUARD_HOT_WARN_REPEAT_TURNS} 轮、75% 每轮或 Gemini 含图轻提示，不拦截`}
                     >
                       50% 每{CACHE_GUARD_HOT_WARN_REPEAT_TURNS}轮、75% 每轮，或 Gemini 含图提示
                     </span>

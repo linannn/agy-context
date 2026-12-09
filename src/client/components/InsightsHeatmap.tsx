@@ -1,7 +1,7 @@
 import type { SyntheticEvent } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { InsightsDailyPoint, InsightsPreset } from '../../shared/types.ts';
-import { fmtCompact } from '../../shared/format.ts';
+import { createHeatLevelScale, fmtCompact } from '../../shared/format.ts';
 
 export function InsightsHeatmap(props: {
   heatmapDays: InsightsDailyPoint[];
@@ -108,14 +108,13 @@ export function InsightsHeatmap(props: {
     };
   }, [heatCols.length]);
 
-  const heatLevel = (val: number): number => {
-    if (val <= 0 || maxHeat <= 0) return 0;
-    const ratio = val / maxHeat;
-    if (ratio >= 0.75) return 4;
-    if (ratio >= 0.45) return 3;
-    if (ratio >= 0.2) return 2;
-    return 1;
-  };
+  const heatLevel = useMemo(
+    () =>
+      createHeatLevelScale(
+        heatmapDays.map((d) => (heatMetric === 'tokens' ? d.billedTokens : d.sessions)),
+      ),
+    [heatmapDays, heatMetric],
+  );
 
   return (
     <div ref={heatBoxRef} className="lc-heat-wrap" onMouseLeave={() => setHoverHeat(null)}>

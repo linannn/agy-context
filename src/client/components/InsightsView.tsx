@@ -69,7 +69,11 @@ export function InsightsView(props: {
 
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
-  const [selectedPick, setSelectedPick] = useState<{ kind: 'skill' | 'tool' | 'cmd'; name: string } | null>(null);
+  const [selectedPick, setSelectedPick] = useState<{
+    kind: 'model' | 'skill' | 'tool' | 'cmd';
+    name: string;
+    label?: string;
+  } | null>(null);
   const [search, setSearch] = useState('');
   const [coverage, setCoverage] = useState<'all' | 'active' | 'archived'>('all');
   const [sort, setSort] = useState<'recent' | 'tokens' | 'context'>('recent');
@@ -94,6 +98,12 @@ export function InsightsView(props: {
       if (selectedDay && !s.days.includes(selectedDay)) return false;
       if (selectedProject && s.project !== selectedProject) return false;
       if (selectedPick) {
+        if (selectedPick.kind === 'model') {
+          const matched = Array.isArray(s.modelNames)
+            ? s.modelNames.includes(selectedPick.name)
+            : s.model === selectedPick.name;
+          if (!matched) return false;
+        }
         if (selectedPick.kind === 'skill' && !s.skillNames.includes(selectedPick.name)) return false;
         if (selectedPick.kind === 'tool' && !s.toolNames.includes(selectedPick.name)) return false;
         if (selectedPick.kind === 'cmd' && !s.cmdNames.includes(selectedPick.name)) return false;
@@ -211,15 +221,17 @@ export function InsightsView(props: {
       <div className="lc-ov-head">
         <div className="lc-ov-head-top">
           <h2 className="lc-ov-title">{t('insights.title')}</h2>
-          <div className="lc-ov-head-right">
-            <span className="lc-ov-pill">
-              {error && presetMismatch
-                ? '加载失败'
-                : loading || presetMismatch
-                  ? '加载中…'
-                  : `${data.backfill.running ? '索引中…' : '已索引'} ${data.backfill.indexed}/${data.backfill.total}`}
-            </span>
-          </div>
+          {(error && presetMismatch) || loading || presetMismatch || data.backfill.running ? (
+            <div className="lc-ov-head-right">
+              <span className="lc-ov-pill">
+                {error && presetMismatch
+                  ? '加载失败'
+                  : loading || presetMismatch
+                    ? '加载中…'
+                    : `索引中… ${data.backfill.indexed}/${data.backfill.total}`}
+              </span>
+            </div>
+          ) : null}
         </div>
 
         <div className="lc-ov-head-bar">
@@ -257,14 +269,6 @@ export function InsightsView(props: {
         locale={locale}
       />
 
-      {/* Cache Guard Settings & Cross-Session Cache Survival Card */}
-      <CacheSurvivalCard
-        survival={data.cacheSurvival}
-        settings={cacheGuard}
-        onUpdateSettings={onUpdateCacheGuard}
-        autoExpand={autoExpandCacheGuard}
-      />
-
       {/* Band 1: Left-aligned 6 KPIs | Merged Dual-Axis Trend & 8-Week Heatmap Card */}
       <div className="lc-ov-first">
         <div className="lc-ov-kpis">
@@ -286,7 +290,7 @@ export function InsightsView(props: {
               unattrBilled > 0 ? `未归属子代理 ${fmtCompact(unattrBilled)}` : '',
             ].filter(Boolean);
             const billedTip: TipSpec = {
-              head: `累计计费 · ${fmtCompact(k.billedTokens)}`,
+              head: `累计消耗 · ${fmtCompact(k.billedTokens)}`,
               rows: [
                 {
                   label: '新输入',
@@ -352,10 +356,10 @@ export function InsightsView(props: {
               style={{
                 color:
                   k.cacheHitRate >= 0.6
-                    ? 'var(--lc-success)'
+                    ? 'var(--lc-success-fg)'
                     : k.cacheHitRate >= 0.3
                       ? 'var(--lc-fg)'
-                      : 'var(--lc-warn)',
+                      : 'var(--lc-warn-fg)',
               }}
             >
               {fmtPct(k.cacheHitRate * 100)}
@@ -375,7 +379,6 @@ export function InsightsView(props: {
           <div className="lc-ov-kpi" title={k.compactions >= 1000 ? `共 ${fmtNum(k.compactions)} 次压缩` : undefined}>
             <span className="lc-ov-kpi-label">{t('insights.compactions')}</span>
             <span className="lc-ov-kpi-val">{fmtCompact(k.compactions)}</span>
-            <span className="lc-ov-kpi-sub">次压缩</span>
           </div>
         </div>
 
@@ -436,14 +439,25 @@ export function InsightsView(props: {
         </Card>
       </div>
 
-      {/* Band 2: Balanced 2-Column Stats — Left: Token Sources Donut | Right: Billing Split + Timing Stats */}
+      {/* Cache Guard Settings & Cross-Session Cache Survival Card */}
+      <CacheSurvivalCard
+        survival={data.cacheSurvival}
+        settings={cacheGuard}
+        onUpdateSettings={onUpdateCacheGuard}
+        autoExpand={autoExpandCacheGuard}
+      />
+
+      {/* Band 2: Balanced 2-Column Stats — Left: Billing Split + Model Distribution | Right: Token Sources + Timing */}
       <InsightsStatsBand
         data={data}
         locale={locale}
         preset={preset}
         resetTick={resetTick}
+        selectedModel={selectedPick?.kind === 'model' ? selectedPick.name : null}
         onSelectPick={(pick) => {
-          setSelectedPick(pick);
+          setSelectedPick((prev) =>
+            prev && prev.kind === pick.kind && prev.name === pick.name ? null : pick,
+          );
           setPage(1);
           setSessionsOpen(true);
         }}
@@ -561,7 +575,7 @@ export function InsightsView(props: {
               <span className="ci-chevron">▸</span>
               <span className="ci-card-title">{t('insights.sessionList')}</span>
               <span className="spacer" />
-              <span className="lc-card-sub">点击展开</span>
+              <span className="lc-card-sub">{fmtCompact(filteredSessions.length)} 个会话</span>
             </button>
           )}
 
@@ -635,15 +649,21 @@ export function InsightsView(props: {
                     <button
                       type="button"
                       className="lc-ov-day-chip"
-                      title={`${selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
+                      title={`${selectedPick.kind === 'model' ? '模型' : selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
                       onClick={() => {
                         setSelectedPick(null);
                         setPage(1);
                       }}
                     >
                       <span className="lc-chip-text">
-                        {selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'}{' '}
-                        {selectedPick.name}
+                        {selectedPick.kind === 'model'
+                          ? '模型'
+                          : selectedPick.kind === 'skill'
+                            ? 'Skill'
+                            : selectedPick.kind === 'tool'
+                              ? '工具'
+                              : '命令'}{' '}
+                        {selectedPick.label || selectedPick.name}
                       </span>
                       <span className="lc-chip-tail" aria-hidden="true">×</span>
                     </button>
@@ -723,11 +743,9 @@ export function InsightsView(props: {
                         <span className="lc-ov-session-proj" title={s.projectPath || s.project}>
                           {s.project}
                         </span>
-                        <span className="lc-ov-session-sep" aria-hidden="true">·</span>
                         <span className="lc-ov-session-model" title={s.model || s.shortModel}>
                           {s.shortModel}
                         </span>
-                        <span className="lc-ov-session-sep" aria-hidden="true">·</span>
                         <span className="lc-ov-session-time">{fmtRelativeTime(s.updatedAt, locale)}</span>
                       </div>
 

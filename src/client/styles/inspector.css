@@ -1,20 +1,25 @@
 /* Inspector Tab: Stable Toolbar, Step Picker Popover, Step Cards, Markdown Detail Panels */
 /* Inspector */
-.ci-insp-controls { display: flex; flex-direction: column; gap: 8px; }
-.ci-insp-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ci-insp-stack { gap: 7px; }
+.ci-insp-controls { display: flex; flex-direction: column; gap: 5px; }
+.ci-insp-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.ci-insp-search-row { flex-wrap: nowrap; }
+.ci-insp-filter-row { flex-wrap: wrap; gap: 4px 6px; }
 .ci-search {
-  flex: 1 1 170px;
+  flex: 1 1 0;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 8px;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px;
   border-radius: var(--r-md);
   border: 1px solid var(--ci-border);
   background: var(--ci-field);
 }
 .ci-search input {
   width: 100%;
+  min-width: 0;
   border: 0;
   background: transparent;
   font-size: var(--text-xs);
@@ -32,15 +37,23 @@
   font-size: 13px;
   line-height: 1;
 }
-.ci-pill-group { display: flex; flex-wrap: wrap; gap: 5px; }
+.ci-pill-group { display: flex; flex-wrap: wrap; gap: 4px; }
 .ci-pill {
-  height: 24px;
-  padding: 0 9px;
+  height: 21px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--ci-border);
   background: transparent;
-  font-size: var(--text-2xs);
+  font-size: 10.5px;
   color: var(--ci-fg-2);
+  white-space: nowrap;
+}
+.ci-delta-toggle {
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-md);
+  font-size: var(--text-2xs);
 }
 .ci-pill:hover { background: var(--ci-hover); }
 .ci-pill.on {
@@ -166,8 +179,14 @@
 .ci-step-pop-turn { flex: none; white-space: nowrap; color: var(--ci-fg-muted); }
 .ci-step-pop-delta { flex: none; white-space: nowrap; color: var(--ci-fg-muted); font-size: 10px; }
 .ci-step-pop-tot { flex: none; white-space: nowrap; font-weight: 600; min-width: 36px; text-align: right; }
-.ci-insp-status { font-size: var(--text-2xs); color: var(--ci-fg-muted); }
-.ci-insp-list { display: flex; flex-direction: column; gap: 6px; }
+.ci-insp-status {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--ci-fg-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ci-insp-list { display: flex; flex-direction: column; gap: 5px; }
 .ci-step-card {
   background: var(--ci-card);
   border: 1px solid var(--ci-card-border);
@@ -186,32 +205,39 @@
   padding: 0 5px;
   border-radius: var(--r-sm);
 }
-.ci-delta-badge.add { background: color-mix(in srgb, var(--ci-success) 16%, transparent); color: var(--ci-success); }
-.ci-delta-badge.del { background: color-mix(in srgb, var(--ci-error) 16%, transparent); color: var(--ci-error); }
+.ci-delta-badge.add { background: color-mix(in srgb, var(--ci-success) 16%, transparent); color: var(--ci-success-fg); }
+.ci-delta-badge.del { background: color-mix(in srgb, var(--ci-error) 16%, transparent); color: var(--ci-error-fg); }
 
 .ci-step-summary {
   width: 100%;
   border: 0;
   background: transparent;
   text-align: left;
-  padding: 8px 10px;
+  padding: 6px 9px;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
 }
 .ci-step-summary:hover { background: var(--ci-hover); }
 .ci-step-left { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
-.ci-step-top { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; font-size: var(--text-xs); }
+.ci-step-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 5px; font-size: var(--text-xs); }
 .ci-step-idx { font-family: var(--ci-mono); font-size: var(--text-2xs); color: var(--ci-fg-muted); }
 .ci-step-cat {
   font-size: 10px;
+  line-height: 1.35;
   padding: 1px 5px;
   border-radius: var(--r-sm);
   font-weight: 600;
-  color: #ffffff;
+  letter-spacing: 0.01em;
+  background: color-mix(in srgb, var(--cat-c, var(--cat-system)) 12%, transparent);
+  color: color-mix(in srgb, var(--cat-c, var(--cat-system)) 70%, #0f172a);
 }
-.ci-step-label { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+:root[data-theme="dark"] .ci-step-cat {
+  background: color-mix(in srgb, var(--cat-c, var(--cat-system)) 14%, transparent);
+  color: color-mix(in srgb, var(--cat-c, var(--cat-system)) 84%, #ffffff);
+}
+.ci-step-label { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
 .ci-step-preview { font-size: var(--text-2xs); color: var(--ci-fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ci-step-right {
   flex: none;

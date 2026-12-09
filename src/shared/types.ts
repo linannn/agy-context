@@ -624,6 +624,7 @@ export interface InsightsSessionCard {
   breakdown: CategoryBreakdownMap;
   lastUser: string;
   days: string[];
+  modelNames: string[];
   skillNames: string[];
   toolNames: string[];
   cmdNames: string[];
@@ -643,7 +644,11 @@ export interface InsightsModelRow {
   model: string;
   shortName: string;
   tokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens: number;
+  cacheHitRate: number;
   llmMs: number;
   calls: number;
   tps: number;

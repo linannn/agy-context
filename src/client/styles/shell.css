@@ -3,21 +3,27 @@
  * Follows Antigravity host theme tokens synced onto :root by /preload.js.
  */
 :root {
-  --ci-bg: var(--background, #f7f7f8);
-  --ci-card: var(--card, #ffffff);
-  --ci-fg: var(--foreground, #1d1f21);
+  --ci-bg: var(--lc-canvas);
+  --ci-card: var(--lc-layer-1);
+  --ci-fg: var(--lc-fg);
   --ci-fg-2: var(--secondary-foreground, #3d4348);
-  --ci-fg-muted: var(--muted-foreground, #5d676f);
-  --ci-border: var(--border, rgba(0, 0, 0, 0.08));
-  --ci-card-border: var(--card-border, rgba(0, 0, 0, 0.1));
+  --ci-fg-muted: var(--lc-fg-2);
+  --ci-border: var(--lc-control-border);
+  --ci-card-border: var(--lc-border-2);
   --ci-primary: var(--primary, #007acc);
-  --ci-error: var(--error, #cb3d3d);
-  --ci-success: #10b981;
-  --ci-warning: #d97706;
-  --ci-hover: color-mix(in srgb, var(--ci-fg) 5%, transparent);
+  --ci-error: var(--lc-error);
+  --ci-success: var(--lc-success);
+  --ci-warning: var(--lc-warn);
+  --ci-success-fg: var(--lc-success-fg);
+  --ci-warning-fg: var(--lc-warn-fg);
+  --ci-error-fg: var(--lc-error-fg);
+  --ci-violet-fg: var(--lc-violet-fg);
+  --ci-orange-fg: var(--lc-orange-fg);
+  --ci-blue-fg: var(--lc-blue-fg);
+  --ci-hover: var(--lc-hover);
   --ci-fill: color-mix(in srgb, var(--ci-fg) 6%, transparent);
   --ci-field: color-mix(in srgb, var(--ci-fg) 4.5%, transparent);
-  --ci-line: color-mix(in srgb, var(--ci-fg) 8%, transparent);
+  --ci-line: color-mix(in srgb, var(--ci-fg) 7%, transparent);
 
   /* Category semantic hues (synced with src/shared/categories.ts CATS) */
   --cat-system: var(--color-indigo-500);
@@ -29,8 +35,8 @@
   --cat-assistant: var(--color-blue-500);
   --cat-tool: var(--color-teal-500);
 
-  --ci-font: var(--font-family, "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
-  --ci-mono: var(--editor-font-family, "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  --ci-font: var(--lc-font);
+  --ci-mono: var(--lc-mono);
 
   --text-2xs: 11px;
   --text-xs: 12px;
@@ -45,18 +51,10 @@
 }
 
 :root[data-theme="dark"] {
-  --ci-bg: var(--background, #181a1f);
-  --ci-card: var(--card, #1e2128);
-  --ci-fg: var(--foreground, #eef1f5);
   --ci-fg-2: var(--secondary-foreground, #c7cfd9);
-  --ci-fg-muted: var(--muted-foreground, #8e98a6);
-  --ci-border: var(--border, rgba(255, 255, 255, 0.09));
-  --ci-card-border: var(--card-border, rgba(255, 255, 255, 0.12));
-  --ci-error: var(--error, #ef5350);
-  --ci-warning: #f59e0b;
-  --ci-hover: color-mix(in srgb, var(--ci-fg) 6%, transparent);
-  --ci-fill: color-mix(in srgb, var(--ci-fg) 8%, transparent);
-  --ci-field: color-mix(in srgb, var(--ci-fg) 6.5%, transparent);
+  --ci-fill: color-mix(in srgb, var(--ci-fg) 9%, transparent);
+  --ci-field: color-mix(in srgb, var(--ci-fg) 6%, transparent);
+  --ci-line: color-mix(in srgb, var(--ci-fg) 6.5%, transparent);
 }
 
 html, body, #root {
@@ -336,34 +334,41 @@ html, body, #root {
   height: 24px;
   padding: 0 8px;
   border-radius: var(--r-md);
-  background: var(--ci-fill);
+  border: 1px solid var(--ci-border);
+  background: color-mix(in srgb, var(--ci-fg) 8%, transparent);
   font-size: var(--text-2xs);
-  color: var(--ci-fg-2);
+  font-weight: 500;
+  color: var(--ci-fg);
   white-space: nowrap;
 }
 .ci-badge-violet {
-  background: color-mix(in srgb, var(--cat-checkpoint) 14%, transparent);
-  color: var(--cat-checkpoint);
+  background: color-mix(in srgb, var(--cat-checkpoint) 16%, transparent);
+  border-color: color-mix(in srgb, var(--cat-checkpoint) 32%, transparent);
+  color: var(--ci-violet-fg);
+  font-weight: 600;
 }
 .ci-badge-btn {
-  border: 1px solid transparent;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 .ci-badge-btn:hover {
-  background: color-mix(in srgb, var(--cat-checkpoint) 22%, transparent);
-  border-color: color-mix(in srgb, var(--cat-checkpoint) 42%, transparent);
+  background: color-mix(in srgb, var(--cat-checkpoint) 23%, transparent);
+  border-color: color-mix(in srgb, var(--cat-checkpoint) 46%, transparent);
 }
 .ci-badge-blue {
-  background: color-mix(in srgb, var(--cat-assistant) 14%, transparent);
-  color: var(--cat-assistant);
+  background: color-mix(in srgb, var(--cat-assistant) 16%, transparent);
+  border-color: color-mix(in srgb, var(--cat-assistant) 32%, transparent);
+  color: var(--ci-blue-fg);
+  font-weight: 600;
 }
 .ci-badge-quota {
   max-width: 100%;
   min-width: 0;
   font-variant-numeric: tabular-nums;
-  background: color-mix(in srgb, var(--ci-success) 12%, transparent);
-  color: var(--ci-fg-2);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--ci-success) 15%, transparent);
+  border-color: color-mix(in srgb, var(--ci-success) 34%, transparent);
+  color: var(--ci-success-fg);
 }
 .ci-badge-text {
   min-width: 0;
@@ -372,25 +377,29 @@ html, body, #root {
   white-space: nowrap;
 }
 .ci-badge-quota:hover {
-  background: color-mix(in srgb, var(--ci-success) 18%, transparent);
-  border-color: color-mix(in srgb, var(--ci-success) 38%, transparent);
-  color: var(--ci-fg);
+  background: color-mix(in srgb, var(--ci-success) 22%, transparent);
+  border-color: color-mix(in srgb, var(--ci-success) 48%, transparent);
+  color: var(--ci-success-fg);
 }
 .ci-badge-quota.tone-warn {
-  background: color-mix(in srgb, var(--ci-warning) 14%, transparent);
-  color: var(--ci-warning);
+  background: color-mix(in srgb, var(--ci-warning) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ci-warning) 38%, transparent);
+  color: var(--ci-warning-fg);
 }
 .ci-badge-quota.tone-warn:hover {
-  background: color-mix(in srgb, var(--ci-warning) 22%, transparent);
-  border-color: color-mix(in srgb, var(--ci-warning) 44%, transparent);
+  background: color-mix(in srgb, var(--ci-warning) 24%, transparent);
+  border-color: color-mix(in srgb, var(--ci-warning) 50%, transparent);
+  color: var(--ci-warning-fg);
 }
 .ci-badge-quota.tone-danger {
-  background: color-mix(in srgb, var(--ci-error) 14%, transparent);
-  color: var(--ci-error);
+  background: color-mix(in srgb, var(--ci-error) 17%, transparent);
+  border-color: color-mix(in srgb, var(--ci-error) 42%, transparent);
+  color: var(--ci-error-fg);
 }
 .ci-badge-quota.tone-danger:hover {
-  background: color-mix(in srgb, var(--ci-error) 22%, transparent);
-  border-color: color-mix(in srgb, var(--ci-error) 44%, transparent);
+  background: color-mix(in srgb, var(--ci-error) 24%, transparent);
+  border-color: color-mix(in srgb, var(--ci-error) 54%, transparent);
+  color: var(--ci-error-fg);
 }
 
 /* Return Banner when inspecting subagent or another session */
@@ -537,16 +546,8 @@ html, body, #root {
 .ci-card-head-center {
   align-items: center;
 }
-.ci-card-head-stack {
-  flex: 1 1 150px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
 .ci-card-title { margin: 0; font-size: var(--text-sm); font-weight: 600; }
 .ci-card-sub { font-size: var(--text-2xs); color: var(--ci-fg-muted); font-variant-numeric: tabular-nums; }
-.ci-card-sub-ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .ci-label-sm { font-size: var(--text-xs); color: var(--ci-fg-muted); }
 
 .ci-empty-inline {

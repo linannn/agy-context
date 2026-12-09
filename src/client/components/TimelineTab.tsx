@@ -373,7 +373,7 @@ export function TimelineTab(props: {
           <div className="ci-legend-row">
             <span className="ci-legend-item static">
               <span className="ci-dot" style={{ background: CACHE_HIT_COLOR }} />
-              <span>Cache 命中</span>
+              <span>缓存命中</span>
             </span>
             <span className="ci-legend-item static">
               <span className="ci-dot" style={{ background: NEW_INPUT_COLOR }} />
@@ -400,7 +400,7 @@ export function TimelineTab(props: {
                 输入 {fmtCompact(focusedReq.total)} · 输出 {fmtCompact(focusedReq.outputTokens)}
               </span>
               <span className="ci-card-sub">
-                增量 {fmtSigned(focusedEffDelta)} · Cache 命中 {(focusedReq.cacheHitRate * 100).toFixed(1)}%
+                增量 {fmtSigned(focusedEffDelta)} · 缓存命中 {(focusedReq.cacheHitRate * 100).toFixed(1)}%
                 {focusedReq.activeMs > 0 ? ` · ${fmtDuration(focusedReq.activeMs)}` : ''}
               </span>
               <span className="spacer" />
@@ -732,7 +732,7 @@ export function TimelineTab(props: {
 
                         <span className="spacer" />
                         <span className="ci-tl-stats">
-                          输入 <strong>{fmtCompact(r.total)}</strong> · Cache 命中 {(r.cacheHitRate * 100).toFixed(0)}% · 输出{' '}
+                          输入 <strong>{fmtCompact(r.total)}</strong> · 缓存命中 {(r.cacheHitRate * 100).toFixed(0)}% · 输出{' '}
                           {fmtCompact(r.outputTokens)}
                         </span>
                       </div>

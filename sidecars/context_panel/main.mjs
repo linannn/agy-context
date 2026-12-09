@@ -1145,10 +1145,33 @@ function shortModelName(model) {
   if (orchMatch) {
     return orchMatch[1] ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}` : "Pro Orchestrator";
   }
-  const gemMatch = low.match(/^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|lite))?$/);
+  const gemMatch = low.match(
+    /^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|minimal|lite))?(?:-1m)?$/
+  );
   if (gemMatch) {
     const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
     return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
+  }
+  const claudeMatch = low.match(
+    /^claude-(opus|sonnet|haiku)(?:-(\d+)(?:[.-](\d+))?)?(-thinking)?(?:-(xhigh|high|medium|low|minimal))?(?:-1m)?$/
+  );
+  if (claudeMatch) {
+    const fam = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
+    const ver = claudeMatch[2] ? ` ${claudeMatch[2]}${claudeMatch[3] ? `.${claudeMatch[3]}` : ""}` : "";
+    const effort = claudeMatch[5] ? ` (${claudeMatch[5]})` : claudeMatch[4] ? " (thinking)" : "";
+    return `Claude ${fam}${ver}${effort}`;
+  }
+  const gptMatch = low.match(
+    /^gpt-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro))?(?:-(xhigh|high|medium|low|minimal))?$/
+  );
+  if (gptMatch) {
+    const sub = gptMatch[2] ? ` ${gptMatch[2].charAt(0).toUpperCase() + gptMatch[2].slice(1)}` : "";
+    const effort = gptMatch[3] ? ` (${gptMatch[3]})` : "";
+    return `GPT-${gptMatch[1]}${sub}${effort}`;
+  }
+  const genericEffort = raw.match(/^(.+?)-(xhigh|high|medium|low|minimal)$/i);
+  if (genericEffort) {
+    return `${genericEffort[1]} (${genericEffort[2].toLowerCase()})`;
   }
   return raw;
 }
@@ -2027,12 +2050,18 @@ function loadRuleDetail(rulePath, workspaceRoots = []) {
 
 // src/server/transcript.ts
 var SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
+var TOOL_OUTPUT_TS_HEADER_RE = /^(?:\s*(?:Created|Completed)\s+At:\s*\d{4}-\d{2}-\d{2}[T\s][^\r\n]*(?:\r?\n|$))+/;
 var SUBAGENT_CONV_ID_RE = /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
 var CACHE_MAX_ENTRIES = 64;
 var IDLE_GAP_MS = 12e4;
 function safeNonNegInt(v) {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+function stripToolOutputTimestampHeader(text) {
+  if (!text) return "";
+  const stripped = text.replace(TOOL_OUTPUT_TS_HEADER_RE, "").trimStart();
+  return stripped || text;
 }
 var parseCache = /* @__PURE__ */ new Map();
 function peekConversationWorkspaceRoot(appData, convId) {
@@ -2172,7 +2201,7 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
         mcpServer = parts[0] || "mcp";
       }
       label = skillName ? `skill:${skillName}` : matchedTool ? matchedTool.label : "Tool Result";
-      preview = oneLine(errorStr || contentStr, 240);
+      preview = oneLine(stripToolOutputTimestampHeader(errorStr || contentStr), 240);
     } else if (type === "CHECKPOINT") {
       if (status !== "ERROR" && !errorStr) {
         pendingCalls = [];
@@ -4356,7 +4385,7 @@ var BREAKDOWN_KEYS = [
 function isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
-function sanitizeModelsMap(raw) {
+function sanitizeModelsMap(raw, allowLegacyFields = false) {
   if (!isPlainObj(raw)) return null;
   const out = /* @__PURE__ */ Object.create(null);
   for (const [k, v] of Object.entries(raw)) {
@@ -4365,10 +4394,19 @@ function sanitizeModelsMap(raw) {
     if (typeof v.shortName !== "string" || !isFiniteNum(v.tokens) || !isFiniteNum(v.outputTokens) || !isFiniteNum(v.llmMs) || !isFiniteNum(v.calls)) {
       return null;
     }
+    const inputTokens = v.inputTokens === void 0 && allowLegacyFields ? 0 : isFiniteNum(v.inputTokens) ? v.inputTokens : NaN;
+    const cacheReadTokens = v.cacheReadTokens === void 0 && allowLegacyFields ? 0 : isFiniteNum(v.cacheReadTokens) ? v.cacheReadTokens : NaN;
+    const thinkingTokens = v.thinkingTokens === void 0 && allowLegacyFields ? 0 : isFiniteNum(v.thinkingTokens) ? v.thinkingTokens : NaN;
+    if (!isFiniteNum(inputTokens) || !isFiniteNum(cacheReadTokens) || !isFiniteNum(thinkingTokens)) {
+      return null;
+    }
     out[k] = {
       shortName: v.shortName,
       tokens: v.tokens,
+      inputTokens,
+      cacheReadTokens,
       outputTokens: v.outputTokens,
+      thinkingTokens,
       llmMs: v.llmMs,
       calls: v.calls
     };
@@ -4439,7 +4477,7 @@ function sanitizeBreakdown(raw) {
   }
   return out;
 }
-function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
+function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, allowLegacyModelFields = false) {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
   if (!isFiniteNum(raw.mtime) || !isFiniteNum(raw.size) || !isFiniteNum(raw.createdAt) || !isFiniteNum(raw.updatedAt) || !isFiniteNum(raw.turns) || !isFiniteNum(raw.steps) || !isFiniteNum(raw.billedTokens) || !isFiniteNum(raw.inputTokens) || !isFiniteNum(raw.cacheReadTokens) || !isFiniteNum(raw.outputTokens) || !isFiniteNum(raw.currentPromptTokens) || !isFiniteNum(raw.contextWindow) || !isFiniteNum(raw.cacheHitRate) || !isFiniteNum(raw.compactions) || !isFiniteNum(raw.activeMs) || !isFiniteNum(raw.llmMs) || !isFiniteNum(raw.toolBusyMs) || !isFiniteNum(raw.overheadMs) || !isFiniteNum(raw.idleCarvedMs) || !isFiniteNum(raw.wallMs) || !isFiniteNum(raw.llmCalls) || !isFiniteNum(raw.toolCalls)) {
@@ -4502,7 +4540,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
     const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
-    const dayModels = sanitizeModelsMap(d.models);
+    const dayModels = sanitizeModelsMap(d.models, allowLegacyModelFields);
     const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
     if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels || !daySurvival) {
       return null;
@@ -4541,7 +4579,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
     if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
     hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
-  const models = sanitizeModelsMap(raw.models);
+  const models = sanitizeModelsMap(raw.models, allowLegacyModelFields);
   const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
   if (!models || !cacheSurvival) return null;
   const deletedAt = typeof raw.deletedAt === "number" && raw.deletedAt > 0 ? raw.deletedAt : void 0;
@@ -4595,7 +4633,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false) {
     cacheSurvival
   };
 }
-function cacheFilePath(version = 10) {
+function cacheFilePath(version = 11) {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
   return join6(dir, `insights-cache.v${version}.json`);
 }
@@ -4616,11 +4654,11 @@ function weekStartOf(dayStr) {
 function loadDiskCacheOnce() {
   if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath(10);
+  const p = cacheFilePath(11);
   try {
     if (existsSync4(p)) {
       const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-      if (parsed?.version === 10 && isPlainObj(parsed.sessions)) {
+      if (parsed?.version === 11 && isPlainObj(parsed.sessions)) {
         for (const [id, entry] of Object.entries(parsed.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
           const clean = sanitizeLoadedSession(id, entry);
@@ -4629,7 +4667,7 @@ function loadDiskCacheOnce() {
       }
       return;
     }
-    for (const legacyVer of [9, 8, 7]) {
+    for (const legacyVer of [10, 9, 8, 7]) {
       const legacyPath = cacheFilePath(legacyVer);
       if (!existsSync4(legacyPath)) continue;
       try {
@@ -4638,7 +4676,7 @@ function loadDiskCacheOnce() {
         let migrated = 0;
         for (const [id, entry] of Object.entries(legacy.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7);
+          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, true);
           if (clean && clean.deletedAt && clean.deletedAt > 0) {
             indexMap.set(id, clean);
             migrated++;
@@ -4910,7 +4948,7 @@ function flushDiskCache(targetPath) {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 10, sessions });
+    const payload = JSON.stringify({ version: 11, sessions });
     const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight = false;
@@ -4997,6 +5035,7 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
   let epochCallW = 0;
   const sessionSlices = emptyBilledSlices();
   const sessionSurvival = /* @__PURE__ */ Object.create(null);
+  const models = /* @__PURE__ */ Object.create(null);
   const daySpan = /* @__PURE__ */ new Map();
   const trackDayTs = (day, ts) => {
     if (!day || !Number.isFinite(ts) || ts <= 0) return;
@@ -5127,13 +5166,44 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     }
     const mKey = r.model || "unknown";
     if (!isUnsafeObjectKey(mKey)) {
+      const shortName = r.shortModel || mKey;
       if (!cur.models) cur.models = /* @__PURE__ */ Object.create(null);
-      const dm = Object.prototype.hasOwnProperty.call(cur.models, mKey) ? cur.models[mKey] : { shortName: r.shortModel || mKey, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
+      const dm = Object.prototype.hasOwnProperty.call(cur.models, mKey) ? cur.models[mKey] : {
+        shortName,
+        tokens: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        llmMs: 0,
+        calls: 0
+      };
       dm.tokens += reqBilled;
+      dm.inputTokens += r.inputTokens;
+      dm.cacheReadTokens += r.cacheReadTokens;
       dm.outputTokens += r.outputTokens;
+      dm.thinkingTokens += outThink;
       dm.llmMs += r.llmMs;
       dm.calls += 1;
       cur.models[mKey] = dm;
+      const sm = Object.prototype.hasOwnProperty.call(models, mKey) ? models[mKey] : {
+        shortName,
+        tokens: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        llmMs: 0,
+        calls: 0
+      };
+      sm.tokens += reqBilled;
+      sm.inputTokens += r.inputTokens;
+      sm.cacheReadTokens += r.cacheReadTokens;
+      sm.outputTokens += r.outputTokens;
+      sm.thinkingTokens += outThink;
+      sm.llmMs += r.llmMs;
+      sm.calls += 1;
+      models[mKey] = sm;
     }
     const hr = toLocalHourKey(ts);
     if (hr) {
@@ -5241,17 +5311,6 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     if (c.durationMs > 0 && !isUnsafeObjectKey(c.program)) {
       cmdDurationMs[c.program] = ownNum(cmdDurationMs, c.program) + c.durationMs;
     }
-  }
-  const models = /* @__PURE__ */ Object.create(null);
-  for (const r of snap.requests) {
-    const key = r.model || "unknown";
-    if (isUnsafeObjectKey(key)) continue;
-    const cur = Object.prototype.hasOwnProperty.call(models, key) ? models[key] : { shortName: r.shortModel || key, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
-    cur.tokens += r.total + r.outputTokens;
-    cur.outputTokens += r.outputTokens;
-    cur.llmMs += r.llmMs;
-    cur.calls += 1;
-    models[key] = cur;
   }
   const billedSlices = sessionSlices;
   const lastUserNode = [...snap.nodes].reverse().find((n) => n.cat === "user" && n.preview);
@@ -5963,20 +6022,31 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     }
   };
   const sessions = [];
-  const mergeModels = (src) => {
+  const mergeModels = (src, sessModels) => {
     if (!src) return;
     for (const [mKey, mVal] of Object.entries(src)) {
       if (isUnsafeObjectKey(mKey) || !isPlainObj(mVal)) continue;
+      if (sessModels && (Number(mVal.calls) > 0 || Number(mVal.tokens) > 0)) {
+        sessModels.add(mKey);
+      }
+      const normShort = mKey === "unknown" ? "Unknown" : shortModelName(mKey);
+      const displayShort = normShort !== mKey ? normShort : typeof mVal.shortName === "string" && mVal.shortName ? mVal.shortName : mKey;
       const e = modelMap.get(mKey) || {
         model: mKey,
-        shortName: typeof mVal.shortName === "string" ? mVal.shortName : mKey,
+        shortName: displayShort,
         tokens: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         llmMs: 0,
         calls: 0
       };
       e.tokens += Number(mVal.tokens) || 0;
+      e.inputTokens += Number(mVal.inputTokens) || 0;
+      e.cacheReadTokens += Number(mVal.cacheReadTokens) || 0;
       e.outputTokens += Number(mVal.outputTokens) || 0;
+      e.thinkingTokens += Number(mVal.thinkingTokens) || 0;
       e.llmMs += Number(mVal.llmMs) || 0;
       e.calls += Number(mVal.calls) || 0;
       modelMap.set(mKey, e);
@@ -6025,6 +6095,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     let sessActiveMs = 0;
     const sessSlices = emptyBilledSlices();
     const sessDays = /* @__PURE__ */ new Set();
+    const sessModelNames = /* @__PURE__ */ new Set();
     const sessSkillNames = /* @__PURE__ */ new Set();
     const sessToolNames = /* @__PURE__ */ new Set();
     const sessCmdNames = /* @__PURE__ */ new Set();
@@ -6060,7 +6131,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
           sessSlices[key] += sv;
           sliceTotals[key] += sv;
         }
-        mergeModels(d.models);
+        mergeModels(d.models, sessModelNames);
         mergeCacheSurvival(d.cacheSurvival);
         for (const [name, cnt] of Object.entries(d.skills)) {
           if (isUnsafeObjectKey(name)) continue;
@@ -6126,7 +6197,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         sessSlices[key] = sv;
         sliceTotals[key] += sv;
       }
-      mergeModels(s.models);
+      mergeModels(s.models, sessModelNames);
       mergeCacheSurvival(s.cacheSurvival);
       for (const [name, cnt] of Object.entries(s.skills)) {
         if (isUnsafeObjectKey(name)) continue;
@@ -6202,6 +6273,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
               activeMs: 0,
               slices: emptyBilledSlices(),
               days: /* @__PURE__ */ new Set(),
+              modelNames: /* @__PURE__ */ new Set(),
               skillNames: /* @__PURE__ */ new Set(),
               toolNames: /* @__PURE__ */ new Set(),
               cmdNames: /* @__PURE__ */ new Set(),
@@ -6221,6 +6293,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
           r.activeMs += sessActiveMs;
           for (const key of RING_ORDER) r.slices[key] += sessSlices[key] || 0;
           for (const day of sessDays) r.days.add(day);
+          for (const name of sessModelNames) r.modelNames.add(name);
           for (const name of sessSkillNames) r.skillNames.add(name);
           for (const name of sessToolNames) r.toolNames.add(name);
           for (const name of sessCmdNames) r.cmdNames.add(name);
@@ -6251,6 +6324,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       compactions: sessCompactions,
       activeMs: sessActiveMs,
       slices: sessSlices,
+      modelNames: sessModelNames,
       skillNames: sessSkillNames,
       toolNames: sessToolNames,
       cmdNames: sessCmdNames
@@ -6284,6 +6358,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       compactions: 0,
       activeMs: 0,
       slices: emptyBilledSlices(),
+      modelNames: /* @__PURE__ */ new Set(),
       skillNames: /* @__PURE__ */ new Set(),
       toolNames: /* @__PURE__ */ new Set(),
       cmdNames: /* @__PURE__ */ new Set()
@@ -6317,14 +6392,19 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     const mergedPromptTotal = mergedInput + mergedCacheRead;
     const mergedCacheHitRate = sliceByDay || hasRollup ? mergedPromptTotal > 0 ? mergedCacheRead / mergedPromptTotal : 0 : s.cacheHitRate;
     const mergedDays = new Set(Object.keys(s.daily));
+    const mergedModels = new Set(entry.modelNames);
     const mergedSkills = new Set(entry.skillNames);
     const mergedTools = new Set(entry.toolNames);
     const mergedCmds = new Set(entry.cmdNames);
     if (hasRollup) {
       for (const day of rollup.days) mergedDays.add(day);
+      for (const name of rollup.modelNames) mergedModels.add(name);
       for (const name of rollup.skillNames) mergedSkills.add(name);
       for (const name of rollup.toolNames) mergedTools.add(name);
       for (const name of rollup.cmdNames) mergedCmds.add(name);
+    }
+    if (!sliceByDay && mergedModels.size === 0 && s.model) {
+      mergedModels.add(s.model);
     }
     sessions.push({
       id: s.id,
@@ -6356,6 +6436,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
       days: [...mergedDays],
+      modelNames: [...mergedModels],
       skillNames: [...mergedSkills],
       toolNames: [...mergedTools],
       cmdNames: [...mergedCmds]
@@ -6382,10 +6463,14 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     return { ...sk, description: cat?.description, path: cat?.path };
   });
   const cmdDurationTally = [...cmdMap.values()].sort((a, b) => b.durationMs - a.durationMs || b.count - a.count).slice(0, 15);
-  const models = [...modelMap.values()].sort((a, b) => b.llmMs - a.llmMs || b.tokens - a.tokens).slice(0, 12).map((m) => ({
-    ...m,
-    tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round(m.outputTokens / (m.llmMs / 1e3) * 10) / 10 : 0
-  }));
+  const models = [...modelMap.values()].sort((a, b) => b.tokens - a.tokens || b.calls - a.calls).slice(0, 20).map((m) => {
+    const mPrompt = m.inputTokens + m.cacheReadTokens;
+    return {
+      ...m,
+      cacheHitRate: mPrompt > 0 ? m.cacheReadTokens / mPrompt : 0,
+      tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round(m.outputTokens / (m.llmMs / 1e3) * 10) / 10 : 0
+    };
+  });
   const categoryTopSessions = {};
   for (const [key, list] of catSessionsMap.entries()) {
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);

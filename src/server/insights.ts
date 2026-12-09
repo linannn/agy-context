@@ -53,6 +53,7 @@ import {
   extractSubagentDispatchSender,
   isUnsafeObjectKey,
   peekConversationSubagentInfo,
+  shortModelName,
   SUBAGENT_DISPATCH_MSG_RE,
 } from './transcriptIO.ts';
 
@@ -68,7 +69,10 @@ interface IndexedHourData {
 interface IndexedModelStats {
   shortName: string;
   tokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
   outputTokens: number;
+  thinkingTokens: number;
   llmMs: number;
   calls: number;
 }
@@ -151,7 +155,7 @@ interface IndexedSessionSummary {
 }
 
 interface DiskCachePayload {
-  version: 10;
+  version: 11;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -246,7 +250,7 @@ function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
-function sanitizeModelsMap(raw: unknown): Record<string, IndexedModelStats> | null {
+function sanitizeModelsMap(raw: unknown, allowLegacyFields = false): Record<string, IndexedModelStats> | null {
   if (!isPlainObj(raw)) return null;
   const out = Object.create(null) as Record<string, IndexedModelStats>;
   for (const [k, v] of Object.entries(raw)) {
@@ -261,10 +265,22 @@ function sanitizeModelsMap(raw: unknown): Record<string, IndexedModelStats> | nu
     ) {
       return null;
     }
+    const inputTokens =
+      v.inputTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.inputTokens) ? v.inputTokens : NaN;
+    const cacheReadTokens =
+      v.cacheReadTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.cacheReadTokens) ? v.cacheReadTokens : NaN;
+    const thinkingTokens =
+      v.thinkingTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.thinkingTokens) ? v.thinkingTokens : NaN;
+    if (!isFiniteNum(inputTokens) || !isFiniteNum(cacheReadTokens) || !isFiniteNum(thinkingTokens)) {
+      return null;
+    }
     out[k] = {
       shortName: v.shortName,
       tokens: v.tokens,
+      inputTokens,
+      cacheReadTokens,
       outputTokens: v.outputTokens,
+      thinkingTokens,
       llmMs: v.llmMs,
       calls: v.calls,
     };
@@ -365,6 +381,7 @@ function sanitizeLoadedSession(
   expectedId: string,
   raw: unknown,
   allowMissingSurvival = false,
+  allowLegacyModelFields = false,
 ): IndexedSessionSummary | null {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
@@ -479,7 +496,7 @@ function sanitizeLoadedSession(
     const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
-    const dayModels = sanitizeModelsMap(d.models);
+    const dayModels = sanitizeModelsMap(d.models, allowLegacyModelFields);
     const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
     if (
       !daySlices ||
@@ -530,7 +547,7 @@ function sanitizeLoadedSession(
     hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
 
-  const models = sanitizeModelsMap(raw.models);
+  const models = sanitizeModelsMap(raw.models, allowLegacyModelFields);
   const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
   if (!models || !cacheSurvival) return null;
 
@@ -587,7 +604,7 @@ function sanitizeLoadedSession(
   };
 }
 
-function cacheFilePath(version: 7 | 8 | 9 | 10 = 10): string {
+function cacheFilePath(version: 7 | 8 | 9 | 10 | 11 = 11): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
   return join(dir, `insights-cache.v${version}.json`);
 }
@@ -611,11 +628,11 @@ function weekStartOf(dayStr: string): string {
 function loadDiskCacheOnce(): void {
   if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath(10);
+  const p = cacheFilePath(11);
   try {
     if (existsSync(p)) {
       const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-      if (parsed?.version === 10 && isPlainObj(parsed.sessions)) {
+      if (parsed?.version === 11 && isPlainObj(parsed.sessions)) {
         for (const [id, entry] of Object.entries(parsed.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
           const clean = sanitizeLoadedSession(id, entry);
@@ -624,8 +641,8 @@ function loadDiskCacheOnce(): void {
       }
       return;
     }
-    // Preserve deleted-session ledger when upgrading from v9/v8/v7 -> v10; live sessions rebuild via backfill
-    for (const legacyVer of [9, 8, 7] as const) {
+    // Preserve deleted-session ledger when upgrading from v10/v9/v8/v7 -> v11; live sessions rebuild via backfill
+    for (const legacyVer of [10, 9, 8, 7] as const) {
       const legacyPath = cacheFilePath(legacyVer);
       if (!existsSync(legacyPath)) continue;
       try {
@@ -634,7 +651,7 @@ function loadDiskCacheOnce(): void {
         let migrated = 0;
         for (const [id, entry] of Object.entries(legacy.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7);
+          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, true);
           if (clean && clean.deletedAt && clean.deletedAt > 0) {
             indexMap.set(id, clean);
             migrated++;
@@ -961,7 +978,7 @@ function flushDiskCache(targetPath?: string): void {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 10, sessions });
+    const payload = JSON.stringify({ version: 11, sessions });
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -1105,6 +1122,7 @@ function buildIndexedSummaryFromSnap(
   let epochCallW = 0;
   const sessionSlices = emptyBilledSlices();
   const sessionSurvival = Object.create(null) as IndexedCacheSurvivalMap;
+  const models = Object.create(null) as Record<string, IndexedModelStats>;
   const daySpan = new Map<string, { min: number; max: number }>();
   const trackDayTs = (day: string, ts: number): void => {
     if (!day || !Number.isFinite(ts) || ts <= 0) return;
@@ -1251,15 +1269,49 @@ function buildIndexedSummaryFromSnap(
 
     const mKey = r.model || 'unknown';
     if (!isUnsafeObjectKey(mKey)) {
+      const shortName = r.shortModel || mKey;
       if (!cur.models) cur.models = Object.create(null) as Record<string, IndexedModelStats>;
       const dm = Object.prototype.hasOwnProperty.call(cur.models, mKey)
         ? cur.models[mKey]
-        : { shortName: r.shortModel || mKey, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
+        : {
+            shortName,
+            tokens: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            thinkingTokens: 0,
+            llmMs: 0,
+            calls: 0,
+          };
       dm.tokens += reqBilled;
+      dm.inputTokens += r.inputTokens;
+      dm.cacheReadTokens += r.cacheReadTokens;
       dm.outputTokens += r.outputTokens;
+      dm.thinkingTokens += outThink;
       dm.llmMs += r.llmMs;
       dm.calls += 1;
       cur.models[mKey] = dm;
+
+      const sm = Object.prototype.hasOwnProperty.call(models, mKey)
+        ? models[mKey]
+        : {
+            shortName,
+            tokens: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            thinkingTokens: 0,
+            llmMs: 0,
+            calls: 0,
+          };
+      sm.tokens += reqBilled;
+      sm.inputTokens += r.inputTokens;
+      sm.cacheReadTokens += r.cacheReadTokens;
+      sm.outputTokens += r.outputTokens;
+      sm.thinkingTokens += outThink;
+      sm.llmMs += r.llmMs;
+      sm.calls += 1;
+      models[mKey] = sm;
     }
 
     const hr = toLocalHourKey(ts);
@@ -1371,22 +1423,6 @@ function buildIndexedSummaryFromSnap(
     if (c.durationMs > 0 && !isUnsafeObjectKey(c.program)) {
       cmdDurationMs[c.program] = ownNum(cmdDurationMs, c.program) + c.durationMs;
     }
-  }
-  const models = Object.create(null) as Record<
-    string,
-    { shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }
-  >;
-  for (const r of snap.requests) {
-    const key = r.model || 'unknown';
-    if (isUnsafeObjectKey(key)) continue;
-    const cur = Object.prototype.hasOwnProperty.call(models, key)
-      ? models[key]
-      : { shortName: r.shortModel || key, tokens: 0, outputTokens: 0, llmMs: 0, calls: 0 };
-    cur.tokens += r.total + r.outputTokens;
-    cur.outputTokens += r.outputTokens;
-    cur.llmMs += r.llmMs;
-    cur.calls += 1;
-    models[key] = cur;
   }
 
   const billedSlices = sessionSlices;
@@ -2182,7 +2218,20 @@ export function buildInsightsSnapshot(
   const skillMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
   const toolMap = new Map<string, { name: string; count: number; sessions: number; tokens: number }>();
   const cmdMap = new Map<string, { name: string; count: number; sessions: number; durationMs: number }>();
-  const modelMap = new Map<string, { model: string; shortName: string; tokens: number; outputTokens: number; llmMs: number; calls: number }>();
+  const modelMap = new Map<
+    string,
+    {
+      model: string;
+      shortName: string;
+      tokens: number;
+      inputTokens: number;
+      cacheReadTokens: number;
+      outputTokens: number;
+      thinkingTokens: number;
+      llmMs: number;
+      calls: number;
+    }
+  >();
   const catSessionsMap = new Map<BilledCategory, InsightsCategorySessionRef[]>();
   const survivalByFamily = Object.create(null) as IndexedCacheSurvivalMap;
   const survivalAll = Object.create(null) as Record<string, [number, number, number]>;
@@ -2216,20 +2265,39 @@ export function buildInsightsSnapshot(
 
   const sessions: InsightsSessionCard[] = [];
 
-  const mergeModels = (src: Record<string, IndexedModelStats> | undefined): void => {
+  const mergeModels = (
+    src: Record<string, IndexedModelStats> | undefined,
+    sessModels?: Set<string>,
+  ): void => {
     if (!src) return;
     for (const [mKey, mVal] of Object.entries(src)) {
       if (isUnsafeObjectKey(mKey) || !isPlainObj(mVal)) continue;
+      if (sessModels && (Number(mVal.calls) > 0 || Number(mVal.tokens) > 0)) {
+        sessModels.add(mKey);
+      }
+      const normShort = mKey === 'unknown' ? 'Unknown' : shortModelName(mKey);
+      const displayShort =
+        normShort !== mKey
+          ? normShort
+          : typeof mVal.shortName === 'string' && mVal.shortName
+            ? mVal.shortName
+            : mKey;
       const e = modelMap.get(mKey) || {
         model: mKey,
-        shortName: typeof mVal.shortName === 'string' ? mVal.shortName : mKey,
+        shortName: displayShort,
         tokens: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         llmMs: 0,
         calls: 0,
       };
       e.tokens += Number(mVal.tokens) || 0;
+      e.inputTokens += Number(mVal.inputTokens) || 0;
+      e.cacheReadTokens += Number(mVal.cacheReadTokens) || 0;
       e.outputTokens += Number(mVal.outputTokens) || 0;
+      e.thinkingTokens += Number(mVal.thinkingTokens) || 0;
       e.llmMs += Number(mVal.llmMs) || 0;
       e.calls += Number(mVal.calls) || 0;
       modelMap.set(mKey, e);
@@ -2256,6 +2324,7 @@ export function buildInsightsSnapshot(
     compactions: number;
     activeMs: number;
     slices: Record<BilledCategory, number>;
+    modelNames: Set<string>;
     skillNames: Set<string>;
     toolNames: Set<string>;
     cmdNames: Set<string>;
@@ -2273,6 +2342,7 @@ export function buildInsightsSnapshot(
     activeMs: number;
     slices: Record<BilledCategory, number>;
     days: Set<string>;
+    modelNames: Set<string>;
     skillNames: Set<string>;
     toolNames: Set<string>;
     cmdNames: Set<string>;
@@ -2336,6 +2406,7 @@ export function buildInsightsSnapshot(
     let sessActiveMs = 0;
     const sessSlices = emptyBilledSlices();
     const sessDays = new Set<string>();
+    const sessModelNames = new Set<string>();
     const sessSkillNames = new Set<string>();
     const sessToolNames = new Set<string>();
     const sessCmdNames = new Set<string>();
@@ -2371,7 +2442,7 @@ export function buildInsightsSnapshot(
           sessSlices[key] += sv;
           sliceTotals[key] += sv;
         }
-        mergeModels(d.models);
+        mergeModels(d.models, sessModelNames);
         mergeCacheSurvival(d.cacheSurvival);
         for (const [name, cnt] of Object.entries(d.skills)) {
           if (isUnsafeObjectKey(name)) continue;
@@ -2437,7 +2508,7 @@ export function buildInsightsSnapshot(
         sessSlices[key] = sv;
         sliceTotals[key] += sv;
       }
-      mergeModels(s.models);
+      mergeModels(s.models, sessModelNames);
       mergeCacheSurvival(s.cacheSurvival);
       for (const [name, cnt] of Object.entries(s.skills)) {
         if (isUnsafeObjectKey(name)) continue;
@@ -2517,6 +2588,7 @@ export function buildInsightsSnapshot(
               activeMs: 0,
               slices: emptyBilledSlices(),
               days: new Set(),
+              modelNames: new Set(),
               skillNames: new Set(),
               toolNames: new Set(),
               cmdNames: new Set(),
@@ -2536,6 +2608,7 @@ export function buildInsightsSnapshot(
           r.activeMs += sessActiveMs;
           for (const key of RING_ORDER) r.slices[key] += sessSlices[key] || 0;
           for (const day of sessDays) r.days.add(day);
+          for (const name of sessModelNames) r.modelNames.add(name);
           for (const name of sessSkillNames) r.skillNames.add(name);
           for (const name of sessToolNames) r.toolNames.add(name);
           for (const name of sessCmdNames) r.cmdNames.add(name);
@@ -2568,6 +2641,7 @@ export function buildInsightsSnapshot(
       compactions: sessCompactions,
       activeMs: sessActiveMs,
       slices: sessSlices,
+      modelNames: sessModelNames,
       skillNames: sessSkillNames,
       toolNames: sessToolNames,
       cmdNames: sessCmdNames,
@@ -2603,6 +2677,7 @@ export function buildInsightsSnapshot(
       compactions: 0,
       activeMs: 0,
       slices: emptyBilledSlices(),
+      modelNames: new Set(),
       skillNames: new Set(),
       toolNames: new Set(),
       cmdNames: new Set(),
@@ -2646,14 +2721,19 @@ export function buildInsightsSnapshot(
         : s.cacheHitRate;
 
     const mergedDays = new Set<string>(Object.keys(s.daily));
+    const mergedModels = new Set<string>(entry.modelNames);
     const mergedSkills = new Set<string>(entry.skillNames);
     const mergedTools = new Set<string>(entry.toolNames);
     const mergedCmds = new Set<string>(entry.cmdNames);
     if (hasRollup) {
       for (const day of rollup!.days) mergedDays.add(day);
+      for (const name of rollup!.modelNames) mergedModels.add(name);
       for (const name of rollup!.skillNames) mergedSkills.add(name);
       for (const name of rollup!.toolNames) mergedTools.add(name);
       for (const name of rollup!.cmdNames) mergedCmds.add(name);
+    }
+    if (!sliceByDay && mergedModels.size === 0 && s.model) {
+      mergedModels.add(s.model);
     }
 
     sessions.push({
@@ -2686,6 +2766,7 @@ export function buildInsightsSnapshot(
       breakdown: s.breakdown,
       lastUser: s.lastUser || s.firstSnippet,
       days: [...mergedDays],
+      modelNames: [...mergedModels],
       skillNames: [...mergedSkills],
       toolNames: [...mergedTools],
       cmdNames: [...mergedCmds],
@@ -2742,12 +2823,16 @@ export function buildInsightsSnapshot(
     .slice(0, 15);
 
   const models: InsightsModelRow[] = [...modelMap.values()]
-    .sort((a, b) => b.llmMs - a.llmMs || b.tokens - a.tokens)
-    .slice(0, 12)
-    .map((m) => ({
-      ...m,
-      tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round((m.outputTokens / (m.llmMs / 1000)) * 10) / 10 : 0,
-    }));
+    .sort((a, b) => b.tokens - a.tokens || b.calls - a.calls)
+    .slice(0, 20)
+    .map((m) => {
+      const mPrompt = m.inputTokens + m.cacheReadTokens;
+      return {
+        ...m,
+        cacheHitRate: mPrompt > 0 ? m.cacheReadTokens / mPrompt : 0,
+        tps: m.llmMs > 0 && m.outputTokens > 0 ? Math.round((m.outputTokens / (m.llmMs / 1000)) * 10) / 10 : 0,
+      };
+    });
 
   const categoryTopSessions: Partial<Record<BilledCategory, InsightsCategorySessionRef[]>> = {};
   for (const [key, list] of catSessionsMap.entries()) {

@@ -48,13 +48,14 @@
   gap: 6px;
   padding: 7px 9px;
   border-radius: var(--r-md);
-  border: 1px solid var(--ci-border);
+  border: 1px solid transparent;
   background: var(--ci-field);
   text-align: left;
   width: 100%;
+  transition: background-color 0.14s ease;
 }
 .ci-hs-top-row:hover { background: var(--ci-hover); }
-.ci-hs-top-row.err { border-color: color-mix(in srgb, var(--ci-error) 45%, transparent); }
+.ci-hs-top-row.err { border-left: 2px solid var(--ci-error); }
 .ci-hs-rank { width: 21px; flex: none; font-size: var(--text-2xs); color: var(--ci-fg-muted); font-variant-numeric: tabular-nums; }
 .ci-hs-rank.ci-hs-prog { width: auto; max-width: 48px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ci-hs-info { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; }

@@ -6,6 +6,10 @@ import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts'
 import { mapOf, squarify } from '../../shared/treemap.ts';
 import { CAT_ZH_LABEL } from './OverviewTab.tsx';
 
+function isPathLikeLabel(text: string): boolean {
+  return !/\s/.test(text) && (text.startsWith('/') || text.startsWith('~/') || text.startsWith('./') || text.startsWith('../'));
+}
+
 export function HotspotsTab(props: {
   snap: SessionSnapshot;
   onJumpStep: (stepIndex: number) => void;
@@ -98,6 +102,14 @@ export function HotspotsTab(props: {
       treemapTotal: Math.max(1, total),
     };
   }, [viewMode, snap.nodes, snap.requests, snap.current]);
+
+  const filePathBySeq = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const op of snap.fileOps) {
+      if (op.path && !map.has(op.seq)) map.set(op.seq, op.path);
+    }
+    return map;
+  }, [snap.fileOps]);
 
   const activeCommands = useMemo(() => {
     const isCmdError = (st: string) => st === 'failed' || st === 'killed';
@@ -358,39 +370,54 @@ export function HotspotsTab(props: {
           <span className={`ci-chevron ${topOpen ? 'open' : ''}`}>▸</span>
           <h2 className="ci-card-title">单次高占用调用 (Top 30)</h2>
           <span className="spacer" />
-          <span className="ci-card-sub">{topCalls.length} 条 · 点击跳转检视</span>
+          <span className="ci-card-sub">{topCalls.length} 条</span>
         </button>
         {topOpen ? (
           <div className="ci-hs-top">
             {topCalls.length === 0 ? (
               <div className="ci-card-sub">活跃窗口内暂无工具调用</div>
             ) : (
-              topCalls.map((n, idx) => (
-                <button
-                  key={n.seq}
-                  type="button"
-                  className="ci-hs-top-row"
-                  onClick={() => onJumpStep(n.seq)}
-                >
-                  <span className="ci-hs-rank">#{idx + 1}</span>
-                  <div className="ci-hs-info">
-                    <span className="ci-hs-title">
-                      {n.label} {n.hasError ? '· ERROR' : ''}
-                    </span>
-                    <span className="ci-hs-prev">
-                      Step #{n.seq} · {n.preview || '—'}
-                    </span>
-                  </div>
-                  <div className="ci-hs-nums" title={`${fmtNum(n.tokens || n.estTokens)} tokens`}>
-                    <div>
-                      <strong>
-                        {n.pending ? `~${fmtCompact(n.estTokens)} (待发)` : fmtCompact(n.tokens || n.estTokens)}
-                      </strong>
+              topCalls.map((n, idx) => {
+                const filePath = filePathBySeq.get(n.seq);
+                const pathLabel = isPathLikeLabel(n.label);
+                return (
+                  <button
+                    key={n.seq}
+                    type="button"
+                    className="ci-hs-top-row"
+                    title={filePath ? `${n.label}\n${filePath}` : n.label}
+                    onClick={() => onJumpStep(n.seq)}
+                  >
+                    <span className="ci-hs-rank">#{idx + 1}</span>
+                    <div className="ci-hs-info">
+                      <span className={`ci-hs-title ${pathLabel ? 'ci-path-tail' : ''}`}>
+                        {pathLabel ? (
+                          <bdi dir="ltr">
+                            {n.label}
+                            {n.hasError ? ' · ERROR' : ''}
+                          </bdi>
+                        ) : (
+                          <>
+                            {n.label}
+                            {n.hasError ? ' · ERROR' : ''}
+                          </>
+                        )}
+                      </span>
+                      <span className="ci-hs-prev">
+                        Step #{n.seq} · {n.preview || '—'}
+                      </span>
                     </div>
-                    <div className="ci-card-sub">{fmtCompact(n.chars)} chars</div>
-                  </div>
-                </button>
-              ))
+                    <div className="ci-hs-nums" title={`${fmtNum(n.tokens || n.estTokens)} tokens`}>
+                      <div>
+                        <strong>
+                          {n.pending ? `~${fmtCompact(n.estTokens)} (待发)` : fmtCompact(n.tokens || n.estTokens)}
+                        </strong>
+                      </div>
+                      <div className="ci-card-sub">{fmtCompact(n.chars)} chars</div>
+                    </div>
+                  </button>
+                );
+              })
             )}
           </div>
         ) : null}
@@ -413,9 +440,7 @@ export function HotspotsTab(props: {
             <span className="spacer" />
             {activeCommands.failedCount > 0 ? (
               <span className="ci-delta-badge del">{activeCommands.failedCount} 失败</span>
-            ) : (
-              <span className="ci-card-sub">点击展开明细</span>
-            )}
+            ) : null}
           </button>
           {cmdsOpen ? (
             <div className="ci-hs-top">
@@ -426,6 +451,7 @@ export function HotspotsTab(props: {
                     key={`${cmd.seq}-${idx}`}
                     type="button"
                     className={`ci-hs-top-row ${isErr ? 'err' : ''}`}
+                    title={cmd.firstLine}
                     onClick={() => onJumpStep(cmd.seq)}
                   >
                     <span className="ci-hs-rank ci-hs-prog mono">{cmd.program.slice(0, 6)}</span>

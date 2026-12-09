@@ -104,3 +104,57 @@ export function initialsOf(name: string): string {
   }
   return Array.from(clean).slice(0, 2).join('').toUpperCase();
 }
+
+function sortedQuantile(sorted: readonly number[], p: number): number {
+  const pos = (sorted.length - 1) * p;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+/**
+ * Map positive daily activity values into 4 visual buckets using active-day quartiles (q1/q2/q3),
+ * avoiding single outlier days washing out normal days. Gracefully falls back for <4 active days.
+ */
+export function createHeatLevelScale(values: readonly number[]): (val: number) => 0 | 1 | 2 | 3 | 4 {
+  const active = values.filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+  if (active.length === 0) return () => 0;
+
+  const min = active[0];
+  const max = active[active.length - 1];
+  if (min === max) {
+    return (val: number) => (Number.isFinite(val) && val > 0 ? 2 : 0);
+  }
+  if (active.length < 4) {
+    return (val: number) => {
+      if (!Number.isFinite(val) || val <= 0) return 0;
+      const ratio = val / max;
+      if (ratio >= 0.75) return 4;
+      if (ratio >= 0.45) return 3;
+      if (ratio >= 0.2) return 2;
+      return 1;
+    };
+  }
+
+  const q1 = sortedQuantile(active, 0.25);
+  const q2 = sortedQuantile(active, 0.5);
+  const q3 = sortedQuantile(active, 0.75);
+  if (q1 >= max) {
+    return (val: number) => {
+      if (!Number.isFinite(val) || val <= 0) return 0;
+      const ratio = val / max;
+      if (ratio >= 0.75) return 4;
+      if (ratio >= 0.45) return 3;
+      if (ratio >= 0.2) return 2;
+      return 1;
+    };
+  }
+  return (val: number) => {
+    if (!Number.isFinite(val) || val <= 0) return 0;
+    if (val <= q1) return 1;
+    if (val <= q2) return 2;
+    if (val <= q3) return 3;
+    return 4;
+  };
+}

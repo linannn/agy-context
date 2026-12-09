@@ -1,6 +1,84 @@
 import type { UsageBucket, UsageGroup, UsageSnapshot } from './types.ts';
 
 export type QuotaTone = 'ok' | 'warn' | 'danger';
+export type QuotaPaceMode = 'workday' | 'linear';
+
+export interface QuotaPace {
+  expectedRemainingFraction: number;
+  deltaFraction: number;
+  status: 'fast' | 'steady' | 'slow';
+  mode: QuotaPaceMode;
+}
+
+const WINDOW_DURATION_MS: Record<string, number> = {
+  '5h': 5 * 60 * 60 * 1000,
+  weekly: 7 * 24 * 60 * 60 * 1000,
+};
+
+export const WORKDAY_START_HOUR = 9;
+export const WORKDAY_END_HOUR = 21;
+
+function workdayMsBetween(fromMs: number, toMs: number): number {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return 0;
+  let total = 0;
+  const startDay = new Date(fromMs);
+  const cursor = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate());
+  while (cursor.getTime() < toMs) {
+    const y = cursor.getFullYear();
+    const m = cursor.getMonth();
+    const day = cursor.getDate();
+    const dow = cursor.getDay();
+    if (dow >= 1 && dow <= 5) {
+      const winStart = new Date(y, m, day, WORKDAY_START_HOUR, 0, 0, 0).getTime();
+      const winEnd = new Date(y, m, day, WORKDAY_END_HOUR, 0, 0, 0).getTime();
+      const lo = Math.max(fromMs, winStart);
+      const hi = Math.min(toMs, winEnd);
+      if (hi > lo) total += hi - lo;
+    }
+    cursor.setDate(day + 1);
+  }
+  return total;
+}
+
+export function computeQuotaPace(
+  bucket: Pick<UsageBucket, 'window' | 'resetTime' | 'remainingFraction'>,
+  nowMs = Date.now(),
+  weeklyMode: QuotaPaceMode = 'workday',
+): QuotaPace | null {
+  const durationMs = WINDOW_DURATION_MS[bucket.window];
+  if (!durationMs || !bucket.resetTime) return null;
+  const resetMs = Date.parse(bucket.resetTime);
+  if (!Number.isFinite(resetMs) || resetMs <= 0) return null;
+  const rawRemainMs = resetMs - nowMs;
+  if (!Number.isFinite(rawRemainMs) || rawRemainMs <= 0 || rawRemainMs >= durationMs) {
+    return null;
+  }
+
+  let expectedRemainingFraction: number;
+  let mode: QuotaPaceMode;
+  if (bucket.window === 'weekly' && weeklyMode === 'workday') {
+    const totalWorkMs = workdayMsBetween(resetMs - durationMs, resetMs);
+    if (totalWorkMs <= 0) return null;
+    expectedRemainingFraction = workdayMsBetween(nowMs, resetMs) / totalWorkMs;
+    mode = 'workday';
+  } else {
+    expectedRemainingFraction = rawRemainMs / durationMs;
+    mode = 'linear';
+  }
+
+  if (!Number.isFinite(expectedRemainingFraction) || expectedRemainingFraction <= 0 || expectedRemainingFraction >= 1) {
+    return null;
+  }
+  const remaining = Math.max(0, Math.min(1, Number.isFinite(bucket.remainingFraction) ? bucket.remainingFraction : 0));
+  const deltaFraction = remaining - expectedRemainingFraction;
+  const status: QuotaPace['status'] =
+    (remaining <= 0 && expectedRemainingFraction > 0.02) || deltaFraction <= -0.1
+      ? 'fast'
+      : deltaFraction >= 0.1
+        ? 'slow'
+        : 'steady';
+  return { expectedRemainingFraction, deltaFraction, status, mode };
+}
 
 export function quotaToneOf(remainingFraction: number): QuotaTone {
   if (remainingFraction <= 0.15) return 'danger';
@@ -11,6 +89,12 @@ export function quotaToneOf(remainingFraction: number): QuotaTone {
 export function bucketShortLabel(b: UsageBucket): string {
   if (b.window === '5h') return '5h';
   if (b.window === 'weekly') return '周';
+  return b.name;
+}
+
+export function bucketCompactLabel(b: UsageBucket): string {
+  if (b.window === '5h') return '5 小时';
+  if (b.window === 'weekly') return '周额度';
   return b.name;
 }
 

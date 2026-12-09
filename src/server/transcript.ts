@@ -77,6 +77,7 @@ export {
 } from './workspaceConfig.ts';
 
 const SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
+const TOOL_OUTPUT_TS_HEADER_RE = /^(?:\s*(?:Created|Completed)\s+At:\s*\d{4}-\d{2}-\d{2}[T\s][^\r\n]*(?:\r?\n|$))+/;
 const SUBAGENT_CONV_ID_RE =
   /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
 const CACHE_MAX_ENTRIES = 64;
@@ -85,6 +86,12 @@ const IDLE_GAP_MS = 120_000;
 function safeNonNegInt(v: unknown): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function stripToolOutputTimestampHeader(text: string): string {
+  if (!text) return '';
+  const stripped = text.replace(TOOL_OUTPUT_TS_HEADER_RE, '').trimStart();
+  return stripped || text;
 }
 
 interface CachedMatchedTool extends NormalizedToolCall {
@@ -323,7 +330,7 @@ export function buildContextSnapshot(
       }
 
       label = skillName ? `skill:${skillName}` : matchedTool ? matchedTool.label : 'Tool Result';
-      preview = oneLine(errorStr || contentStr, 240);
+      preview = oneLine(stripToolOutputTimestampHeader(errorStr || contentStr), 240);
     } else if (type === 'CHECKPOINT') {
       if (status !== 'ERROR' && !errorStr) {
         pendingCalls = [];

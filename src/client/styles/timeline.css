@@ -58,7 +58,7 @@
   font-size: 9px;
   line-height: 1.1;
   font-weight: 600;
-  color: var(--color-purple-500);
+  color: var(--ci-violet-fg);
   white-space: nowrap;
 }
 .ci-chart-cp-tag.flip {
@@ -138,7 +138,7 @@
   margin: 4px 0 2px;
   font-size: 10.5px;
   font-weight: 500;
-  color: var(--cat-checkpoint);
+  color: var(--ci-violet-fg);
 }
 .ci-archive-sep::before,
 .ci-archive-sep::after {
@@ -179,9 +179,13 @@
   gap: 6px 10px;
   padding: 7px 9px;
   border-radius: var(--r-md);
-  border: 1px solid var(--ci-border);
+  border: 1px solid transparent;
   background: var(--ci-field);
   font-size: var(--text-xs);
+  transition: background-color 0.14s ease;
+}
+.ci-ev-row:hover {
+  background: var(--ci-hover);
 }
 .ci-ev-main {
   flex: 1 1 180px;
@@ -205,12 +209,12 @@
   background: var(--ci-fill);
   color: var(--ci-fg-2);
 }
-.ci-ev-tag.warn { background: color-mix(in srgb, var(--ci-warning) 16%, transparent); color: var(--ci-warning); }
-.ci-ev-tag.violet { background: color-mix(in srgb, var(--cat-checkpoint) 16%, transparent); color: var(--cat-checkpoint); }
-.ci-ev-tag.blue { background: color-mix(in srgb, var(--cat-assistant) 16%, transparent); color: var(--cat-assistant); }
-.ci-ev-tag.err { background: color-mix(in srgb, var(--ci-error) 16%, transparent); color: var(--ci-error); }
-.ci-ev-tag.orange { background: color-mix(in srgb, var(--cat-skill) 16%, transparent); color: var(--cat-skill); }
-.ci-ev-tag.green { background: color-mix(in srgb, var(--ci-success) 16%, transparent); color: var(--ci-success); }
+.ci-ev-tag.warn { background: color-mix(in srgb, var(--ci-warning) 16%, transparent); color: var(--ci-warning-fg); }
+.ci-ev-tag.violet { background: color-mix(in srgb, var(--cat-checkpoint) 16%, transparent); color: var(--ci-violet-fg); }
+.ci-ev-tag.blue { background: color-mix(in srgb, var(--cat-assistant) 16%, transparent); color: var(--ci-blue-fg); }
+.ci-ev-tag.err { background: color-mix(in srgb, var(--ci-error) 16%, transparent); color: var(--ci-error-fg); }
+.ci-ev-tag.orange { background: color-mix(in srgb, var(--cat-skill) 16%, transparent); color: var(--ci-orange-fg); }
+.ci-ev-tag.green { background: color-mix(in srgb, var(--ci-success) 16%, transparent); color: var(--ci-success-fg); }
 .ci-ev-title {
   font-weight: 500;
   color: var(--ci-fg);
@@ -278,11 +282,11 @@
 }
 .ci-delta-pill.warn {
   background: color-mix(in srgb, var(--ci-warning) 16%, transparent);
-  color: var(--ci-warning);
+  color: var(--ci-warning-fg);
 }
 .ci-delta-pill.spike {
-  background: color-mix(in srgb, var(--ci-error) 16%, transparent);
-  color: var(--ci-error);
+  background: color-mix(in srgb, var(--ci-error) 17%, transparent);
+  color: var(--ci-error-fg);
 }
 .ci-model-pill {
   display: inline-flex;
@@ -307,8 +311,8 @@
   border-radius: var(--r-sm);
   font-size: 10px;
   font-weight: 600;
-  background: color-mix(in srgb, var(--color-violet-500) 14%, transparent);
-  color: var(--color-violet-500);
+  background: color-mix(in srgb, var(--color-violet-500) 16%, transparent);
+  color: var(--ci-violet-fg);
 }
 .ci-chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
 .ci-tool-chip {
@@ -335,4 +339,4 @@
   white-space: nowrap;
 }
 .ci-tool-chip:hover { background: var(--ci-hover); color: var(--ci-fg); }
-.ci-tool-chip.err { border-color: color-mix(in srgb, var(--ci-error) 50%, transparent); color: var(--ci-error); }
+.ci-tool-chip.err { border-color: color-mix(in srgb, var(--ci-error) 50%, transparent); color: var(--ci-error-fg); }

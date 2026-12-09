@@ -21,6 +21,7 @@ import {
   projectNameFromWorkspaceRoot,
   readStepDetail,
   resolveProjectDisplay,
+  shortModelName,
 } from '../src/server/transcript.ts';
 import {
   extractSubagentDispatchSender,
@@ -30,7 +31,7 @@ import {
   peekConversationSubagentInfo,
   unquote,
 } from '../src/server/transcriptIO.ts';
-import { fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
+import { createHeatLevelScale, fmtCompact, fmtDuration, fmtNum, fmtPct, initialsOf, toLocalDateKey } from '../src/shared/format.ts';
 import { extractCommandRecords, extractProgram, parseToolTimingFromOutput } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { assembleAt, computeStepDelta } from '../src/shared/assemble.ts';
@@ -39,6 +40,7 @@ import { mapOf, squarify } from '../src/shared/treemap.ts';
 import {
   buildQuotaBadgeSummary,
   collectUsageBucketIds,
+  computeQuotaPace,
   effectiveSelectedQuotaIds,
   fmtResetCountdown,
   pickUsageGroupForModel,
@@ -1052,12 +1054,12 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v10 disk cache entries (null hourly, invalid date, negative deletedAt, invalid parentId/childIds, __proto__)
+    // Seed malformed v11 disk cache entries (null hourly, invalid date, negative deletedAt, invalid parentId/childIds, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v10.json'),
+      join(cacheDir, 'insights-cache.v11.json'),
       JSON.stringify({
-        version: 10,
+        version: 11,
         sessions: {
           bad: { id: 'bad', mtime: 1 },
           badDeletedAt: {
@@ -2282,10 +2284,10 @@ test('Insights v6 preserves core stats for deleted sessions while excluding them
       assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
     }
 
-    // Verify persisted v10 cache marks c1 deleted and redacts prompt text
+    // Verify persisted v11 cache marks c1 deleted and redacts prompt text
     await flushInsightsDiskCacheForTests();
-    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v10.json'), 'utf-8'));
-    assert.equal(rawCache.version, 10);
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v11.json'), 'utf-8'));
+    assert.equal(rawCache.version, 11);
     assert.ok(rawCache.sessions[c1].deletedAt > 0);
     assert.equal(rawCache.sessions[c1].lastUser, '');
     assert.equal(rawCache.sessions[c1].firstSnippet, '');
@@ -3156,7 +3158,7 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const afterRemove = await buildFleetSnapshot([root], workerId);
     assert.equal(afterRemove.source, 'none', 'removed worker must drop swarm on cache-invalidated rebuild');
 
-    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v10.json
+    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v11.json
     const cacheDir = join(root, 'cache');
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
     resetInsightsStateForTests();
@@ -3169,9 +3171,9 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const ins = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(ins.kpis.sessions >= 1);
     await flushInsightsDiskCacheForTests();
-    const v10Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v10.json'), 'utf-8'));
-    assert.equal(v10Raw.version, 10);
-    assert.ok(v10Raw.sessions[doneSubId], 'v10 cache should index live sessions freshly');
+    const v11Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v11.json'), 'utf-8'));
+    assert.equal(v11Raw.version, 11);
+    assert.ok(v11Raw.sessions[doneSubId], 'v11 cache should index live sessions freshly');
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -3611,18 +3613,18 @@ test('Cache Guard notices are excluded from session error counts and token attri
     assert.equal(ins.cacheSurvival.byModel.length, 1);
     assert.equal(ins.cacheSurvival.byModel[0].family, 'gemini');
 
-    // Verify v10 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
+    // Verify v11 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
     await flushInsightsDiskCacheForTests();
-    const v10Path = join(cacheDir, 'insights-cache.v10.json');
-    const v10Disk = JSON.parse(readFileSync(v10Path, 'utf-8'));
-    assert.equal(v10Disk.version, 10);
-    assert.ok(v10Disk.sessions[deletedId]?.deletedAt > 0);
-    assert.ok(v10Disk.sessions[convId]?.cacheSurvival?.gemini);
+    const v11Path = join(cacheDir, 'insights-cache.v11.json');
+    const v11Disk = JSON.parse(readFileSync(v11Path, 'utf-8'));
+    assert.equal(v11Disk.version, 11);
+    assert.ok(v11Disk.sessions[deletedId]?.deletedAt > 0);
+    assert.ok(v11Disk.sessions[convId]?.cacheSurvival?.gemini);
 
     // Corrupt a cached tuple with alive + zero > total and negative value -> reload must reject & rebuild clean stats
-    v10Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
-    v10Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
-    writeFileSync(v10Path, JSON.stringify(v10Disk));
+    v11Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
+    v11Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
+    writeFileSync(v11Path, JSON.stringify(v11Disk));
     resetInsightsStateForTests();
     const rebuilt = buildInsightsSnapshot([root], { preset: 'all' });
     assert.equal(rebuilt.kpis.deletedSessions, 0, 'corrupted deleted session tuple must be rejected');
@@ -3802,10 +3804,10 @@ test('Insights hides dispatched subagents from session list and counts while kee
     assert.equal(afterSubDelete.sessions[0].billedTokens, 20_500 + 15_400, 'deleted subagent stays rolled up into live parent');
     assert.equal(afterSubDelete.sessions[0].subagentCount, 1);
 
-    // Verify v9 -> v10 deleted-session migration preserves deleted top-level session ledger
+    // Verify v9 -> v11 deleted-session migration preserves deleted top-level session ledger
     const v9DeletedId = '3333cccc-3333-4333-8333-333333333333';
     await flushInsightsDiskCacheForTests();
-    rmSync(join(cacheDir, 'insights-cache.v10.json'), { force: true });
+    rmSync(join(cacheDir, 'insights-cache.v11.json'), { force: true });
     writeFileSync(
       join(cacheDir, 'insights-cache.v9.json'),
       JSON.stringify({
@@ -4000,10 +4002,10 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     const healed1 = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(healed1.sessions.some((s) => s.id === topSelfHealId), 'known top-level session must self-heal and appear in sessions');
     await flushInsightsDiskCacheForTests();
-    const v10Path = join(cacheDir, 'insights-cache.v10.json');
-    const v10Disk = JSON.parse(readFileSync(v10Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
-    assert.equal(v10Disk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
-    assert.equal(v10Disk.sessions[topSelfHealId]?.parentId, undefined, 'self-healed top-level session must clear persisted parentId');
+    const v11Path = join(cacheDir, 'insights-cache.v11.json');
+    const v11Disk = JSON.parse(readFileSync(v11Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
+    assert.equal(v11Disk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
+    assert.equal(v11Disk.sessions[topSelfHealId]?.parentId, undefined, 'self-healed top-level session must clear persisted parentId');
 
     // Fetch child meta for invokeSubId and call syncSessionIntoInsights on unchanged mtime/size (fast-path)
     await ensureConversationMeta(invokeSubId);
@@ -4012,9 +4014,9 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     const subSt = statSync(subFile);
     syncSessionIntoInsights(root, invokeSubId, subSnap, subSt.mtimeMs, subSt.size);
     await flushInsightsDiskCacheForTests();
-    const v10AfterFastSync = JSON.parse(readFileSync(v10Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
-    assert.equal(v10AfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
-    assert.equal(v10AfterFastSync.sessions[invokeSubId]?.parentId, topSelfHealId, 'syncSessionIntoInsights fast-path must persist parentId');
+    const v11AfterFastSync = JSON.parse(readFileSync(v11Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
+    assert.equal(v11AfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
+    assert.equal(v11AfterFastSync.sessions[invokeSubId]?.parentId, topSelfHealId, 'syncSessionIntoInsights fast-path must persist parentId');
 
     // Simulate sidecar restart (metaCache wiped, child meta no longer loaded) + child appends a new step (re-index slow-path)
     resetInsightsStateForTests();
@@ -4300,22 +4302,22 @@ test('Insights subagent rollup conservation (nested, swarm, cross-day, deleted p
 
     // Simulate deleted sub1 migrated without isSubagent/parentId + reload: parent.childIds must still classify sub1 & roll up sub1 + grandSub
     await flushInsightsDiskCacheForTests();
-    const v10File = join(cacheDir, 'insights-cache.v10.json');
-    const v10Raw = JSON.parse(readFileSync(v10File, 'utf-8')) as {
+    const v11File = join(cacheDir, 'insights-cache.v11.json');
+    const v11Raw = JSON.parse(readFileSync(v11File, 'utf-8')) as {
       version: number;
       sessions: Record<
         string,
         { isSubagent?: boolean; parentId?: string; deletedAt?: number; childIds?: string[]; projectName?: string }
       >;
     };
-    delete v10Raw.sessions[sub1Id].isSubagent;
-    delete v10Raw.sessions[sub1Id].parentId;
-    v10Raw.sessions[sub1Id].deletedAt = now;
+    delete v11Raw.sessions[sub1Id].isSubagent;
+    delete v11Raw.sessions[sub1Id].parentId;
+    v11Raw.sessions[sub1Id].deletedAt = now;
     // Give swarmWorker a distinct projectName to verify cross-project subagent still credits live owner's project
-    v10Raw.sessions[swarmWorkerId].projectName = 'other-repo';
+    v11Raw.sessions[swarmWorkerId].projectName = 'other-repo';
     // Also inject duplicate childIds on mainId to verify sanitizer deduplicates cleanly
-    v10Raw.sessions[mainId].childIds = [sub1Id, sub1Id, swarmWorkerId];
-    writeFileSync(v10File, JSON.stringify(v10Raw));
+    v11Raw.sessions[mainId].childIds = [sub1Id, sub1Id, swarmWorkerId];
+    writeFileSync(v11File, JSON.stringify(v11Raw));
     resetInsightsStateForTests();
     invalidateConversationDirCache();
     const reloadedAfterSub1Del = buildInsightsSnapshot([root], { preset: 'today' });
@@ -4330,6 +4332,392 @@ test('Insights subagent rollup conservation (nested, swarm, cross-day, deleted p
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
     resetConversationServiceForTests();
+    invalidateConversationDirCache();
+    if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('GENERIC tool preview strips Created At / Completed At header while preserving tool timing', () => {
+  const snap = buildContextSnapshot(
+    [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-09T01:00:00Z', content: 'run tests' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-09T01:00:01Z',
+        model: 'gemini-2.5-pro',
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [
+          { name: 'run_command', args: { CommandLine: 'pnpm test' } },
+          { name: 'read_file', args: { Path: '/tmp/a.ts' } },
+          { name: 'read_file', args: { Path: '/tmp/b.ts' } },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-09T01:00:05Z',
+        content: 'Created At: 2026-12-09T01:00:02Z\nCompleted At: 2026-12-09T01:00:05Z\n\nCommand exited with code 0.\nAll 42 tests passed.',
+      },
+      {
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-09T01:00:06Z',
+        content: 'Created At: 2026-12-09T01:00:06Z\nCompleted At: 2026-12-09T01:00:06Z\n',
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-09T01:00:07Z',
+        content: 'Created At: unknown\nactual body',
+      },
+    ],
+    { includeLocalConfig: false },
+  );
+
+  const cmdNode = snap.nodes.find((n) => n.seq === 2);
+  assert.ok(cmdNode);
+  assert.ok(!cmdNode.preview.includes('Created At:'), 'host Created At header must be stripped from preview');
+  assert.ok(!cmdNode.preview.includes('Completed At:'), 'host Completed At header must be stripped from preview');
+  assert.ok(cmdNode.preview.startsWith('Command exited with code 0.'));
+  assert.equal(snap.commands[0]?.durationMs, 3000, 'parseToolTimingFromOutput must still receive raw timestamps');
+
+  const emptyBodyNode = snap.nodes.find((n) => n.seq === 3);
+  assert.ok(emptyBodyNode);
+  assert.ok(emptyBodyNode.preview.includes('Created At:'), 'empty body after headers falls back to original text');
+
+  const nonIsoNode = snap.nodes.find((n) => n.seq === 4);
+  assert.ok(nonIsoNode);
+  assert.ok(nonIsoNode.preview.startsWith('Created At: unknown'), 'non-ISO Created At lines must not be stripped');
+});
+
+test('computeQuotaPace evaluates 5h linear and weekly 5-day workday pace with boundary checks', () => {
+  const now = Date.parse('2026-12-09T12:00:00Z');
+  // 5h window with 2.5h remaining -> expected 50% linear
+  const resetHalf5h = new Date(now + 2.5 * 3600_000).toISOString();
+  const fast = computeQuotaPace({ window: '5h', resetTime: resetHalf5h, remainingFraction: 0.3 }, now);
+  assert.ok(fast);
+  assert.equal(fast.mode, 'linear');
+  assert.ok(Math.abs(fast.expectedRemainingFraction - 0.5) < 1e-6);
+  assert.equal(fast.status, 'fast');
+
+  const steady = computeQuotaPace({ window: '5h', resetTime: resetHalf5h, remainingFraction: 0.48 }, now);
+  assert.ok(steady);
+  assert.equal(steady.status, 'steady');
+
+  const slow = computeQuotaPace({ window: '5h', resetTime: resetHalf5h, remainingFraction: 0.72 }, now);
+  assert.ok(slow);
+  assert.equal(slow.status, 'slow');
+
+  // Depleted quota with >2% time left is always fast
+  const depleted = computeQuotaPace({ window: '5h', resetTime: new Date(now + 0.3 * 3600_000).toISOString(), remainingFraction: 0 }, now);
+  assert.equal(depleted?.status, 'fast');
+
+  // Weekly window uses Mon-Fri 09:00-21:00 active workday pace (local time, 60h total)
+  const monReset = new Date(2026, 11, 14, 9, 0, 0); // Monday 09:00 local
+  assert.equal(monReset.getDay(), 1);
+  const monResetIso = monReset.toISOString();
+
+  // Wednesday 09:00 -> 3 of 5 workdays left (36h / 60h) = 60%
+  const wedMorning = new Date(2026, 11, 9, 9, 0, 0).getTime();
+  const wedPace = computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.45 }, wedMorning);
+  assert.ok(wedPace);
+  assert.equal(wedPace.mode, 'workday');
+  assert.ok(Math.abs(wedPace.expectedRemainingFraction - 0.6) < 1e-6);
+  assert.equal(wedPace.status, 'fast');
+
+  // Wednesday 15:00 (midday) -> 30h / 60h = 50%
+  const wedAfternoon = new Date(2026, 11, 9, 15, 0, 0).getTime();
+  const wedMidPace = computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.5 }, wedAfternoon);
+  assert.ok(wedMidPace);
+  assert.ok(Math.abs(wedMidPace.expectedRemainingFraction - 0.5) < 1e-6);
+
+  // Overnight pause: Wed 21:00, Wed 23:30, Thu 03:00, Thu 09:00 all stay frozen at 24h / 60h = 40%
+  for (const ts of [
+    new Date(2026, 11, 9, 21, 0, 0).getTime(),
+    new Date(2026, 11, 9, 23, 30, 0).getTime(),
+    new Date(2026, 11, 10, 3, 0, 0).getTime(),
+    new Date(2026, 11, 10, 9, 0, 0).getTime(),
+  ]) {
+    const p = computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.4 }, ts);
+    assert.ok(p);
+    assert.ok(Math.abs(p.expectedRemainingFraction - 0.4) < 1e-6);
+  }
+
+  // Friday 18:00 -> 3h of 60h active workday hours left = 5% (25% left is comfortably slow)
+  const friEve = new Date(2026, 11, 11, 18, 0, 0).getTime();
+  const friPace = computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.25 }, friEve);
+  assert.ok(friPace);
+  assert.ok(Math.abs(friPace.expectedRemainingFraction - 0.05) < 1e-6);
+  assert.equal(friPace.status, 'slow');
+
+  // After Friday 21:00 before Monday 09:00 reset -> 0 active hours left -> null
+  const satNoon = new Date(2026, 11, 12, 12, 0, 0).getTime();
+  const sunNight = new Date(2026, 11, 13, 23, 0, 0).getTime();
+  assert.equal(computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.1 }, satNoon), null);
+  assert.equal(computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.1 }, sunNight), null);
+
+  // Mid-day Monday 15:00 reset leaves 6h of active workday on Monday -> stays frozen at 6/60 = 10% across weekend & Monday 08:30
+  const monAfternoonResetIso = new Date(2026, 11, 14, 15, 0, 0).toISOString();
+  for (const ts of [satNoon, sunNight, new Date(2026, 11, 14, 8, 30, 0).getTime()]) {
+    const p = computeQuotaPace({ window: 'weekly', resetTime: monAfternoonResetIso, remainingFraction: 0.1 }, ts);
+    assert.ok(p);
+    assert.ok(Math.abs(p.expectedRemainingFraction - 0.1) < 1e-6);
+  }
+
+  // Sunday reset queried on Saturday -> 0 workday ms remaining -> null; 7-day linear mode still yields 1/7
+  const sunResetIso = new Date(2026, 11, 13, 12, 0, 0).toISOString();
+  assert.equal(computeQuotaPace({ window: 'weekly', resetTime: sunResetIso, remainingFraction: 0.1 }, satNoon, 'workday'), null);
+  const satLinear = computeQuotaPace({ window: 'weekly', resetTime: sunResetIso, remainingFraction: 0.1 }, satNoon, 'linear');
+  assert.ok(satLinear);
+  assert.equal(satLinear.mode, 'linear');
+  assert.ok(Math.abs(satLinear.expectedRemainingFraction - 1 / 7) < 1e-6);
+
+  // Explicit 7-day linear mode on Friday evening gives 2.625/7 = 37.5% (making 25% fast instead of slow)
+  const friLinear = computeQuotaPace({ window: 'weekly', resetTime: monResetIso, remainingFraction: 0.25 }, friEve, 'linear');
+  assert.ok(friLinear);
+  assert.equal(friLinear.mode, 'linear');
+  assert.ok(Math.abs(friLinear.expectedRemainingFraction - 63 / 168) < 1e-6);
+  assert.equal(friLinear.status, 'fast');
+
+  // Boundary invalid/out-of-range inputs return null
+  assert.equal(computeQuotaPace({ window: 'other', resetTime: resetHalf5h, remainingFraction: 0.5 }, now), null);
+  assert.equal(computeQuotaPace({ window: '5h', resetTime: '', remainingFraction: 0.5 }, now), null);
+  assert.equal(computeQuotaPace({ window: '5h', resetTime: 'not-a-date', remainingFraction: 0.5 }, now), null);
+  assert.equal(computeQuotaPace({ window: '5h', resetTime: new Date(now - 1000).toISOString(), remainingFraction: 0.5 }, now), null);
+  assert.equal(computeQuotaPace({ window: '5h', resetTime: new Date(now + 5 * 3600_000).toISOString(), remainingFraction: 0.5 }, now), null);
+  assert.equal(computeQuotaPace({ window: '5h', resetTime: new Date(now + 6 * 3600_000).toISOString(), remainingFraction: 0.5 }, now), null);
+});
+
+test('createHeatLevelScale distributes skewed active days via quartiles and handles small samples', () => {
+  // Empty / all-zero
+  const emptyScale = createHeatLevelScale([0, 0, -1]);
+  assert.equal(emptyScale(0), 0);
+  assert.equal(emptyScale(10), 0);
+
+  // Single active day or identical active days -> calm level 2
+  const singleScale = createHeatLevelScale([0, 500, 0]);
+  assert.equal(singleScale(0), 0);
+  assert.equal(singleScale(500), 2);
+  const equalScale = createHeatLevelScale([1, 1, 1, 1, 1]);
+  assert.equal(equalScale(1), 2);
+
+  // Small sample (<4 active days) uses smooth ratio fallback
+  const smallScale = createHeatLevelScale([0, 200, 500, 1000]);
+  assert.equal(smallScale(0), 0);
+  assert.equal(smallScale(200), 2);
+  assert.equal(smallScale(500), 3);
+  assert.equal(smallScale(1000), 4);
+
+  // Skewed outlier day must not wash out normal days into level 1
+  const skewed = [0, 0, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 1200];
+  const skewedScale = createHeatLevelScale(skewed);
+  assert.equal(skewedScale(0), 0);
+  assert.equal(skewedScale(10), 1);
+  assert.equal(skewedScale(35), 2);
+  assert.equal(skewedScale(55), 3);
+  assert.equal(skewedScale(80), 4);
+  assert.equal(skewedScale(1200), 4);
+
+  // Discrete integer sessions with repeated minimum or repeated maximum (>=75% at max must not collapse to level 1)
+  const sessionsScale = createHeatLevelScale([1, 1, 1, 1, 1, 2, 2, 10]);
+  assert.equal(sessionsScale(1), 1);
+  assert.equal(sessionsScale(2), 3);
+  assert.equal(sessionsScale(10), 4);
+  const topTiedScale = createHeatLevelScale([1, 2, 2, 2, 2]);
+  assert.equal(topTiedScale(1), 3);
+  assert.equal(topTiedScale(2), 4);
+});
+
+test('shortModelName formats effort suffixes and Insights v11 tracks per-model cache hit, thinking, and modelNames rollup', async () => {
+  assert.equal(shortModelName('gemini-4-neon-xhigh'), 'Neon (xhigh)');
+  assert.equal(shortModelName('gemini-4-neon-minimal'), 'Neon (minimal)');
+  assert.equal(shortModelName('gemini-3.5-pro-high-1m'), 'Pro (high)');
+  assert.equal(shortModelName('claude-opus-4-6-thinking-high'), 'Claude Opus 4.6 (high)');
+  assert.equal(shortModelName('claude-opus-4-6-thinking'), 'Claude Opus 4.6 (thinking)');
+  assert.equal(shortModelName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
+  assert.equal(shortModelName('gpt-5.4-xhigh'), 'GPT-5.4 (xhigh)');
+  assert.equal(shortModelName('gpt-5-codex-medium'), 'GPT-5 Codex (medium)');
+  assert.equal(shortModelName('custom-reasoner-low'), 'custom-reasoner (low)');
+
+  const root = mkdtempSync(join(tmpdir(), 'ctx-models-v11-'));
+  const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    const cacheDir = join(root, 'cache');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const now = Date.now();
+    const t0 = new Date(now - 60_000).toISOString();
+    const t1 = new Date(now - 50_000).toISOString();
+    const t2 = new Date(now - 40_000).toISOString();
+    const mainId = 'aaaa1111-1111-4111-8111-111111111111';
+    const subId = 'bbbb2222-2222-4222-8222-222222222222';
+    const writeConv = (id: string, rows: object[]) => {
+      const dir = join(root, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript_full.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    };
+
+    writeConv(mainId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: t0, content: 'analyze repo' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t1,
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 20_000,
+        cache_read_tokens: 80_000,
+        output_tokens: 2_000,
+        thinking: 'Deep reasoning '.repeat(120),
+        content: 'Short reply.',
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Fast Helper', TypeName: 'research' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: t2,
+        content: `Created At: ${t1}\nCompleted At: ${t2}\n{"conversationId":"${subId}"}`,
+      },
+    ]);
+    writeConv(subId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: t1, content: `Subagent dispatched from ${mainId}` },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t2,
+        model: 'gemini-3-flash',
+        input_tokens: 10_000,
+        cache_read_tokens: 10_000,
+        output_tokens: 500,
+        content: 'Helper findings.',
+      },
+    ]);
+
+    const snap = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    assert.equal(snap.models.length, 2);
+    assert.equal(snap.models[0].model, 'gemini-4-neon-xhigh');
+    assert.equal(snap.models[0].shortName, 'Neon (xhigh)');
+    assert.equal(snap.models[0].tokens, 102_000);
+    assert.equal(snap.models[0].inputTokens, 20_000);
+    assert.equal(snap.models[0].cacheReadTokens, 80_000);
+    assert.equal(snap.models[0].outputTokens, 2_000);
+    assert.ok(snap.models[0].thinkingTokens > 1_500 && snap.models[0].thinkingTokens <= 2_000, 'thinking tokens allocated out of output');
+    assert.ok(Math.abs(snap.models[0].cacheHitRate - 0.8) < 1e-6);
+
+    assert.equal(snap.models[1].model, 'gemini-3-flash');
+    assert.equal(snap.models[1].shortName, 'Flash');
+    assert.ok(Math.abs(snap.models[1].cacheHitRate - 0.5) < 1e-6);
+    assert.equal(snap.models[1].thinkingTokens, 0);
+
+    // Top-level session card rolls up both main + subagent models for filtering
+    assert.equal(snap.sessions.length, 1);
+    assert.ok(snap.sessions[0].modelNames.includes('gemini-4-neon-xhigh'));
+    assert.ok(snap.sessions[0].modelNames.includes('gemini-3-flash'));
+
+    // Persist v11 cache, then corrupt a model entry by stripping thinkingTokens -> strict v11 loader must reject & rebuild cleanly
+    await flushInsightsDiskCacheForTests();
+    const v11Path = join(cacheDir, 'insights-cache.v11.json');
+    const disk = JSON.parse(readFileSync(v11Path, 'utf-8'));
+    assert.equal(disk.version, 11);
+    delete disk.sessions[mainId].models['gemini-4-neon-xhigh'].thinkingTokens;
+    writeFileSync(v11Path, JSON.stringify(disk));
+    resetInsightsStateForTests();
+    const rebuilt = buildInsightsSnapshot([root], { preset: 'today' });
+    assert.ok(rebuilt.models[0].thinkingTokens > 1_500, 'corrupted v11 model entry must be rejected and rebuilt');
+
+    // Legacy v10 deleted session without new model fields still migrates cleanly into v11
+    rmSync(v11Path, { force: true });
+    const legacyDelId = 'cccc3333-3333-4333-8333-333333333333';
+    writeFileSync(
+      join(cacheDir, 'insights-cache.v10.json'),
+      JSON.stringify({
+        version: 10,
+        sessions: {
+          [legacyDelId]: {
+            ...disk.sessions[subId],
+            id: legacyDelId,
+            isSubagent: undefined,
+            parentId: undefined,
+            deletedAt: now - 5_000,
+            lastUser: '',
+            firstSnippet: '',
+            models: { 'gpt-5.4-xhigh': { shortName: 'gpt-5.4-xhigh', tokens: 5000, outputTokens: 200, llmMs: 1000, calls: 1 } },
+            daily: {
+              [toLocalDateKey(now)]: {
+                ...(Object.values(disk.sessions[subId].daily)[0] as Record<string, unknown>),
+                models: { 'gpt-5.4-xhigh': { shortName: 'gpt-5.4-xhigh', tokens: 5000, outputTokens: 200, llmMs: 1000, calls: 1 } },
+              },
+            },
+          },
+        },
+      }),
+    );
+    resetInsightsStateForTests();
+    const migrated = buildInsightsSnapshot([root], { preset: 'today' });
+    assert.equal(migrated.kpis.deletedSessions, 1, 'v10 deleted session must migrate cleanly to v11');
+    const migratedGpt = migrated.models.find((m) => m.model === 'gpt-5.4-xhigh');
+    assert.equal(migratedGpt?.shortName, 'GPT-5.4 (xhigh)', 'migrated legacy deleted session must refresh shortName');
+
+    // Cross-day parent (yesterday model-A) with subagent running today (model-B) must NOT leak yesterday's model into today's modelNames
+    const yesterday = new Date(now - 2 * 86_400_000).toISOString();
+    const crossParentId = 'dddd4444-4444-4444-8444-444444444444';
+    const crossSubId = 'eeee5555-5555-4555-8555-555555555555';
+    writeConv(crossParentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: yesterday, content: 'old parent' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: yesterday,
+        model: 'claude-sonnet-4-5',
+        input_tokens: 5_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Today Sub', TypeName: 'research' } }],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: yesterday,
+        content: `{"conversationId":"${crossSubId}"}`,
+      },
+    ]);
+    writeConv(crossSubId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: t1, content: `Subagent dispatched from ${crossParentId}` },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: t2,
+        model: 'gemini-3-flash',
+        input_tokens: 3_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+        content: 'done today',
+      },
+    ]);
+    invalidateConversationDirCache();
+    const todayCross = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    const crossCard = todayCross.sessions.find((s) => s.id === crossParentId);
+    assert.ok(crossCard);
+    assert.deepEqual(crossCard.modelNames, ['gemini-3-flash'], 'sliced day must not leak out-of-range parent s.model');
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
     invalidateConversationDirCache();
     if (prevDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDir;

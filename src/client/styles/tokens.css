@@ -30,12 +30,13 @@
   --lc-fg-2: var(--muted-foreground, #5b6470);
   --lc-fg-3: var(--placeholder, #8792a0);
 
-  --lc-border-2: var(--card-border, rgba(15, 23, 42, 0.11));
-  --lc-border-3: rgba(15, 23, 42, 0.09);
-  --lc-border-4: rgba(15, 23, 42, 0.17);
+  --lc-border-2: var(--card-border, rgba(15, 23, 42, 0.1));
+  --lc-border-3: rgba(15, 23, 42, 0.08);
+  --lc-border-4: rgba(15, 23, 42, 0.16);
+  --lc-control-border: rgba(15, 23, 42, 0.13);
   --lc-line-fine: 0.5px solid var(--lc-border-3);
   --lc-line-strong: 0.5px solid var(--lc-border-4);
-  --lc-line-dashed: 0.5px dashed var(--lc-border-3);
+  --lc-line-dashed: 1px dashed var(--lc-control-border);
 
   --lc-hover: color-mix(in srgb, var(--lc-fg) 5%, transparent);
   --lc-list-stripe: color-mix(in srgb, var(--lc-fg) 2.8%, transparent);
@@ -45,6 +46,12 @@
   --lc-success: #16a34a;
   --lc-warn: #d97706;
   --lc-error: var(--error, #dc2626);
+  --lc-success-fg: #15803d;
+  --lc-warn-fg: #b45309;
+  --lc-error-fg: #b91c1c;
+  --lc-violet-fg: #6d28d9;
+  --lc-orange-fg: #c2410c;
+  --lc-blue-fg: #1d4ed8;
 
   --lc-btn-primary-bg: #18181b;
   --lc-btn-primary-fg: #ffffff;
@@ -71,12 +78,13 @@
   --lc-fg-2: var(--muted-foreground, #9aa2ae);
   --lc-fg-3: var(--placeholder, #6d7684);
 
-  --lc-border-2: color-mix(in srgb, var(--lc-fg) 11%, transparent);
-  --lc-border-3: color-mix(in srgb, var(--lc-fg) 10%, transparent);
-  --lc-border-4: color-mix(in srgb, var(--lc-fg) 19%, transparent);
-  --lc-line-fine: 1px solid var(--lc-border-2);
+  --lc-border-2: color-mix(in srgb, var(--lc-fg) 8.5%, transparent);
+  --lc-border-3: color-mix(in srgb, var(--lc-fg) 6%, transparent);
+  --lc-border-4: color-mix(in srgb, var(--lc-fg) 15%, transparent);
+  --lc-control-border: color-mix(in srgb, var(--lc-fg) 13%, transparent);
+  --lc-line-fine: 1px solid var(--lc-border-3);
   --lc-line-strong: 1px solid var(--lc-border-2);
-  --lc-line-dashed: 1px dashed var(--lc-border-2);
+  --lc-line-dashed: 1px dashed var(--lc-control-border);
 
   --lc-hover: color-mix(in srgb, var(--lc-fg) 6.5%, transparent);
   --lc-list-stripe: color-mix(in srgb, var(--lc-fg) 3.5%, transparent);
@@ -84,6 +92,12 @@
   --lc-success: #22c55e;
   --lc-warn: #f59e0b;
   --lc-error: #f87171;
+  --lc-success-fg: #4ade80;
+  --lc-warn-fg: #fbbf24;
+  --lc-error-fg: #f87171;
+  --lc-violet-fg: #c084fc;
+  --lc-orange-fg: #fb923c;
+  --lc-blue-fg: #60a5fa;
 
   --lc-btn-primary-bg: #f4f4f5;
   --lc-btn-primary-fg: #111113;
@@ -96,5 +110,4 @@
 
 @keyframes lc-donut-in { from { stroke-dasharray: 0 100; } }
 @keyframes lc-agent-flow { to { stroke-dashoffset: -9; } }
-@keyframes lc-pulse-beacon { 0%, 100% { transform: scaleY(0.6); opacity: 0.5; } 50% { transform: scaleY(1); opacity: 1; } }
 @keyframes lc-skel-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 0.95; } }

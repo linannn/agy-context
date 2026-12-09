@@ -193,10 +193,33 @@ export function shortModelName(model: string): string {
       ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}`
       : 'Pro Orchestrator';
   }
-  const gemMatch = low.match(/^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|lite))?$/);
+  const gemMatch = low.match(
+    /^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|minimal|lite))?(?:-1m)?$/,
+  );
   if (gemMatch) {
     const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
     return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
+  }
+  const claudeMatch = low.match(
+    /^claude-(opus|sonnet|haiku)(?:-(\d+)(?:[.-](\d+))?)?(-thinking)?(?:-(xhigh|high|medium|low|minimal))?(?:-1m)?$/,
+  );
+  if (claudeMatch) {
+    const fam = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
+    const ver = claudeMatch[2] ? ` ${claudeMatch[2]}${claudeMatch[3] ? `.${claudeMatch[3]}` : ''}` : '';
+    const effort = claudeMatch[5] ? ` (${claudeMatch[5]})` : claudeMatch[4] ? ' (thinking)' : '';
+    return `Claude ${fam}${ver}${effort}`;
+  }
+  const gptMatch = low.match(
+    /^gpt-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro))?(?:-(xhigh|high|medium|low|minimal))?$/,
+  );
+  if (gptMatch) {
+    const sub = gptMatch[2] ? ` ${gptMatch[2].charAt(0).toUpperCase() + gptMatch[2].slice(1)}` : '';
+    const effort = gptMatch[3] ? ` (${gptMatch[3]})` : '';
+    return `GPT-${gptMatch[1]}${sub}${effort}`;
+  }
+  const genericEffort = raw.match(/^(.+?)-(xhigh|high|medium|low|minimal)$/i);
+  if (genericEffort) {
+    return `${genericEffort[1]} (${genericEffort[2].toLowerCase()})`;
   }
   return raw;
 }

@@ -4,6 +4,7 @@ import { RING_COLOR, TIMING_COLOR } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
 import { makeT, ringLabelOf, type Locale } from '../i18n.ts';
 import { Card, Donut, IconClock, IconPie, SliceList } from './Primitives.tsx';
+import { type TipSpec, useTip } from './Tooltip.tsx';
 
 const RING_SHORT_ZH: Record<BilledCategory, string> = {
   system: '系统底座',
@@ -22,26 +23,41 @@ const TIMING_SHORT_ZH = {
   other: '调度开销',
 } as const;
 
+const MODEL_RANK_COLORS = [
+  'var(--color-blue-500)',
+  'var(--color-purple-500)',
+  'var(--color-teal-500)',
+  'var(--color-amber-500)',
+  'var(--color-pink-500)',
+  'var(--color-indigo-500)',
+  'var(--color-orange-500)',
+  'var(--color-green-500)',
+] as const;
+
 export function InsightsStatsBand(props: {
   data: InsightsSnapshot;
   locale: Locale;
   preset: InsightsPreset;
   resetTick: number;
-  onSelectPick: (pick: { kind: 'skill' | 'tool' | 'cmd'; name: string }) => void;
+  selectedModel?: string | null;
+  onSelectPick: (pick: { kind: 'model' | 'skill' | 'tool' | 'cmd'; name: string; label?: string }) => void;
   onInspectSession: (convId: string) => void;
 }) {
-  const { data, locale, preset, resetTick, onSelectPick, onInspectSession } = props;
+  const { data, locale, preset, resetTick, selectedModel = null, onSelectPick, onInspectSession } = props;
   const t = useMemo(() => makeT(locale), [locale]);
+  const tip = useTip();
 
   const [tokenHover, setTokenHover] = useState<string | null>(null);
   const [tokenDrill, setTokenDrill] = useState<BilledCategory | null>(null);
   const [ioHover, setIoHover] = useState<string | null>(null);
+  const [modelsExpanded, setModelsExpanded] = useState(false);
   const [timeHover, setTimeHover] = useState<string | null>(null);
   const [timeDrill, setTimeDrill] = useState<'llm' | 'tools' | 'other' | null>(null);
 
   useEffect(() => {
     setTokenDrill(null);
     setTimeDrill(null);
+    setModelsExpanded(false);
   }, [preset, resetTick]);
 
   const k = data.kpis;
@@ -50,11 +66,10 @@ export function InsightsStatsBand(props: {
     .sort((a, b) => b.value - a.value);
   const tokenTotal = sortedTokenSlices.reduce((a, b) => a + b.value, 0);
 
-  const ioRawTotal = (k.inputTokens || 0) + (k.cacheReadTokens || 0) + (k.outputTokens || 0);
-  const ioTotal = Math.max(1, ioRawTotal);
+  const ioTotal = Math.max(1, (k.inputTokens || 0) + (k.cacheReadTokens || 0) + (k.outputTokens || 0));
   const ioParts = [
-    { key: 'input', label: '输入', detail: '新输入（未命中 Cache）', value: k.inputTokens || 0, color: 'var(--color-blue-500)' },
-    { key: 'cache', label: 'Cache', detail: 'Cache 命中读取', value: k.cacheReadTokens || 0, color: 'var(--color-green-500)' },
+    { key: 'input', label: '输入', detail: '新输入（未命中缓存）', value: k.inputTokens || 0, color: 'var(--color-blue-500)' },
+    { key: 'cache', label: 'Cache', detail: '缓存命中读取', value: k.cacheReadTokens || 0, color: 'var(--color-green-500)' },
     { key: 'output', label: '输出', detail: '模型生成输出', value: k.outputTokens || 0, color: 'var(--color-amber-500)' },
   ];
 
@@ -68,15 +83,27 @@ export function InsightsStatsBand(props: {
 
   const toolTokenTotal = Math.max(1, (data.toolTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0));
   const skillTokenTotal = Math.max(1, (data.skillTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0));
-  const modelTimeTotal = Math.max(1, (data.models || []).reduce((a, b) => a + b.llmMs, 0));
+  const modelList = data.models || [];
+  const modelTokenTotal = Math.max(1, modelList.reduce((a, b) => a + b.tokens, 0));
+  const anyModelHasThinking = modelList.some((m) => m.thinkingTokens > 0);
+  const shortNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of modelList) {
+      counts.set(m.shortName, (counts.get(m.shortName) || 0) + 1);
+    }
+    return counts;
+  }, [modelList]);
+  const modelsByTime = useMemo(
+    () => [...modelList].sort((a, b) => b.llmMs - a.llmMs || b.tokens - a.tokens),
+    [modelList],
+  );
+  const modelTimeTotal = Math.max(1, modelList.reduce((a, b) => a + b.llmMs, 0));
   const cmdDurTotal = Math.max(1, (data.cmdDurationTally || []).reduce((a, b) => a + (b.durationMs || 0), 0));
 
-  return (
-    <div className="lc-ov-stats">
+  const tokenSourcesCard = (
       <Card
         title={t('tokens.sources')}
         icon={<IconPie />}
-        right={<span className="lc-card-sub">点击分类下钻明细</span>}
       >
         <div className="lc-donut-row">
           <Donut
@@ -213,17 +240,17 @@ export function InsightsStatsBand(props: {
           </div>
         ) : null}
       </Card>
+  );
 
+  return (
+    <div className="lc-ov-stats">
       <div className="lc-ov-stats-col">
-        <Card
-          title={t('tokens.billing')}
-          right={<span className="lc-card-sub">合计 {fmtCompact(ioRawTotal)}</span>}
-        >
+        <Card title={t('tokens.billing')}>
           <div className="lc-io-strip">
             <div
               className="lc-io-bar"
               role="img"
-              aria-label="输入与输出 Token 计费构成"
+              aria-label="输入与输出 Token 累计消耗构成"
               onMouseLeave={() => setIoHover(null)}
             >
               {ioParts
@@ -263,10 +290,136 @@ export function InsightsStatsBand(props: {
           </div>
         </Card>
 
+        {modelList.length > 0 ? (
+          <Card title="模型分布">
+            <div className="lc-model-list">
+              {(modelsExpanded ? modelList : modelList.slice(0, 5)).map((m, idx) => {
+                const share = (m.tokens / modelTokenTotal) * 100;
+                const barW = Math.max(2, share);
+                const color = MODEL_RANK_COLORS[idx % MODEL_RANK_COLORS.length];
+                const safeTok = Math.max(1, m.tokens);
+                const safeOut = Math.max(1, m.outputTokens);
+                const hasPrompt = m.inputTokens + m.cacheReadTokens > 0;
+                const active = selectedModel === m.model;
+                const hasCollision = (shortNameCounts.get(m.shortName) || 0) > 1;
+                const displayName = hasCollision && m.model !== m.shortName ? m.model : m.shortName;
+                const modelTip: TipSpec = {
+                  head: `${displayName} · ${fmtCompact(m.tokens)} (${fmtPct(share)})`,
+                  rows: [
+                    {
+                      label: '新输入',
+                      value: fmtCompact(m.inputTokens),
+                      sub: fmtPct((m.inputTokens / safeTok) * 100),
+                      color: 'var(--color-blue-500)',
+                    },
+                    {
+                      label: 'Cache 读取',
+                      value: fmtCompact(m.cacheReadTokens),
+                      sub: fmtPct((m.cacheReadTokens / safeTok) * 100),
+                      color: 'var(--color-green-500)',
+                    },
+                    {
+                      label: '生成输出',
+                      value: fmtCompact(m.outputTokens),
+                      sub: fmtPct((m.outputTokens / safeTok) * 100),
+                      color: 'var(--color-amber-500)',
+                    },
+                    ...(m.thinkingTokens > 0
+                      ? [
+                          {
+                            label: '其中思考',
+                            value: fmtCompact(m.thinkingTokens),
+                            sub: `占输出 ${fmtPct((m.thinkingTokens / safeOut) * 100, 0)}`,
+                            color: 'var(--color-violet-500)',
+                          },
+                        ]
+                      : []),
+                    {
+                      label: '缓存命中率',
+                      value: fmtPct(m.cacheHitRate * 100),
+                    },
+                  ],
+                  ...(m.model !== displayName ? { note: m.model } : {}),
+                  foot: `${fmtCompact(m.calls)} 次请求 · ${fmtDuration(m.llmMs)}${m.tps > 0 ? ` · ${m.tps} tok/s` : ''}`,
+                };
+                return (
+                  <button
+                    key={m.model}
+                    type="button"
+                    className={`lc-model-row ${active ? 'on' : ''}`}
+                    aria-pressed={active}
+                    {...tip<HTMLButtonElement>(modelTip)}
+                    onClick={() => onSelectPick({ kind: 'model', name: m.model, label: displayName })}
+                  >
+                    <div className="lc-model-top">
+                      <span className="lc-model-name">
+                        <i className="lc-model-dot" style={{ background: color }} aria-hidden="true" />
+                        <span>{displayName}</span>
+                      </span>
+                      <span className="lc-model-val">
+                        <b>{fmtCompact(m.tokens)}</b>
+                        <span className="lc-model-pct">{fmtPct(share, 0)}</span>
+                      </span>
+                    </div>
+                    <div className="lc-model-track" aria-hidden="true">
+                      <span className="lc-model-fill" style={{ width: `${barW.toFixed(1)}%`, background: color }} />
+                    </div>
+                    <div className={`lc-model-stats ${anyModelHasThinking ? '' : 'cols-3'}`}>
+                      <div className="lc-model-stat">
+                        <span className="lc-model-stat-lbl">请求次数</span>
+                        <span className="lc-model-stat-val">{fmtCompact(m.calls)}</span>
+                      </div>
+                      <div className="lc-model-stat">
+                        <span className="lc-model-stat-lbl">缓存命中</span>
+                        <span className={`lc-model-stat-val ${hasPrompt ? '' : 'empty'}`}>
+                          {hasPrompt ? fmtPct(m.cacheHitRate * 100) : '-'}
+                        </span>
+                      </div>
+                      {anyModelHasThinking ? (
+                        <div className="lc-model-stat">
+                          <span className="lc-model-stat-lbl">思考消耗</span>
+                          <span className={`lc-model-stat-val ${m.thinkingTokens > 0 ? '' : 'empty'}`}>
+                            {m.thinkingTokens > 0 ? fmtCompact(m.thinkingTokens) : '-'}
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="lc-model-stat">
+                        <span className="lc-model-stat-lbl">输出速率</span>
+                        <span className={`lc-model-stat-val ${m.tps > 0 ? '' : 'empty'}`}>
+                          {m.tps > 0 ? (
+                            <>
+                              {m.tps}
+                              <span className="lc-model-unit">tok/s</span>
+                            </>
+                          ) : (
+                            '-'
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            {modelList.length > 5 ? (
+              <button
+                type="button"
+                className="lc-model-more"
+                onClick={() => setModelsExpanded((v) => !v)}
+              >
+                {modelsExpanded ? '收起 ▴' : `展开其余 ${modelList.length - 5} 个 ▾`}
+              </button>
+            ) : null}
+          </Card>
+        ) : null}
+      </div>
+
+      <div className="lc-ov-stats-col">
+        {tokenSourcesCard}
+
         <Card
           title={t('time.title')}
           icon={<IconClock />}
-          right={<span className="lc-card-sub">点击分类下钻明细</span>}
         >
           <div className="lc-donut-row">
             <Donut
@@ -314,9 +467,9 @@ export function InsightsStatsBand(props: {
                   收起 ×
                 </button>
               </div>
-              {timeDrill === 'llm' && (data.models || []).length > 0 ? (
+              {timeDrill === 'llm' && modelsByTime.length > 0 ? (
                 <div className="lc-drill-list">
-                  {data.models.slice(0, 8).map((m) => {
+                  {modelsByTime.slice(0, 8).map((m) => {
                     const pct = (m.llmMs / modelTimeTotal) * 100;
                     return (
                       <div key={m.model} className="lc-drill-row static" title={m.model}>

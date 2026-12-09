@@ -142,14 +142,16 @@ export function OverviewResourcesCard(props: {
                     key={r.path}
                     type="button"
                     className="ci-res-item clickable"
-                    title={`点击在「检视」中查看规则全文 (${fmtNum(r.estTokens)} tok)`}
+                    title={`点击在「检视」中查看规则全文 (${fmtNum(r.estTokens)} tok)\n${r.path}`}
                     onClick={() => onJumpRule(r.path)}
                   >
                     <div className="ci-res-main">
                       <span className="ci-res-title">
                         <span className={`ci-scope-tag ${r.scope}`}>{SCOPE_LABEL[r.scope]}</span> {r.label}
                       </span>
-                      <span className="ci-res-path">{r.path}</span>
+                      <span className="ci-res-path ci-path-tail">
+                        <bdi dir="ltr">{r.path}</bdi>
+                      </span>
                     </div>
                     <div className="ci-res-meta">~{fmtCompact(r.estTokens)}</div>
                   </button>
@@ -173,11 +175,16 @@ export function OverviewResourcesCard(props: {
                     key={sk.name}
                     type="button"
                     className="ci-res-item clickable"
+                    title={sk.path ? `${sk.name}\n${sk.path}` : sk.name}
                     onClick={() => onJumpCategory('skill')}
                   >
                     <div className="ci-res-main">
                       <span className="ci-res-title">{sk.name}</span>
-                      {sk.path ? <span className="ci-res-path">{sk.path}</span> : null}
+                      {sk.path ? (
+                        <span className="ci-res-path ci-path-tail">
+                          <bdi dir="ltr">{sk.path}</bdi>
+                        </span>
+                      ) : null}
                     </div>
                     <div className="ci-res-meta">
                       {sk.count} 次 · {fmtCompact(sk.tokens)}
@@ -193,7 +200,6 @@ export function OverviewResourcesCard(props: {
             <details className="ci-sub-details">
               <summary>
                 <span>压缩记录 Checkpoints (全会话 · {snap.checkpoints.length})</span>
-                <span className="ci-card-sub">点击查看摘要</span>
               </summary>
               <div className="ci-res-list">
                 {snap.checkpoints.map((cp) => (
@@ -345,7 +351,6 @@ export function OverviewResourcesCard(props: {
             <details className="ci-sub-details">
               <summary>
                 <span>读写文件 ({activeFiles.length})</span>
-                <span className="ci-card-sub">操作 / Diff / 归因</span>
               </summary>
               <div className="ci-res-list">
                 {activeFiles.slice(0, 12).map((f) => (
@@ -353,7 +358,7 @@ export function OverviewResourcesCard(props: {
                     key={f.path || f.name}
                     type="button"
                     className="ci-res-item clickable"
-                    title={f.uri ? `点击在 Antigravity 打开 ${f.path}` : `点击定位 Step #${f.lastSeq}`}
+                    title={f.uri ? `点击在 Antigravity 打开\n${f.path}` : `点击定位 Step #${f.lastSeq}\n${f.path}`}
                     onClick={() => {
                       if (f.uri && openWorkspaceFile(f.uri)) return;
                       if (f.uri) onToast('打开文件需在 Antigravity 桌面端中运行');
@@ -362,7 +367,9 @@ export function OverviewResourcesCard(props: {
                   >
                     <div className="ci-res-main">
                       <span className="ci-res-title">{f.name}</span>
-                      <span className="ci-res-path">{f.path}</span>
+                      <span className="ci-res-path ci-path-tail">
+                        <bdi dir="ltr">{f.path}</bdi>
+                      </span>
                     </div>
                     <div className="ci-res-meta">
                       {f.added > 0 ? <span className="ci-diff-add">+{f.added}</span> : null}

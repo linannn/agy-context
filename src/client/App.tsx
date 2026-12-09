@@ -789,15 +789,6 @@ export function App() {
   const s = displaySnap?.summary;
   const effectiveWindow = s?.contextWindow || 1_000_000;
 
-  const hotspotCount = useMemo(() => {
-    if (!displaySnap?.found) return 0;
-    return Math.min(
-      30,
-      displaySnap.nodes.filter((n) => n.inActiveWindow && (n.type === 'GENERIC' || n.cat === 'tool' || n.cat === 'skill'))
-        .length,
-    );
-  }, [displaySnap]);
-
   const displayTitle =
     displaySnap?.title ||
     (displaySnap?.conversationId
@@ -1108,11 +1099,6 @@ export function App() {
             onClick={() => switchTab('timeline')}
           >
             时间线
-            {displaySnap?.found && displaySnap.requests.length > 0 ? (
-              <span className="ci-tab-count" title={`${fmtNum(displaySnap.requests.length)} 次模型请求`}>
-                {fmtCompact(displaySnap.requests.length)}
-              </span>
-            ) : null}
           </button>
           <button
             type="button"
@@ -1122,11 +1108,6 @@ export function App() {
             onClick={() => switchTab('hotspots')}
           >
             热点
-            {hotspotCount > 0 ? (
-              <span className="ci-tab-count" title={`${fmtNum(hotspotCount)} 个热点`}>
-                {fmtCompact(hotspotCount)}
-              </span>
-            ) : null}
           </button>
           <button
             type="button"
@@ -1136,11 +1117,6 @@ export function App() {
             onClick={() => switchTab('inspector')}
           >
             检视
-            {displaySnap?.found && displaySnap.counts.totalSteps > 0 ? (
-              <span className="ci-tab-count" title={`共 ${fmtNum(displaySnap.counts.totalSteps)} 步`}>
-                {fmtCompact(displaySnap.counts.totalSteps)}
-              </span>
-            ) : null}
           </button>
 
           <span className="ci-tab-sep" aria-hidden="true" />

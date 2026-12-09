@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ContextCategory,
@@ -38,6 +39,10 @@ export interface InspectorJump {
 }
 
 const CAT_COLOR_MAP = Object.fromEntries(CATS.map((c) => [c.key, c.color])) as Record<ContextCategory, string>;
+
+function isPathLikeLabel(text: string): boolean {
+  return !/\s/.test(text) && (text.startsWith('/') || text.startsWith('~/') || text.startsWith('./') || text.startsWith('../'));
+}
 
 const PILLS: Array<{ key: InspectorFilterType; label: string }> = [
   { key: 'all', label: '全部' },
@@ -420,14 +425,25 @@ export function InspectorTab(props: {
   const visible = matchingNodes.slice(0, limit);
   const showRulesBanner =
     filterType === 'all' && !deltaMode && !search.trim() && sort !== 'tokens-desc' && rulesList.length > 0;
+  const rulesEstSum = useMemo(() => matchingRules.reduce((a, r) => a + r.estTokens, 0), [matchingRules]);
+  const statusShort =
+    filterType === 'rules'
+      ? `${matchingRules.length} 规则 · ~${fmtCompact(rulesEstSum)}`
+      : visible.length < matchingNodes.length
+        ? `${visible.length}/${matchingNodes.length} 步`
+        : `${matchingNodes.length} 步${matchingRules.length > 0 ? ` + ${matchingRules.length} 规则` : ''}`;
+  const statusTitle =
+    filterType === 'rules'
+      ? `本地静态规则 ${matchingRules.length} 个（估算合计 ~${fmtCompact(rulesEstSum)}）`
+      : `匹配 ${matchingNodes.length} 步（当前显示 ${visible.length} 步）${matchingRules.length > 0 ? ` · 含 ${matchingRules.length} 个规则` : ''}`;
 
   return (
-    <div className="ci-tab-stack">
+    <div className="ci-tab-stack ci-insp-stack">
       {/* Controls */}
       <div className="ci-insp-controls">
-        <div className="ci-insp-row">
+        <div className="ci-insp-row ci-insp-search-row">
           <label className="ci-search">
-            <svg className="ci-icon" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+            <svg className="ci-icon" width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <circle cx="7" cy="7" r="4.25" />
               <path d="m10.25 10.25 3.25 3.25" />
             </svg>
@@ -447,6 +463,22 @@ export function InspectorTab(props: {
             ) : null}
           </label>
 
+          <button
+            type="button"
+            className={`ci-pill ci-delta-toggle ${deltaMode ? 'on' : ''}`}
+            disabled={snap.requests.length === 0}
+            title="对比某次模型请求相对上次请求或上轮结束的新增与释放内容"
+            onClick={() => {
+              const next = !deltaMode;
+              setDeltaMode(next);
+              if (next && filterType === 'rules') setFilterType('all');
+            }}
+          >
+            Δ 增量对比
+          </button>
+        </div>
+
+        <div className="ci-insp-row ci-insp-filter-row">
           <span className={`ci-select-wrap ${deltaMode || filterType === 'rules' ? 'disabled' : ''}`}>
             <select
               aria-label="检视范围"
@@ -457,8 +489,8 @@ export function InspectorTab(props: {
                 setLimit(PAGE_SIZE);
               }}
             >
-              <option value="active">范围: 活跃窗口</option>
-              <option value="all">范围: 完整历史</option>
+              <option value="active">活跃窗口</option>
+              <option value="all">完整历史</option>
             </select>
           </span>
 
@@ -474,23 +506,13 @@ export function InspectorTab(props: {
             >
               <option value="order-desc">最新在前</option>
               <option value="order-asc">最早在前</option>
-              <option value="tokens-desc">耗 Token 降序</option>
+              <option value="tokens-desc">Token 降序</option>
             </select>
           </span>
 
-          <button
-            type="button"
-            className={`ci-pill ${deltaMode ? 'on' : ''}`}
-            disabled={snap.requests.length === 0}
-            title="对比某次模型请求相对上次请求或上轮结束的新增与释放内容"
-            onClick={() => {
-              const next = !deltaMode;
-              setDeltaMode(next);
-              if (next && filterType === 'rules') setFilterType('all');
-            }}
-          >
-            Δ 增量对比
-          </button>
+          <span className="ci-insp-status" title={statusTitle}>
+            {statusShort}
+          </span>
         </div>
 
         {deltaMode && deltaInfo ? (
@@ -535,7 +557,7 @@ export function InspectorTab(props: {
           className="ci-rules-banner"
           onClick={() => setFilterType('rules')}
         >
-          <span className="ci-step-cat" style={{ background: 'var(--cat-rules)' }}>
+          <span className="ci-step-cat" style={{ '--cat-c': 'var(--cat-rules)' } as CSSProperties}>
             RULE
           </span>
           <span>
@@ -545,12 +567,6 @@ export function InspectorTab(props: {
           <span className="ci-link-btn">查看规则列表 →</span>
         </button>
       ) : null}
-
-      <div className="ci-insp-status">
-        {filterType === 'rules'
-          ? `本地静态规则 ${matchingRules.length} 个（估算合计 ~${fmtCompact(matchingRules.reduce((a, r) => a + r.estTokens, 0))}）`
-          : `匹配 ${matchingNodes.length} 步（当前显示 ${visible.length} 步）${matchingRules.length > 0 ? ` · 含 ${matchingRules.length} 个规则` : ''}`}
-      </div>
 
       {/* Rules Cards */}
       {matchingRules.length > 0 ? (
@@ -567,13 +583,15 @@ export function InspectorTab(props: {
                 >
                   <div className="ci-step-left">
                     <div className="ci-step-top">
-                      <span className="ci-step-cat" style={{ background: 'var(--cat-rules)' }}>
+                      <span className="ci-step-cat" style={{ '--cat-c': 'var(--cat-rules)' } as CSSProperties}>
                         RULE
                       </span>
                       <span className={`ci-scope-tag ${rule.scope}`}>{SCOPE_LABEL[rule.scope]}</span>
-                      <span className="ci-step-label">{rule.label}</span>
+                      <span className="ci-step-label" title={rule.label}>{rule.label}</span>
                     </div>
-                    <div className="ci-step-preview mono">{rule.path}</div>
+                    <div className="ci-step-preview mono ci-path-tail" title={rule.path}>
+                      <bdi dir="ltr">{rule.path}</bdi>
+                    </div>
                   </div>
                   <div className="ci-step-right" title={`估算 ${fmtNum(rule.estTokens)} tokens · ${fmtNum(rule.bytes)} B`}>
                     <div>
@@ -658,10 +676,18 @@ export function InspectorTab(props: {
                             <span className="ci-step-idx">#{n.seq}</span>
                             {isAdded ? <span className="ci-delta-badge add">+新增</span> : null}
                             {isRemoved ? <span className="ci-delta-badge del">-释放</span> : null}
-                            <span className="ci-step-cat" style={{ background: CAT_COLOR_MAP[n.cat] || 'var(--cat-system)' }}>
+                            <span
+                              className="ci-step-cat"
+                              style={{ '--cat-c': CAT_COLOR_MAP[n.cat] || 'var(--cat-system)' } as CSSProperties}
+                            >
                               {n.cat === 'skill' ? 'SKILL' : n.type}
                             </span>
-                            <span className="ci-step-label">{n.label}</span>
+                            <span
+                              className={`ci-step-label ${isPathLikeLabel(n.label) ? 'ci-path-tail' : ''}`}
+                              title={n.label}
+                            >
+                              {isPathLikeLabel(n.label) ? <bdi dir="ltr">{n.label}</bdi> : n.label}
+                            </span>
                             {showHistTag ? <span className="ci-ev-hist">压缩前</span> : null}
                             {n.hasError ? <span className="ci-ev-tag err">ERROR</span> : null}
                           </div>

@@ -17,6 +17,13 @@ button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 .mono { font-family: var(--lc-mono); }
 .spacer { flex: 1 1 auto; }
+.ci-path-tail {
+  direction: rtl;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--lc-fg) 22%, transparent) transparent; }
 ::-webkit-scrollbar { width: 7px; height: 7px; }

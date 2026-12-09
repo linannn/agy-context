@@ -26,8 +26,8 @@ const DICT = {
   'timing.other': '调度开销',
 
   'tokens.sources': 'Token 来源分布',
-  'tokens.billing': '计费构成',
-  'tokens.billed': '累计计费',
+  'tokens.billing': '累计消耗构成',
+  'tokens.billed': '累计消耗',
 
   'time.title': '耗时统计',
   'time.active': '活跃耗时',
@@ -43,8 +43,8 @@ const DICT = {
   'insights.30d': '近 30 天',
   'insights.all': '全部',
   'insights.sessions': '会话数',
-  'insights.billed': '累计计费 Tokens',
-  'insights.cacheHit': '平均 Cache 命中',
+  'insights.billed': '累计消耗',
+  'insights.cacheHit': '平均缓存命中',
   'insights.toolCalls': '工具调用',
   'insights.activeTime': '累计活跃耗时',
   'insights.compactions': '上下文压缩',

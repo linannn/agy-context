@@ -560,7 +560,7 @@ export function TimelineChart(props: {
     } else {
       // Default: Cache Hit (bottom, green) + New Input (top, blue)
       series.push({
-        name: 'Cache 命中',
+        name: '缓存命中',
         type: 'bar',
         stack: 'cache',
         barMaxWidth: 26,
@@ -640,7 +640,7 @@ export function TimelineChart(props: {
           return [
             `<div style="font-weight:600;margin-bottom:3px">#${r.globalStep} (Turn ${r.turn}) · ${escHtml(r.shortModel || r.model)}</div>`,
             `<div style="font-variant-numeric:tabular-nums">总计: <b>${fmtCompact(r.total)}</b> (${deltaStr})</div>`,
-            `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.success}">●</span> Cache 命中: <b>${fmtCompact(r.cacheReadTokens)}</b> (${hitPct}%)</div>`,
+            `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.success}">●</span> 缓存命中: <b>${fmtCompact(r.cacheReadTokens)}</b> (${hitPct}%)</div>`,
             `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.blue}">●</span> 新输入: <b>${fmtCompact(Math.max(0, r.total - r.cacheReadTokens))}</b> · 输出 ${fmtCompact(r.outputTokens)}${dur}</div>`,
           ].join('');
         },
