@@ -14,9 +14,10 @@ const MAX_QUOTA_ID_LEN = 200;
 
 let cachedPrefs: UiPrefs | null = null;
 let loadedDisk = false;
+let prefsRev = 0;
 let diskWriteSeq = 0;
 let diskWriteInFlight = false;
-let diskWritePending: { path: string; payload: DiskUiPrefs } | null = null;
+let diskWritePending: { path: string; payload: DiskUiPrefs; resolve: (ok: boolean) => void } | null = null;
 let diskWritePromise: Promise<void> | null = null;
 
 function prefsFilePath(): string {
@@ -80,29 +81,36 @@ async function writeDiskPrefsAtomically(path: string, payload: DiskUiPrefs): Pro
   }
 }
 
-function scheduleDiskWrite(payload: DiskUiPrefs): Promise<void> {
-  diskWritePending = { path: prefsFilePath(), payload };
-  if (diskWriteInFlight && diskWritePromise) return diskWritePromise;
-  diskWriteInFlight = true;
-  let run!: Promise<void>;
-  run = (async () => {
-    try {
-      while (diskWritePending) {
-        const next = diskWritePending;
-        diskWritePending = null;
-        try {
-          await writeDiskPrefsAtomically(next.path, next.payload);
-        } catch {
-          // best-effort persistence; never crash sidecar
-        }
-      }
-    } finally {
-      diskWriteInFlight = false;
-      if (diskWritePromise === run) diskWritePromise = null;
+function scheduleDiskWrite(payload: DiskUiPrefs): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    if (diskWritePending) {
+      // Superseded before disk flush; report false for the overwritten write
+      diskWritePending.resolve(false);
     }
-  })();
-  diskWritePromise = run;
-  return run;
+    diskWritePending = { path: prefsFilePath(), payload, resolve };
+    if (diskWriteInFlight) return;
+    diskWriteInFlight = true;
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        while (diskWritePending) {
+          const next = diskWritePending;
+          diskWritePending = null;
+          try {
+            await writeDiskPrefsAtomically(next.path, next.payload);
+            next.resolve(true);
+          } catch {
+            // best-effort persistence; never crash sidecar
+            next.resolve(false);
+          }
+        }
+      } finally {
+        diskWriteInFlight = false;
+        if (diskWritePromise === run) diskWritePromise = null;
+      }
+    })();
+    diskWritePromise = run;
+  });
 }
 
 export function getUiPrefs(): UiPrefs {
@@ -118,18 +126,22 @@ export async function updateUiPrefs(patch: { selectedQuotaBucketIds?: unknown })
   const nextIds =
     patch.selectedQuotaBucketIds !== undefined
       ? sanitizeQuotaBucketIds(patch.selectedQuotaBucketIds)
-      : cur.selectedQuotaBucketIds;
+      : [...cur.selectedQuotaBucketIds];
+  const rev = ++prefsRev;
   cachedPrefs = {
     selectedQuotaBucketIds: nextIds,
-    persisted: true,
+    persisted: false,
   };
-  await scheduleDiskWrite({
+  const persisted = await scheduleDiskWrite({
     version: 1,
     selectedQuotaBucketIds: nextIds,
   });
+  if (prefsRev === rev && cachedPrefs) {
+    cachedPrefs.persisted = persisted;
+  }
   return {
     selectedQuotaBucketIds: [...nextIds],
-    persisted: true,
+    persisted,
   };
 }
 
@@ -140,7 +152,11 @@ export async function flushUiPrefsForTests(): Promise<void> {
 }
 
 export function resetUiPrefsForTests(): void {
+  if (diskWritePending) {
+    diskWritePending.resolve(false);
+    diskWritePending = null;
+  }
   cachedPrefs = null;
   loadedDisk = false;
-  diskWritePending = null;
+  prefsRev = 0;
 }

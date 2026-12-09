@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -6350,6 +6351,496 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-5: v11->v12 migration preserves sessions deleted before upgrade while rebuilding live sessions', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr5-v11-del-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    const appData = join(root, 'appdata');
+    const brainDir = join(appData, 'brain');
+    const cacheDir = join(root, 'cache');
+    mkdirSync(brainDir, { recursive: true });
+    mkdirSync(cacheDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+    resetInsightsStateForTests();
+
+    const deletedId = '11111111-1111-4111-8111-111111111111';
+    const liveId = '22222222-2222-4222-8222-222222222222';
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now + offsetMs).toISOString();
+
+    const writeTx = (id: string, inputTok: number, outTok: number, prompt: string) => {
+      const logDir = join(brainDir, id, '.system_generated', 'logs');
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(
+        join(logDir, 'transcript.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: iso(-20_000), content: prompt }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            created_at: iso(-10_000),
+            model: 'gemini-3-pro',
+            input_tokens: inputTok,
+            cache_read_tokens: 0,
+            output_tokens: outTok,
+            content: 'done',
+          }),
+        ].join('\n') + '\n',
+      );
+    };
+
+    // Index both sessions first, then downgrade the on-disk ledger to v11 (without deletedAt)
+    // and delete deletedId's transcript between restarts while keeping brain/ readable.
+    writeTx(deletedId, 800_000, 40_600, 'secret deleted prompt');
+    writeTx(liveId, 10_000, 500, 'hello live');
+    buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: true });
+    await flushInsightsDiskCacheForTests();
+
+    const v12Path = join(cacheDir, 'insights-cache.v12.json');
+    const v11Path = join(cacheDir, 'insights-cache.v11.json');
+    const disk = JSON.parse(readFileSync(v12Path, 'utf-8'));
+    disk.version = 11;
+    // Simulate a stale v11 live value so we prove liveId actually rebuilds under v12
+    disk.sessions[liveId].billedTokens = 999_999;
+    const liveDay = Object.keys(disk.sessions[liveId].daily)[0];
+    disk.sessions[liveId].daily[liveDay].billedTokens = 999_999;
+    delete disk.sessions[deletedId].timedOutputTokens;
+    delete disk.sessions[deletedId].deletedAt;
+    writeFileSync(v11Path, JSON.stringify(disk));
+    rmSync(v12Path, { force: true });
+
+    // Remove deletedId from disk before v12 boots
+    rmSync(join(brainDir, deletedId), { recursive: true, force: true });
+    invalidateConversationDirCache();
+    resetInsightsStateForTests();
+
+    const ins = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    assert.equal(ins.kpis.deletedSessions, 1, 'newly deleted v11 session must be preserved on v12 upgrade');
+    assert.equal(ins.kpis.deletedBilledTokens, 840_600);
+    // Live session rebuilt fresh from transcript (10,500), NOT stale v11 (999,999)
+    assert.equal(ins.kpis.billedTokens, 840_600 + 10_500);
+
+    await flushInsightsDiskCacheForTests();
+    const migratedV12 = JSON.parse(readFileSync(v12Path, 'utf-8'));
+    assert.ok(migratedV12.sessions[deletedId]?.deletedAt > 0);
+    assert.equal(migratedV12.sessions[deletedId]?.lastUser, '');
+    assert.equal(migratedV12.sessions[deletedId]?.firstSnippet, '');
+
+    // Failure boundary: unreadable/missing brain dir must NOT prematurely write v12 or drop pending legacy entries
+    rmSync(v12Path, { force: true });
+    const v11WithAlreadyDeleted = JSON.parse(readFileSync(v11Path, 'utf-8'));
+    const alreadyDelId = '99999999-9999-4999-8999-999999999999';
+    v11WithAlreadyDeleted.sessions[alreadyDelId] = {
+      ...v11WithAlreadyDeleted.sessions[deletedId],
+      id: alreadyDelId,
+      deletedAt: now - 30_000,
+    };
+    writeFileSync(v11Path, JSON.stringify(v11WithAlreadyDeleted));
+    resetInsightsStateForTests();
+    const missingBrainAppData = join(root, 'missing-appdata');
+    mkdirSync(missingBrainAppData, { recursive: true });
+    const insMissing = buildInsightsSnapshot([missingBrainAppData], { preset: 'all', forceRefresh: false });
+    assert.equal(insMissing.kpis.deletedSessions, 1, 'only already-deleted entry is counted while brain dir is unreadable');
+    await flushInsightsDiskCacheForTests();
+    assert.equal(existsSync(v12Path), false, 'v12 must not be written while pendingLegacyMigration is unreconciled');
+
+    // Once the real brain dir is readable again, both deleted sessions are reconciled and v12 is flushed
+    const insRecovered = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    assert.equal(insRecovered.kpis.deletedSessions, 2);
+    await flushInsightsDiskCacheForTests();
+    assert.equal(existsSync(v12Path), true);
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-5: post-checkpoint timeline brief respects gone boundary and CANCELED steps are treated as non-success', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr5-tx-'));
+  try {
+    const appData = join(root, 'appdata');
+    const convId = '33333333-3333-4333-8333-333333333333';
+    const workDir = join(root, 'work');
+    mkdirSync(workDir, { recursive: true });
+    const logDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    const t0 = Date.now() - 120_000;
+    const iso = (ms: number) => new Date(t0 + ms).toISOString();
+
+    const lines = [
+      // Turn 1: user + planner + CANCELED fast_apply_edits + CANCELED run_command (no error field)
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: iso(0), content: 'edit files and run cmd' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(2_000),
+        model: 'gemini-3-pro',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+        tool_calls: [
+          {
+            name: 'mcp_agy-fast_fast_apply_edits',
+            args: {
+              cwd: workDir,
+              edits: [
+                { path: 'a.ts', hunks: [{ target: 'old1\nold2', replacement: 'new1\nnew2\nnew3' }] },
+                { path: 'b.ts', create: 'line1\nline2' },
+              ],
+            },
+          },
+          {
+            name: 'run_command',
+            args: { CommandLine: 'npm test' },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'GENERIC',
+        status: 'CANCELED',
+        created_at: iso(3_000),
+        content: 'Step was canceled',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: 'GENERIC',
+        status: 'CANCELED',
+        created_at: iso(4_000),
+        content: 'Step was canceled',
+      }),
+      // CANCELED checkpoint must NOT split epoch or mark previous steps gone
+      JSON.stringify({
+        step_index: 4,
+        type: 'CHECKPOINT',
+        status: 'CANCELED',
+        created_at: iso(5_000),
+        content: 'Checkpoint canceled',
+      }),
+      // Turn 2: manual /compact user input + successful checkpoint
+      JSON.stringify({ step_index: 5, type: 'USER_INPUT', created_at: iso(10_000), content: '/compact' }),
+      JSON.stringify({
+        step_index: 6,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: iso(12_000),
+        input_tokens: 12_000,
+        cache_read_tokens: 0,
+        output_tokens: 1_000,
+        content: 'Summary of turn 1',
+      }),
+      // Turn 3: new prompt after manual compaction -> post-checkpoint request
+      JSON.stringify({ step_index: 7, type: 'USER_INPUT', created_at: iso(15_000), content: 'continue work' }),
+      JSON.stringify({
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(20_000),
+        model: 'gemini-3-pro',
+        input_tokens: 4_000,
+        cache_read_tokens: 0,
+        output_tokens: 300,
+        tool_calls: [{ name: 'read_file', args: { Path: join(workDir, 'a.ts') } }],
+      }),
+      JSON.stringify({
+        step_index: 9,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: iso(21_000),
+        content: 'file contents',
+      }),
+      // Auto-compaction mid-turn (still Turn 3, no new USER_INPUT after checkpoint)
+      JSON.stringify({
+        step_index: 10,
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: iso(25_000),
+        input_tokens: 5_000,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+        content: 'Summary after read_file',
+      }),
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        created_at: iso(30_000),
+        model: 'gemini-3-pro',
+        input_tokens: 3_000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+        content: 'all done',
+      }),
+    ];
+    writeFileSync(join(logDir, 'transcript.jsonl'), lines.join('\n') + '\n');
+
+    const snap = analyzeConversation(appData, convId, { includeLocalConfig: false });
+    assert.ok(snap);
+
+    // #4: CANCELED edits do not count as successful file writes; CANCELED command is killed, not completed; CANCELED checkpoint is ignored
+    assert.equal(snap.counts.fileWrites, 0, 'CANCELED batch edit must not increment successful fileWrites');
+    const canceledWrites = snap.fileOps.filter((op) => op.seq === 2);
+    assert.equal(canceledWrites.length, 2);
+    assert.ok(canceledWrites.every((op) => op.err === true));
+    const canceledCmd = snap.commands.find((c) => c.seq === 3);
+    assert.ok(canceledCmd);
+    assert.equal(canceledCmd.status, 'killed');
+    assert.equal(snap.checkpoints.length, 2, 'CANCELED checkpoint must not be recorded as a successful compaction');
+
+    // Same CANCELED semantics for fast_run_checks
+    const canceledChecks = extractCommandRecords({
+      seq: 20,
+      turn: 1,
+      step: 1,
+      time: t0,
+      toolName: 'mcp_agy-fast_fast_run_checks',
+      args: { commands: [{ name: 'unit', command: 'pnpm test' }] },
+      output: 'Step was canceled',
+      error: '',
+      status: 'CANCELED',
+      tokens: 100,
+      chars: 17,
+      inActiveWindow: true,
+    });
+    assert.equal(canceledChecks.length, 1);
+    assert.equal(canceledChecks[0].status, 'killed');
+
+    // #3: Post-checkpoint request #8 must exclude compacted steps (seq 2, 3, 4, 5) from brief.inputs
+    const req8 = snap.requests.find((r) => r.seq === 8);
+    assert.ok(req8);
+    const assembled8 = assembleAt(snap.nodes, snap.requests, snap.current, 8);
+    const visibleSeqs8 = new Set(assembled8.nodes.map((n) => n.seq));
+    assert.equal(req8.brief.opener?.seq, 7);
+    assert.equal(req8.brief.inputs.length, 0, 'compacted pre-checkpoint inputs must not appear in post-checkpoint brief.inputs');
+    for (const inp of req8.brief.inputs) {
+      assert.ok(visibleSeqs8.has(inp.seq), `brief input #${inp.seq} must exist in assembleAt(8)`);
+    }
+
+    // #3: Auto-compaction mid-turn request #11 must exclude compacted tool result #9 and compacted opener #7
+    const req11 = snap.requests.find((r) => r.seq === 11);
+    assert.ok(req11);
+    assert.equal(req11.brief.opener, undefined, 'compacted turn opener must not appear on post-checkpoint brief');
+    assert.equal(req11.brief.inputs.length, 0, 'compacted tool result #9 must not appear in brief.inputs');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-5: Fleet resolves parent root offline from transcript header and invalidates ETag across 30m tail freshness', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr5-fleet-'));
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const origNow = Date.now;
+  try {
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    resetConversationServiceForTests();
+    const appData = join(root, 'appdata');
+    const parentId = '44444444-4444-4444-8444-444444444444';
+    const childId = '55555555-5555-4555-8555-555555555555';
+    const baseMs = 1_780_000_000_000;
+    const iso = (ms: number) => new Date(ms).toISOString();
+
+    const parentLog = join(appData, 'brain', parentId, '.system_generated', 'logs');
+    const childLog = join(appData, 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(parentLog, { recursive: true });
+    mkdirSync(childLog, { recursive: true });
+
+    writeFileSync(
+      join(parentLog, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: iso(baseMs), content: 'delegating task' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(baseMs + 1_000),
+          model: 'gemini-3-pro',
+          input_tokens: 5_000,
+          cache_read_tokens: 0,
+          output_tokens: 200,
+          tool_calls: [
+            { name: 'invoke_subagent', args: { Role: 'Codebase Researcher', Prompt: 'check code' } },
+            { name: 'invoke_subagent', args: { Role: 'Aborted Worker', Prompt: 'canceled task' } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: iso(baseMs + 2_000),
+          content: `Spawned subagent conversationId: ${childId}`,
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'GENERIC',
+          status: 'CANCELED',
+          created_at: iso(baseMs + 2_500),
+          content: 'Step was canceled',
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(childLog, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'SYSTEM_MESSAGE',
+          created_at: iso(baseMs + 2_000),
+          content: `[Message] sender=${parentId} content=check code`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(baseMs + 5_000),
+          model: 'gemini-3-pro',
+          input_tokens: 3_000,
+          cache_read_tokens: 0,
+          output_tokens: 150,
+          content: 'findings ready',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    // #6: Viewing subagent Fleet directly without RPC must still discover parentId as root
+    const offlineFleet = await buildFleetSnapshot([appData], childId, { force: true });
+    assert.equal(offlineFleet.rootId, parentId, 'offline fleet must resolve parent root instead of treating child as root');
+    assert.ok(offlineFleet.agents.some((a) => a.id === parentId && a.isRoot));
+    const childAgent = offlineFleet.agents.find((a) => a.id === childId);
+    assert.ok(childAgent);
+    assert.equal(childAgent.parentId, parentId);
+    const canceledTask = offlineFleet.tasks.find((t) => t.subject === 'Aborted Worker');
+    assert.ok(canceledTask);
+    assert.equal(canceledTask.status, 'failed', 'CANCELED invoke_subagent must not stay pending');
+
+    // #7: Swarm member transitioning running -> waiting across 30m tail freshness must change ETag & invalidate cache
+    const coordId = '66666666-6666-4666-8666-666666666666';
+    const workerId = '77777777-7777-4777-8777-777777777777';
+    const coordDir = join(appData, 'brain', coordId, '.system_generated');
+    const workerLogDir = join(appData, 'brain', workerId, '.system_generated', 'logs');
+    mkdirSync(join(coordDir, 'logs'), { recursive: true });
+    mkdirSync(join(coordDir, 'swarm'), { recursive: true });
+    mkdirSync(workerLogDir, { recursive: true });
+
+    const coordTx = join(coordDir, 'logs', 'transcript.jsonl');
+    const workerTx = join(workerLogDir, 'transcript.jsonl');
+    writeFileSync(
+      coordTx,
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: iso(baseMs), content: 'coordinate swarm' }) + '\n',
+    );
+    writeFileSync(
+      workerTx,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: iso(baseMs), content: 'work on slice' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: iso(baseMs + 1_000),
+          model: 'gemini-3-pro',
+          input_tokens: 4_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+          tool_calls: [{ name: 'read_file', args: { Path: '/tmp/a.txt' } }],
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(coordDir, 'swarm', 'members.json'),
+      JSON.stringify({
+        title: 'Test Swarm',
+        members: {
+          'worker-1': { conversation_id: workerId, role: 'worker' },
+        },
+      }),
+    );
+
+    const fixedMtime = new Date(baseMs);
+    utimesSync(coordTx, fixedMtime, fixedMtime);
+    utimesSync(workerTx, fixedMtime, fixedMtime);
+
+    // At +29 minutes: worker tail is fresh -> running
+    Date.now = () => baseMs + 29 * 60_000;
+    const snap29 = await buildFleetSnapshot([appData], coordId);
+    const w29 = snap29.agents.find((a) => a.id === workerId);
+    assert.ok(w29);
+    assert.equal(w29.status, 'running');
+
+    // At +31 minutes (without touching any file, and without force=true): worker transitions to waiting & ETag changes
+    Date.now = () => baseMs + 31 * 60_000;
+    const snap31 = await buildFleetSnapshot([appData], coordId);
+    const w31 = snap31.agents.find((a) => a.id === workerId);
+    assert.ok(w31);
+    assert.equal(w31.status, 'waiting');
+    assert.notEqual(snap31.etag, snap29.etag, 'Fleet ETag must change when derived running->waiting status changes');
+
+    // At +32 minutes (same stale state): ETag remains stable for caching
+    Date.now = () => baseMs + 32 * 60_000;
+    const snap32 = await buildFleetSnapshot([appData], coordId);
+    assert.equal(snap32.etag, snap31.etag);
+  } finally {
+    Date.now = origNow;
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    resetConversationServiceForTests();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-5: ui prefs report persisted=false on write failure and sync-plugin copies README screenshots', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cr5-prefs-sync-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const roDir = join(root, 'ro-prefs');
+  try {
+    mkdirSync(roDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = roDir;
+    resetUiPrefsForTests();
+
+    const saved = await updateUiPrefs({ selectedQuotaBucketIds: ['5h'] });
+    assert.deepEqual(saved, { selectedQuotaBucketIds: ['5h'], persisted: true });
+
+    // Simulate unwritable data directory (only effective for non-root UID)
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      chmodSync(roDir, 0o555);
+      const failed = await updateUiPrefs({ selectedQuotaBucketIds: ['weekly'] });
+      assert.deepEqual(failed, { selectedQuotaBucketIds: ['weekly'], persisted: false });
+      assert.deepEqual(getUiPrefs(), { selectedQuotaBucketIds: ['weekly'], persisted: false });
+
+      // After restart, disk still holds the old persisted choice
+      resetUiPrefsForTests();
+      assert.deepEqual(getUiPrefs(), { selectedQuotaBucketIds: ['5h'], persisted: true });
+    }
+
+    // #13: sync-plugin copies screenshots referenced by README.md and README.zh-CN.md and prunes stale PNGs
+    const syncTarget = join(root, 'synced-plugin');
+    mkdirSync(join(syncTarget, 'assets', 'screenshots'), { recursive: true });
+    const staleShot = join(syncTarget, 'assets', 'screenshots', 'obsolete.png');
+    writeFileSync(staleShot, 'stale');
+    execFileSync(process.execPath, ['scripts/sync-plugin.mjs'], {
+      cwd: process.cwd(),
+      env: { ...process.env, AGY_PLUGIN_TARGET: syncTarget },
+      stdio: 'pipe',
+    });
+    for (const rel of [
+      'assets/logo.svg',
+      'assets/screenshots/overview-dark.png',
+      'assets/screenshots/timeline-dark.png',
+      'assets/screenshots/inspector-dark.png',
+    ]) {
+      assert.ok(existsSync(join(syncTarget, rel)), `synced plugin must include ${rel}`);
+    }
+    assert.equal(existsSync(staleShot), false, 'sync-plugin must prune stale screenshots');
+  } finally {
+    try {
+      chmodSync(roDir, 0o755);
+    } catch {
+      // ignore
+    }
+    await flushUiPrefsForTests();
+    resetUiPrefsForTests();
     if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
     rmSync(root, { recursive: true, force: true });

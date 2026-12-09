@@ -68,7 +68,7 @@ export function App() {
     const host = currentHostConversationId();
     return param && host && param === host ? '' : param;
   });
-  const [returnFromTab, setReturnFromTab] = useState<ActiveTab | null>(null);
+  const [returnOrigin, setReturnOrigin] = useState<{ tab: ActiveTab; convId: string } | null>(null);
 
   const [snap, setSnap] = useState<SessionSnapshot | null>(null);
   const [recent, setRecent] = useState<RecentConversationItem[]>([]);
@@ -87,6 +87,10 @@ export function App() {
 
   const [insights, setInsights] = useState<InsightsSnapshot | null>(null);
   const [insightsPreset, setInsightsPreset] = useState<InsightsPreset>(() => initialHotState.preset || '7d');
+  const [insightsPageState, setInsightsPageState] = useState<{ rangeKey: string; page: number }>({
+    rangeKey: '',
+    page: 1,
+  });
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
 
@@ -777,23 +781,42 @@ export function App() {
     (convId: string, fromTab?: ActiveTab) => {
       const host = currentHostConversationId();
       const isHost = Boolean(host && convId === host);
-      setManualConv(isHost ? '' : convId);
-      setReturnFromTab(isHost ? null : fromTab || null);
+      const nextManual = isHost ? '' : convId;
+      if (nextManual !== manualConv) {
+        setManualConv(nextManual);
+        etagRef.current = '';
+      }
+      setReturnOrigin(isHost || !fromTab ? null : { tab: fromTab, convId: manualConv });
       setInspectorJump(null);
       setTimelineJump(null);
-      etagRef.current = '';
       setTab('overview');
       requestAnimationFrame(scrollPageToTop);
     },
-    [],
+    [manualConv],
   );
+
+  const handleReturnToOrigin = useCallback(() => {
+    if (!returnOrigin) return;
+    const host = currentHostConversationId();
+    const nextManual = returnOrigin.convId && returnOrigin.convId !== host ? returnOrigin.convId : '';
+    if (nextManual !== manualConv) {
+      setManualConv(nextManual);
+      etagRef.current = '';
+    }
+    const targetTab = returnOrigin.tab;
+    setReturnOrigin(null);
+    setInspectorJump(null);
+    setTimelineJump(null);
+    setTab(targetTab);
+    requestAnimationFrame(scrollPageToTop);
+  }, [returnOrigin, manualConv]);
 
   const handleReturnToHost = useCallback((targetTab?: ActiveTab) => {
     if (currentHostConversationId()) {
       setManualConv('');
       etagRef.current = '';
     }
-    setReturnFromTab(null);
+    setReturnOrigin(null);
     setInspectorJump(null);
     setTimelineJump(null);
     if (targetTab) {
@@ -801,6 +824,15 @@ export function App() {
       requestAnimationFrame(scrollPageToTop);
     }
   }, []);
+
+  const insightsRangeKey = insights ? `${insights.range.preset}:${insights.range.from}:${insights.range.to}` : '';
+  const insightsPage = insightsPageState.rangeKey === insightsRangeKey ? insightsPageState.page : 1;
+  const handleInsightsPageChange = useCallback(
+    (nextPage: number) => {
+      setInsightsPageState({ rangeKey: insightsRangeKey, page: nextPage });
+    },
+    [insightsRangeKey],
+  );
 
   const visibleSessionError =
     sessionError && (!activeTargetConv || !sessionError.convId || sessionError.convId === activeTargetConv)
@@ -935,7 +967,7 @@ export function App() {
             projectLabel={groupedRecent.projectLabel}
             onSelect={(next) => {
               setManualConv(next);
-              setReturnFromTab(null);
+              setReturnOrigin(null);
               setInspectorJump(null);
               setTimelineJump(null);
               etagRef.current = '';
@@ -1037,9 +1069,8 @@ export function App() {
             const matchedSnap = displaySnap?.conversationId === manualConv ? displaySnap : null;
             const ms = matchedSnap?.summary;
             const showParentBtn = Boolean(ms?.parentConversationId && ms.parentConversationId !== hostConv);
-            const showInsightsBtn = returnFromTab === 'insights';
-            const showFleetBtn =
-              returnFromTab === 'fleet' && (!ms?.parentConversationId || ms.parentConversationId === hostConv);
+            const showInsightsBtn = returnOrigin?.tab === 'insights' && tab !== 'insights';
+            const showFleetBtn = returnOrigin?.tab === 'fleet' && tab !== 'fleet';
             const showHostBtn = Boolean(hostConv);
             const hasActions = showParentBtn || showInsightsBtn || showFleetBtn || showHostBtn;
             if (matchedSnap && !hasActions) return null;
@@ -1081,7 +1112,7 @@ export function App() {
                       <button
                         type="button"
                         className="ci-return-btn secondary"
-                        onClick={() => handleReturnToHost('insights')}
+                        onClick={handleReturnToOrigin}
                       >
                         回到洞察
                       </button>
@@ -1090,7 +1121,7 @@ export function App() {
                       <button
                         type="button"
                         className="ci-return-btn secondary"
-                        onClick={() => handleReturnToHost('fleet')}
+                        onClick={handleReturnToOrigin}
                       >
                         回到多代理
                       </button>
@@ -1221,6 +1252,8 @@ export function App() {
             autoExpandCacheGuard={scrollCacheGuardNonce > 0}
             preset={insightsPreset}
             onPresetChange={setInsightsPreset}
+            page={insightsPage}
+            onPageChange={handleInsightsPageChange}
             onRefresh={() => {
               void loadInsightsNow(true);
               void loadUsageNow(true);

@@ -147,14 +147,14 @@ export function InsightsStatsBand(props: {
 
         {/* Interactive Token Drilldown Drawer */}
         {tokenDrill ? (() => {
-          // Tradeoff: tool/skill drilldowns rank single-call result size rather than re-sent cumulative
-          // prompt multiples to keep the ledger compact; show the exact metric in the drawer header.
+          // Tradeoff: tool/skill drilldowns rank cumulative raw result/load size across calls (excluding
+          // per-turn prompt re-send multiples) to keep the ledger compact; show the exact metric in the header.
           const drillIsToolSize = tokenDrill === 'toolCalls' && (data.toolTokenTally || []).length > 0;
           const drillIsSkillSize = tokenDrill === 'skill' && (data.skillTokenTally || []).length > 0;
           const drillHead = drillIsToolSize
-            ? '工具结果 · 单次体积排行'
+            ? '工具结果 · 累计产出体积'
             : drillIsSkillSize
-              ? 'Skill 注入 · 单次加载体积排行'
+              ? 'Skill 注入 · 累计加载体积'
               : `${ringLabelOf(locale, tokenDrill)} · 细项占比`;
           return (
           <div className="lc-drill-panel">

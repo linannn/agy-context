@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CacheGuardSettings,
   InsightsPreset,
@@ -35,6 +35,8 @@ export function InsightsView(props: {
   autoExpandCacheGuard?: boolean;
   preset: InsightsPreset;
   onPresetChange: (p: InsightsPreset) => void;
+  page?: number;
+  onPageChange?: (page: number) => void;
   onRefresh: () => void;
   locale: Locale;
   onInspectSession: (convId: string) => void;
@@ -77,17 +79,24 @@ export function InsightsView(props: {
   const [search, setSearch] = useState('');
   const [coverage, setCoverage] = useState<'all' | 'active' | 'archived'>('all');
   const [sort, setSort] = useState<'recent' | 'tokens' | 'context'>('recent');
-  const [page, setPage] = useState(1);
+  const [localPage, setLocalPage] = useState(1);
+  const page = props.page ?? localPage;
+  const setPage = props.onPageChange ?? setLocalPage;
   const [sessionsOpen, setSessionsOpen] = useState(true);
 
   const rangeKey = data ? `${data.range.preset}:${data.range.from}:${data.range.to}` : '';
+  const prevRangeKeyRef = useRef(rangeKey);
   useEffect(() => {
-    if (!rangeKey) return;
+    if (!rangeKey || prevRangeKeyRef.current === rangeKey) {
+      prevRangeKeyRef.current = rangeKey;
+      return;
+    }
+    prevRangeKeyRef.current = rangeKey;
     setSelectedDay(null);
     setSelectedProject(null);
     setSelectedPick(null);
     setPage(1);
-  }, [rangeKey]);
+  }, [rangeKey, setPage]);
 
   const filteredSessions = useMemo(() => {
     if (!data) return [];

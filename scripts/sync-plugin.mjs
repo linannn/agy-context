@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +54,23 @@ for (const rel of required) {
 for (const doc of ['README.md', 'README.zh-CN.md', 'LICENSE']) {
   if (existsSync(resolve(root, doc))) {
     atomicCopyFile(resolve(root, doc), join(target, doc));
+  }
+}
+const screenshotsDir = resolve(root, 'assets', 'screenshots');
+if (existsSync(screenshotsDir)) {
+  const targetShotsDir = join(target, 'assets', 'screenshots');
+  mkdirSync(targetShotsDir, { recursive: true });
+  const copiedShots = new Set();
+  for (const file of readdirSync(screenshotsDir)) {
+    if (file.endsWith('.png')) {
+      copiedShots.add(file);
+      atomicCopyFile(join(screenshotsDir, file), join(targetShotsDir, file));
+    }
+  }
+  for (const existing of readdirSync(targetShotsDir)) {
+    if (existing.endsWith('.png') && !copiedShots.has(existing)) {
+      rmSync(join(targetShotsDir, existing), { force: true });
+    }
   }
 }
 

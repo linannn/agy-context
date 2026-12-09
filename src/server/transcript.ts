@@ -83,6 +83,20 @@ const SUBAGENT_CONV_ID_RE =
   /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
 const CACHE_MAX_ENTRIES = 64;
 const IDLE_GAP_MS = 120_000;
+const ERROR_STEP_STATUSES = new Set(['ERROR', 'FAILED']);
+const CANCELED_STEP_STATUSES = new Set(['CANCELED', 'CANCELLED', 'ABORTED']);
+
+function isErrorStatus(status: string): boolean {
+  return ERROR_STEP_STATUSES.has(status.toUpperCase());
+}
+
+function isCanceledStatus(status: string): boolean {
+  return CANCELED_STEP_STATUSES.has(status.toUpperCase());
+}
+
+function isNonSuccessStatus(status: string): boolean {
+  return isErrorStatus(status) || isCanceledStatus(status);
+}
 
 function safeNonNegInt(v: unknown): number {
   const n = Number(v);
@@ -314,7 +328,7 @@ export function buildContextSnapshot(
       const tArgs = matchedTool?.args || {};
 
       // Isolate skill loads into first-class 'skill' category (matching dsh-context!)
-      const stepFailed = status === 'ERROR' || Boolean(errorStr);
+      const stepFailed = isNonSuccessStatus(status) || Boolean(errorStr);
       if (!stepFailed && (tName === 'read_file' || tName === 'view_file')) {
         const fPath = String(tArgs.Path || tArgs.AbsolutePath || tArgs.TargetFile || tArgs.path || '');
         const skillMatch = fPath.match(SKILL_PATH_RE);
@@ -334,7 +348,7 @@ export function buildContextSnapshot(
       label = skillName ? `skill:${skillName}` : matchedTool ? matchedTool.label : 'Tool Result';
       preview = oneLine(stripToolOutputTimestampHeader(errorStr || contentStr), 240);
     } else if (type === 'CHECKPOINT') {
-      if (status !== 'ERROR' && !errorStr) {
+      if (!isNonSuccessStatus(status) && !errorStr) {
         pendingCalls = [];
         pendingIdx = 0;
         cat = 'checkpoint';
@@ -416,7 +430,7 @@ export function buildContextSnapshot(
       chars,
       mediaCount,
       hasThinking: thinkingStr.length > 0,
-      hasError: isCacheGuardNotice ? false : status === 'ERROR' || type === 'ERROR_MESSAGE' || Boolean(errorStr),
+      hasError: isCacheGuardNotice ? false : isErrorStatus(status) || type === 'ERROR_MESSAGE' || Boolean(errorStr),
       ...(isCacheGuardNotice ? { excludeFromPrompt: true } : {}),
       cat,
       label,
@@ -440,7 +454,7 @@ export function buildContextSnapshot(
   // Pass 2: Partition into compaction epochs and mark `gone` seq + `inActiveWindow`
   const cpIndices: number[] = [];
   for (let i = 0; i < steps.length; i++) {
-    if (steps[i].type === 'CHECKPOINT' && !steps[i].hasError) cpIndices.push(i);
+    if (steps[i].type === 'CHECKPOINT' && !steps[i].hasError && !isCanceledStatus(steps[i].status)) cpIndices.push(i);
   }
   const lastCpIdx = cpIndices.length > 0 ? cpIndices[cpIndices.length - 1] : -1;
   const activeStartIdx = lastCpIdx >= 0 ? lastCpIdx : 0;
@@ -851,7 +865,7 @@ export function buildContextSnapshot(
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
 
-    if (s.type === 'CHECKPOINT' && !s.hasError) {
+    if (s.type === 'CHECKPOINT' && !s.hasError && !isCanceledStatus(s.status)) {
       const cp = checkpoints.find((c) => c.stepIndex === s.stepIndex);
       const observedSaved = cp && cp.savedTokens > 0 ? cp.savedTokens : 0;
       const estSaved = observedSaved === 0 && cp?.estimatedSavedTokens && cp.estimatedSavedTokens > 0 ? cp.estimatedSavedTokens : 0;
@@ -1197,11 +1211,13 @@ export function buildContextSnapshot(
     let opener: StepBrief['opener'];
     for (let j = i - 1; j >= 0; j--) {
       if (steps[j].type === 'USER_INPUT' && steps[j].turn === s.turn) {
-        opener = {
-          seq: steps[j].stepIndex,
-          text: steps[j].preview || steps[j].label,
-          tokens: stepDisplayTokens(steps[j]),
-        };
+        if (steps[j].gone === undefined || steps[j].gone! > s.stepIndex) {
+          opener = {
+            seq: steps[j].stepIndex,
+            text: steps[j].preview || steps[j].label,
+            tokens: stepDisplayTokens(steps[j]),
+          };
+        }
         break;
       }
       if (steps[j].turn < s.turn) break;
@@ -1212,6 +1228,7 @@ export function buildContextSnapshot(
       const st = steps[j];
       if (st.type === 'USER_INPUT' && opener && st.stepIndex === opener.seq) continue;
       if (st.cat === 'checkpoint' || st.excludeFromPrompt) continue;
+      if (st.gone !== undefined && st.gone <= s.stepIndex) continue;
       inputs.push({
         seq: st.stepIndex,
         cat: st.cat,
@@ -1363,7 +1380,7 @@ export function buildContextSnapshot(
     }
 
     if (tc) {
-      // File ops
+      // File ops (treat canceled tool calls as non-success so unapplied edits do not count as writes)
       const fOps = extractFileOps({
         seq: s.stepIndex,
         turn: ts.turn,
@@ -1372,7 +1389,7 @@ export function buildContextSnapshot(
         toolName: tName,
         args: tc.args,
         output: s.rawContent || s.rawError,
-        err: s.hasError,
+        err: s.hasError || isCanceledStatus(s.status),
         tokens: stepTok,
         inActiveWindow: s.inActiveWindow,
         uriCache: fileUriCache,
@@ -1421,6 +1438,7 @@ export function buildContextSnapshot(
               : '';
         const clippedPrompt =
           rawPromptStr.length > 4000 ? `${rawPromptStr.slice(0, 4000)}\n…` : rawPromptStr;
+        const subFailed = s.hasError || isCanceledStatus(s.status);
         subagents.push({
           stepIndex: s.stepIndex,
           role,
@@ -1432,7 +1450,7 @@ export function buildContextSnapshot(
           status: s.hasError ? 'ERROR' : s.status,
           time: s.time,
         });
-        if (!s.hasError) {
+        if (!subFailed) {
           events.push({
             id: `ev-agent-${s.stepIndex}`,
             seq: s.stepIndex,
@@ -1725,7 +1743,7 @@ export function buildContextSnapshot(
       project,
       workspaceRoot: primaryWorkspaceRoot,
       hasFleet: subagents.length > 0,
-      subagentCount: subagents.filter((sub) => sub.status !== 'ERROR' || Boolean(sub.conversationId)).length,
+      subagentCount: subagents.filter((sub) => !isNonSuccessStatus(sub.status) || Boolean(sub.conversationId)).length,
     },
     counts,
     current: activeCurrentBreakdown,

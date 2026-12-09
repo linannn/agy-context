@@ -662,8 +662,38 @@ function weekStartOf(dayStr: string): string {
   return toLocalDateKey(d.getTime());
 }
 
-function loadDiskCacheOnce(): void {
-  if (backfillState.loadedDisk) return;
+const pendingLegacyMigration = new Map<string, IndexedSessionSummary>();
+let diskSaveDeferredForLegacy = false;
+
+function reconcilePendingLegacyMigration(
+  appDataDirs: readonly string[],
+  allDiskIds?: ReadonlySet<string>,
+  nowMs = Date.now(),
+): boolean {
+  if (pendingLegacyMigration.size === 0 || !areBrainsReadable(appDataDirs)) return false;
+  let changed = false;
+  for (const [id, clean] of pendingLegacyMigration.entries()) {
+    if (indexMap.has(id)) continue;
+    if (allDiskIds?.has(id) || appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) continue;
+    clean.deletedAt = nowMs;
+    clean.lastUser = '';
+    clean.firstSnippet = '';
+    setIndexMapEntry(id, clean);
+    changed = true;
+  }
+  pendingLegacyMigration.clear();
+  const wasDeferred = diskSaveDeferredForLegacy;
+  diskSaveDeferredForLegacy = false;
+  return changed || wasDeferred;
+}
+
+function loadDiskCacheOnce(appDataDirs?: readonly string[]): void {
+  if (backfillState.loadedDisk) {
+    if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
+      saveDiskCache();
+    }
+    return;
+  }
   backfillState.loadedDisk = true;
   const p = cacheFilePath(12);
   try {
@@ -678,7 +708,8 @@ function loadDiskCacheOnce(): void {
       }
       return;
     }
-    // Preserve deleted-session ledger when upgrading from v11..v7 -> v12; live sessions rebuild via backfill
+    // Preserve deleted-session ledger when upgrading from v11..v7 -> v12 (including sessions deleted
+    // between restarts before the old version marked deletedAt); live sessions rebuild via backfill
     // so checkpoint billing and timed-output speed metrics are recomputed consistently.
     for (const legacyVer of [11, 10, 9, 8, 7] as const) {
       const legacyPath = cacheFilePath(legacyVer);
@@ -690,10 +721,16 @@ function loadDiskCacheOnce(): void {
         for (const [id, entry] of Object.entries(legacy.sessions)) {
           if (isUnsafeObjectKey(id)) continue;
           const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, legacyVer <= 10, true);
-          if (clean && clean.deletedAt && clean.deletedAt > 0) {
+          if (!clean) continue;
+          if (clean.deletedAt && clean.deletedAt > 0) {
             indexMap.set(id, clean);
             migrated++;
+          } else {
+            pendingLegacyMigration.set(id, clean);
           }
+        }
+        if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
+          migrated++;
         }
         if (migrated > 0) saveDiskCache();
         return;
@@ -811,7 +848,7 @@ export function summarizeSessionSubagentUsage(
   rootSnap: IndexableSessionSnapshot,
 ): SubagentUsageSummary | undefined {
   if (!rootId || !ID_RE.test(rootId) || isUnsafeObjectKey(rootId)) return undefined;
-  loadDiskCacheOnce();
+  loadDiskCacheOnce(appDataDirs);
 
   const convMetaMap = getAllCachedConvMeta();
   const locatedCache = new Map<string, { appData: string; sig: string } | null>();
@@ -1041,9 +1078,9 @@ export function summarizeSessionSubagentUsage(
  * Look up a session's parent conversation ID from the persisted Insights ledger
  * (used as offline fallback when ConversationService metadata lacks parentConversationId).
  */
-export function resolveParentIdFromLedger(convId: string): string {
+export function resolveParentIdFromLedger(convId: string, appDataDirs?: readonly string[]): string {
   if (!convId || !ID_RE.test(convId) || isUnsafeObjectKey(convId)) return '';
-  loadDiskCacheOnce();
+  loadDiskCacheOnce(appDataDirs);
   const self = indexMap.get(convId);
   const direct = sanitizeParentId(self?.parentId, convId);
   if (direct) return direct;
@@ -1068,6 +1105,11 @@ function isKnownFailedIndex(id: string, mtime: number, size: number): boolean {
 }
 
 function flushDiskCache(targetPath?: string): void {
+  if (pendingLegacyMigration.size > 0) {
+    // Do not write a partial v12 file before unreconciled legacy entries are checked against readable brain dirs
+    diskSaveDeferredForLegacy = true;
+    return;
+  }
   const p = targetPath || cacheFilePath();
   if (diskWriteInFlight) {
     diskWritePendingPath = p;
@@ -1125,6 +1167,10 @@ export async function flushInsightsDiskCacheForTests(): Promise<void> {
 }
 
 function saveDiskCache(delayMs = 50): void {
+  if (pendingLegacyMigration.size > 0) {
+    diskSaveDeferredForLegacy = true;
+    return;
+  }
   // Capture target cache path synchronously so tests restoring env vars cannot redirect a delayed write onto host cache
   pendingSavePath = cacheFilePath();
   const nextDue = Date.now() + delayMs;
@@ -1159,6 +1205,8 @@ export function resetInsightsStateForTests(): void {
   pendingSavePath = null;
   diskWritePendingPath = null;
   indexMap.clear();
+  pendingLegacyMigration.clear();
+  diskSaveDeferredForLegacy = false;
   failedIndexMap.clear();
   subagentHintCache.clear();
   subagentUsageCache.clear();
@@ -1751,9 +1799,10 @@ export function syncSessionIntoInsights(
   snap: IndexableSessionSnapshot,
   mtime: number,
   size: number,
+  appDataDirs?: readonly string[],
 ): void {
   if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
-  loadDiskCacheOnce();
+  loadDiskCacheOnce(appDataDirs);
   const existing = indexMap.get(id);
   if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
     const meta = peekCachedConvMeta(id);
@@ -1831,7 +1880,7 @@ function reconcileDeletedSessions(
   nowMs = Date.now(),
 ): boolean {
   if (!areBrainsReadable(appDataDirs)) return false;
-  let changed = false;
+  let changed = reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs);
   for (const [id, s] of indexMap.entries()) {
     if (!allDiskIds.has(id)) {
       // Double-check live transcript on disk in case recentDirCache is momentarily stale
@@ -1867,7 +1916,7 @@ export function triggerInsightsBackfill(
   force = false,
   skipIds?: ReadonlySet<string>,
 ): void {
-  loadDiskCacheOnce();
+  loadDiskCacheOnce(appDataDirs);
   if (force) {
     if (!skipIds?.size) {
       failedIndexMap.clear();
@@ -2005,7 +2054,7 @@ export function buildInsightsSnapshot(
   } = {},
 ): InsightsSnapshot {
   const now = new Date();
-  loadDiskCacheOnce();
+  loadDiskCacheOnce(appDataDirs);
   const force = opts.forceRefresh === true;
   if (force) {
     invalidateConversationDirCache();

@@ -15,9 +15,11 @@ import {
   getAllCachedConvMeta,
   getCachedConvMeta,
   ID_RE,
+  isKnownTopLevelConversation,
   listChildConversationsDetailed,
   peekCachedConvMeta,
 } from './conversationService.ts';
+import { resolveParentIdFromLedger } from './insights.ts';
 import {
   analyzeConversation,
   loadStepDetail,
@@ -26,6 +28,7 @@ import {
   resolveTranscriptPath,
   shortModelName,
 } from './transcript.ts';
+import { peekConversationSubagentInfo } from './transcriptIO.ts';
 
 interface SwarmMemberRaw {
   conversation_id?: string;
@@ -475,13 +478,16 @@ function computeFleetFingerprint(
   convId: string,
   agentIds: readonly string[],
   swarmDir?: string,
+  nowMs = Date.now(),
 ): string {
   const parts: string[] = [convId];
   for (const id of agentIds) {
     const resolved = resolveTranscriptAcrossDirs(appDataDirs, id);
     const meta = peekCachedConvMeta(id);
+    const tailFresh =
+      resolved && resolved.stat.mtime > 0 && nowMs - resolved.stat.mtime <= IN_FLIGHT_TAIL_MAX_AGE_MS ? 1 : 0;
     parts.push(
-      `${id}:${resolved ? `${resolved.stat.mtime}:${resolved.stat.size}` : '0'}:${meta?.runState || ''}:${meta?.title || ''}:${meta?.parentConversationId || ''}:${meta?.rootConversationId || ''}`,
+      `${id}:${resolved ? `${resolved.stat.mtime}:${resolved.stat.size}:${tailFresh}` : '0'}:${meta?.runState || ''}:${meta?.title || ''}:${meta?.parentConversationId || ''}:${meta?.rootConversationId || ''}`,
     );
   }
   if (swarmDir) {
@@ -522,9 +528,10 @@ export async function buildFleetSnapshot(
       : null;
 
   // Fast cache check before any brain/ directory scan: O(1) coordinator/memory checks + fingerprint
+  const checkNowMs = Date.now();
   if (!opts.force && existing) {
     const ttl = existing.snapshot.stats.running > 0 ? FLEET_CACHE_RUNNING_TTL_MS : FLEET_CACHE_IDLE_TTL_MS;
-    if (Date.now() - existing.builtAt < ttl) {
+    if (checkNowMs - existing.builtAt < ttl) {
       const memBucket = swarmScanCache.get(dirKey);
       const memRef =
         memBucket?.byConv.get(convId) ||
@@ -536,7 +543,7 @@ export async function buildFleetSnapshot(
         ? !coordSwarm || existing.swarmDir === coordSwarm.swarmDir
         : !quickSwarmDir;
       if (swarmAligned) {
-        const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir);
+        const fp = computeFleetFingerprint(appDataDirs, convId, existing.agentIds, existing.swarmDir, checkNowMs);
         if (fp === existing.fingerprint) {
           return existing.snapshot;
         }
@@ -553,7 +560,41 @@ export async function buildFleetSnapshot(
     selfMeta = await ensureConversationMeta(convId, 800, opts.force === true);
   }
 
-  let rootId = swarm?.coordinatorId || selfMeta?.rootConversationId || selfMeta?.parentConversationId || convId;
+  const discoveredParents = new Map<string, string>();
+  const validMetaRoot =
+    selfMeta?.rootConversationId && ID_RE.test(selfMeta.rootConversationId) ? selfMeta.rootConversationId : '';
+  let rootId = swarm?.coordinatorId || validMetaRoot || convId;
+  if (!swarm && rootId === convId && (Boolean(selfMeta?.parentConversationId) || !isKnownTopLevelConversation(convId))) {
+    // RPC metadata unavailable or partial: walk parent links via metadata, local transcript headers & ledger
+    let cur = convId;
+    const seen = new Set<string>([cur]);
+    for (let depth = 0; depth < 8; depth++) {
+      const curMeta = cur === convId ? selfMeta : peekCachedConvMeta(cur);
+      if (curMeta?.rootConversationId && ID_RE.test(curMeta.rootConversationId)) {
+        if (
+          curMeta.parentConversationId &&
+          ID_RE.test(curMeta.parentConversationId) &&
+          curMeta.parentConversationId !== cur &&
+          !seen.has(curMeta.parentConversationId)
+        ) {
+          discoveredParents.set(cur, curMeta.parentConversationId);
+        }
+        rootId = curMeta.rootConversationId;
+        break;
+      }
+      let parentId = curMeta?.parentConversationId || '';
+      if (!parentId && !isKnownTopLevelConversation(cur)) {
+        const curAppData = locateAppData(appDataDirs, cur);
+        if (curAppData) parentId = peekConversationSubagentInfo(curAppData, cur).parentId;
+        if (!parentId) parentId = resolveParentIdFromLedger(cur, appDataDirs);
+      }
+      if (!parentId || !ID_RE.test(parentId) || seen.has(parentId)) break;
+      discoveredParents.set(cur, parentId);
+      seen.add(parentId);
+      cur = parentId;
+      rootId = parentId;
+    }
+  }
   if (!swarm && rootId !== convId) {
     swarm = await findSwarmForConversationAsync(appDataDirs, rootId, opts.force === true);
     if (swarm?.coordinatorId) rootId = swarm.coordinatorId;
@@ -561,6 +602,11 @@ export async function buildFleetSnapshot(
 
   const agentIds = new Set<string>([rootId, convId]);
   const parentMap = new Map<string, string | null>([[rootId, null]]);
+  for (const [childId, parentId] of discoveredParents.entries()) {
+    agentIds.add(childId);
+    agentIds.add(parentId);
+    if (childId !== rootId) parentMap.set(childId, parentId);
+  }
   const roleMap = new Map<string, string>();
   const nameMap = new Map<string, string>();
   const killedSet = new Set<string>();
@@ -677,6 +723,7 @@ export async function buildFleetSnapshot(
   const agents: FleetAgent[] = [];
   const events: FleetEvent[] = [];
   const tasks: FleetTask[] = [];
+  const buildNowMs = Date.now();
 
   orderedIds.forEach((id, idx) => {
     const snap = visitedSnaps.get(id) || null;
@@ -711,7 +758,7 @@ export async function buildFleetSnapshot(
     const occupancyPct = contextWindow > 0 ? Math.min(100, (promptTokens / contextWindow) * 100) : 0;
 
     const transcriptMtime = appData ? resolveTranscriptPath(appData, id)?.stat.mtime || 0 : 0;
-    const tailIsFresh = transcriptMtime > 0 && Date.now() - transcriptMtime <= IN_FLIGHT_TAIL_MAX_AGE_MS;
+    const tailIsFresh = transcriptMtime > 0 && buildNowMs - transcriptMtime <= IN_FLIGHT_TAIL_MAX_AGE_MS;
 
     agents.push({
       id,
@@ -787,7 +834,9 @@ export async function buildFleetSnapshot(
       const taskStatus: FleetTask['status'] =
         target?.status === 'running'
           ? 'in_progress'
-          : target?.status === 'failed' || target?.status === 'killed' || sub.status === 'ERROR'
+          : target?.status === 'failed' ||
+              target?.status === 'killed' ||
+              TERMINAL_STEP_STATUSES.has((sub.status || '').toUpperCase())
             ? 'failed'
             : target?.status === 'done'
               ? 'done'
@@ -1009,7 +1058,7 @@ export async function buildFleetSnapshot(
           ? 'subagents'
           : 'none';
 
-  const fingerprint = computeFleetFingerprint(appDataDirs, convId, orderedIds, swarm?.swarmDir);
+  const fingerprint = computeFleetFingerprint(appDataDirs, convId, orderedIds, swarm?.swarmDir, buildNowMs);
   const snapshot: FleetSnapshot = {
     rootId,
     currentId: convId,
@@ -1029,7 +1078,7 @@ export async function buildFleetSnapshot(
   if (!childRpcFailed) {
     fleetSnapCache.set(cacheKey, {
       fingerprint,
-      builtAt: Date.now(),
+      builtAt: buildNowMs,
       agentIds: orderedIds,
       swarmDir: swarm?.swarmDir,
       snapshot,

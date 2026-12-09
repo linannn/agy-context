@@ -423,11 +423,15 @@ export function extractCommandRecords(input: {
       /running (?:in the background|as a background task)/i.test(metaHeader);
     const bypassSandbox = args.BypassSandbox === true;
     const exitCode = extractRunCommandExitCode(output, error);
-    const isErr = status === 'ERROR' || Boolean(error) || (exitCode !== undefined && exitCode !== 0);
+    const upperStatus = status.toUpperCase();
+    const isCanceled = upperStatus === 'CANCELED' || upperStatus === 'CANCELLED' || upperStatus === 'ABORTED';
+    const isErr =
+      upperStatus === 'ERROR' || upperStatus === 'FAILED' || isCanceled || Boolean(error) || (exitCode !== undefined && exitCode !== 0);
     const killed =
-      (isErr || status !== 'DONE') &&
-      (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${metaHeader}\n${error}`) ||
-        /\bterminated\b/i.test(error));
+      isCanceled ||
+      ((isErr || status !== 'DONE') &&
+        (/\bkilled by signal\b|\bterminated by signal\b|\bsigkill\b|\bsigterm\b/i.test(`${metaHeader}\n${error}`) ||
+          /\bterminated\b/i.test(error)));
     // Tradeoff: status reflects only the tool-call receipt itself. Host exit codes for background tasks
     // arrive later in unstructured SYSTEM_MESSAGE notifications; we intentionally avoid cross-step regex
     // backfilling here to stay decoupled from host notification wording.
@@ -472,7 +476,9 @@ export function extractCommandRecords(input: {
     const validCount = Math.max(1, list.filter((it) => typeof it?.command === 'string' && it.command.trim()).length);
     const perTok = Math.round(tokens / validCount);
     const perDur = Math.round(durationMs / validCount);
-    const outerErr = status === 'ERROR' || Boolean(error);
+    const upperStatus = status.toUpperCase();
+    const isCanceled = upperStatus === 'CANCELED' || upperStatus === 'CANCELLED' || upperStatus === 'ABORTED';
+    const outerErr = upperStatus === 'ERROR' || upperStatus === 'FAILED' || isCanceled || Boolean(error);
     const expectedNames = list
       .map((item, idx) => {
         const cmd = typeof item?.command === 'string' ? item.command.trim() : '';
@@ -523,10 +529,10 @@ export function extractCommandRecords(input: {
         cmdDur = matched.durationMs !== undefined ? matched.durationMs : perDur;
         cmdHasStderr = matched.hasStderr;
       } else if (outerErr) {
-        cmdStatus = 'failed';
+        cmdStatus = isCanceled ? 'killed' : 'failed';
         cmdExitCode = undefined;
         cmdDur = perDur;
-        cmdHasStderr = true;
+        cmdHasStderr = !isCanceled || Boolean(error);
       } else if (parsedBatch.allPassedSummary) {
         cmdStatus = 'completed';
         cmdExitCode = 0;
