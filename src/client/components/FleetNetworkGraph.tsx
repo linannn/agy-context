@@ -2,10 +2,11 @@ import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useRef } from 'react';
 import type { FleetAgent } from '../../shared/types.ts';
 import { CATS, pressureColorOf } from '../../shared/categories.ts';
-import { fmtCompact, fmtDuration, fmtNum, fmtPct, fmtRelativeTime, fmtTime, initialsOf } from '../../shared/format.ts';
+import { fmtCompact, fmtDuration, fmtPct, fmtRelativeTime, fmtTime, initialsOf } from '../../shared/format.ts';
 import { currentHostConversationId, openHostConversation } from '../api.ts';
 import { makeT, type Locale } from '../i18n.ts';
 import { Card, IconNetwork } from './Primitives.tsx';
+import { type TipSpec, useTip } from './Tooltip.tsx';
 
 export interface FoldedGroupInfo {
   parentId: string;
@@ -213,6 +214,7 @@ export function FleetNetworkGraph(props: {
   } = props;
 
   const t = useMemo(() => makeT(locale), [locale]);
+  const tip = useTip();
   const tree = useMemo(
     () => layoutAgentTree(visibleAgents, foldedGroup),
     [visibleAgents, foldedGroup],
@@ -465,18 +467,41 @@ export function FleetNetworkGraph(props: {
               const promptSum = inp + cac;
               const hitPct = promptSum > 0 ? (cac / promptSum) * 100 : 0;
               const safe = Math.max(1, billed);
-              const ioTip =
+              const ioTipSpec: TipSpec | null =
                 billed > 0
-                  ? `累计消耗 ${fmtNum(billed)} tok（新输入 ${fmtNum(inp)} + Cache ${fmtNum(cac)} + 输出 ${fmtNum(out)} · 缓存命中 ${fmtPct(hitPct)}）`
-                  : undefined;
+                  ? {
+                      head: `${activeAgent.name} · ${fmtCompact(billed)}`,
+                      rows: [
+                        {
+                          label: '新输入',
+                          value: fmtCompact(inp),
+                          sub: fmtPct((inp / safe) * 100),
+                          color: 'var(--color-blue-500)',
+                        },
+                        {
+                          label: 'Cache 读取',
+                          value: fmtCompact(cac),
+                          sub: fmtPct((cac / safe) * 100),
+                          color: 'var(--color-green-500)',
+                        },
+                        {
+                          label: '生成输出',
+                          value: fmtCompact(out),
+                          sub: fmtPct((out / safe) * 100),
+                          color: 'var(--color-amber-500)',
+                        },
+                      ],
+                      foot: `缓存命中率 ${fmtPct(hitPct)}`,
+                    }
+                  : null;
               const parts = [
-                { key: 'input', label: '新输入（未命中 Cache）', value: inp, color: 'var(--color-blue-500)' },
-                { key: 'cache', label: 'Cache 命中读取', value: cac, color: 'var(--color-green-500)' },
-                { key: 'output', label: '模型生成输出', value: out, color: 'var(--color-amber-500)' },
+                { key: 'input', value: inp, color: 'var(--color-blue-500)' },
+                { key: 'cache', value: cac, color: 'var(--color-green-500)' },
+                { key: 'output', value: out, color: 'var(--color-amber-500)' },
               ];
               return (
-                <>
-                  <div className="lc-agent-actions-sub" title={ioTip}>
+                <div className="lc-agent-actions-stats" {...tip<HTMLDivElement>(ioTipSpec)}>
+                  <div className="lc-agent-actions-sub">
                     {activeAgent.shortModel || '未知模型'} · 累计消耗 {fmtCompact(billed)} ·{' '}
                     {activeAgent.steps} 步
                     {activeAgent.activeMs > 0 ? ` · ${fmtDuration(activeAgent.activeMs)}` : ''}
@@ -489,7 +514,6 @@ export function FleetNetworkGraph(props: {
                       className="lc-agent-io-bar"
                       role="img"
                       aria-label="新输入、Cache 与输出 Token 占比条"
-                      title={ioTip}
                     >
                       {parts
                         .filter((p) => p.value > 0)
@@ -500,12 +524,11 @@ export function FleetNetworkGraph(props: {
                               width: `${Math.max(1, (p.value / safe) * 100).toFixed(2)}%`,
                               background: p.color,
                             }}
-                            title={`${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / safe) * 100)}) · 缓存命中 ${fmtPct(hitPct)}`}
                           />
                         ))}
                     </div>
                   ) : null}
-                </>
+                </div>
               );
             })()}
           </div>

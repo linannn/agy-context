@@ -10,9 +10,10 @@ import {
   distributeInteger,
   pressureColorOf,
 } from '../../shared/categories.ts';
-import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
+import { fmtCompact, fmtDuration, fmtPct } from '../../shared/format.ts';
 import { OverviewResourcesCard, SCOPE_LABEL } from './OverviewResourcesCard.tsx';
 import { Donut, SliceList } from './Primitives.tsx';
+import { type TipSpec, useTip } from './Tooltip.tsx';
 
 export { SCOPE_LABEL };
 
@@ -94,7 +95,6 @@ export function OverviewTab(props: {
   onJumpCategory: (cat: OverviewBucketKey, scope?: 'active' | 'all') => void;
   onJumpRule: (rulePath: string) => void;
   onOpenFleet: () => void;
-  onInspectSession?: (convId: string) => void;
   onOpenCacheGuard: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -108,16 +108,17 @@ export function OverviewTab(props: {
     onJumpCategory,
     onJumpRule,
     onOpenFleet,
-    onInspectSession,
     onOpenCacheGuard,
     onToast,
   } = props;
+  const tip = useTip();
   const [hoverCat, setHoverCat] = useState<OverviewBucketKey | null>(null);
   const [hoverCumCat, setHoverCumCat] = useState<OverviewBucketKey | null>(null);
   const [breakdownScope, setBreakdownScope] = useState<'active' | 'cumulative'>('active');
   const [hoverFree, setHoverFree] = useState(false);
   const [hoverBase, setHoverBase] = useState<'line' | 'stat' | null>(null);
   const [hoverIo, setHoverIo] = useState<string | null>(null);
+  const [hoverSubSplit, setHoverSubSplit] = useState<'main' | 'sub' | null>(null);
   const [subUsageOpen, setSubUsageOpen] = useState(false);
   const [gridOpenConvId, setGridOpenConvId] = useState<string | null>(null);
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
@@ -131,6 +132,7 @@ export function OverviewTab(props: {
     setHoverFree(false);
     setHoverBase(null);
     setHoverIo(null);
+    setHoverSubSplit(null);
     setSubUsageOpen(false);
   }, [snap.conversationId]);
 
@@ -382,17 +384,37 @@ export function OverviewTab(props: {
       filledCells,
       nonZero.map((p) => p.value),
     );
-    const cells: Array<{ key: OverviewBucketKey | 'free'; color: string; tip: string }> = [];
+    const cells: Array<{ key: OverviewBucketKey | 'free'; color: string; tipSpec: TipSpec }> = [];
     for (let i = 0; i < nonZero.length; i++) {
       const p = nonZero[i];
-      const tip = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`;
+      const tipSpec: TipSpec = {
+        head: BUCKET_LABEL[p.key],
+        rows: [
+          {
+            label: '当前占用',
+            value: fmtCompact(p.value),
+            sub: fmtPct((p.value / effectiveBudget) * 100),
+            color: p.color,
+          },
+        ],
+        foot: '点击跳检视筛选该分类',
+      };
       for (let k = 0; k < counts[i]; k++) {
-        cells.push({ key: p.key, color: p.color, tip });
+        cells.push({ key: p.key, color: p.color, tipSpec });
       }
     }
-    const freeTip = `距自动压缩余量: ${fmtCompact(remainToCompact)} (${fmtNum(remainToCompact)} tok · ${fmtPct((remainToCompact / effectiveBudget) * 100)})`;
+    const freeTipSpec: TipSpec = {
+      head: '距自动压缩余量',
+      rows: [
+        {
+          label: '剩余空间',
+          value: fmtCompact(remainToCompact),
+          sub: fmtPct((remainToCompact / effectiveBudget) * 100),
+        },
+      ],
+    };
     while (cells.length < TOTAL_CELLS) {
-      cells.push({ key: 'free', color: '', tip: freeTip });
+      cells.push({ key: 'free', color: '', tipSpec: freeTipSpec });
     }
     return cells;
   }, [parts, used, effectiveBudget, remainToCompact]);
@@ -422,10 +444,17 @@ export function OverviewTab(props: {
   }, [barSegments, baseTokens]);
   const baseThresholdPct = (baseTokens / effectiveBudget) * 100;
   const isHoverBase = hoverBase !== null;
-  const baseTip =
+  const baseTipSpec: TipSpec | null =
     baseTokens > 0
-      ? `新会话起步约 ${fmtNum(baseTokens)} tokens（系统底座 + Rules，占压缩线 ${fmtPct(baseThresholdPct)}）；现在换新会话预计可省约 ${fmtNum(reclaimableTokens)} tokens（不含交接稿）`
-      : '';
+      ? {
+          head: `新会话起步 ~${fmtCompact(baseTokens)}`,
+          note: `由系统底座与 Rules 构成，占压缩线 ${fmtPct(baseThresholdPct)}`,
+          foot:
+            reclaimableTokens > 0
+              ? `现在换新会话预计可省 ~${fmtCompact(reclaimableTokens)}（不含交接稿）`
+              : '当前基本只占固定底座',
+        }
+      : null;
 
   const cumHitRate = s.sessionCacheHitRate ?? 0;
   const cumHit = (cumHitRate * 100).toFixed(1);
@@ -434,10 +463,13 @@ export function OverviewTab(props: {
     cumHitRate >= 0.6 ? 'var(--ci-success)' : cumHitRate >= 0.3 ? 'var(--ci-fg)' : 'var(--ci-warning)';
   const heroAccent = pressureColorOf(rawPct);
   const coldNote = s.switchColdPrefillTokens > 0 ? ` · 冷启动 ~${fmtCompact(s.switchColdPrefillTokens)}` : '';
-  const thresholdHint =
-    compactSource === 'observed'
-      ? `基于本机同模型 ${compactSamples} 次自动压缩实测中位数（${fmtNum(effectiveBudget)} tokens）`
-      : `基于当前模型默认自动压缩阈值估算（约 ${fmtNum(effectiveBudget)} tokens）`;
+  const thresholdTipSpec: TipSpec = {
+    head: `压缩参考阈值 ~${fmtCompact(effectiveBudget)}`,
+    note:
+      compactSource === 'observed'
+        ? `基于本机同模型 ${compactSamples} 次自动压缩实测中位数`
+        : '基于当前模型默认自动压缩阈值估算',
+  };
 
   const billedTotal = Math.max(1, s.totalBilledTokens || 0);
   const billedIoParts = [
@@ -486,7 +518,10 @@ export function OverviewTab(props: {
               {isEstimated ? (
                 <span
                   className="ci-tag-est"
-                  title="刚完成 /compact，尚未有下一次模型请求；当前按「上轮系统底座 + 压缩摘要」预估，下条消息后自动校准为实测值"
+                  {...tip({
+                    head: '压缩后预估',
+                    note: '刚完成 /compact，尚未有下一次模型请求；当前按上轮系统底座 + 压缩摘要预估，下条消息后自动校准。',
+                  })}
                 >
                   压缩后预估
                 </span>
@@ -494,22 +529,20 @@ export function OverviewTab(props: {
               {s.hasPendingTail && s.pendingTailEstTokens > 0 ? (
                 <span
                   className="ci-tag-pending"
-                  title={`本地已有未送入模型的尾部步骤约 ${fmtNum(s.pendingTailEstTokens)} tokens，将在下次模型请求时计入上下文`}
+                  {...tip({
+                    head: `待发送步骤 ~${fmtCompact(s.pendingTailEstTokens)}`,
+                    note: '本地已有未送入模型的尾部步骤，将在下次模型请求时计入上下文。',
+                  })}
                 >
                   待发 ~{fmtCompact(s.pendingTailEstTokens)}
                 </span>
               ) : null}
             </div>
-            <div
-              className="ci-usage-main"
-              title={
-                isEstimated
-                  ? `压缩后预估约 ${fmtNum(used)} / ~${fmtNum(effectiveBudget)} tokens（下次请求后校准为实测值）`
-                  : `${fmtNum(used)} / ~${fmtNum(effectiveBudget)} tokens`
-              }
-            >
+            <div className="ci-usage-main">
               {isEstimated ? `~${fmtCompact(used)}` : fmtCompact(used)}{' '}
-              <span className="ci-usage-cap" title={thresholdHint}>/ ~{fmtCompact(effectiveBudget)}</span>
+              <span className="ci-usage-cap ci-tip-dotted" {...tip(thresholdTipSpec)}>
+                / ~{fmtCompact(effectiveBudget)}
+              </span>
             </div>
           </div>
           <div className="ci-progress-right">
@@ -537,7 +570,19 @@ export function OverviewTab(props: {
                 hoverFree ||
                 (isHoverBase && !isBaseSeg);
               const active = hoverCat === p.key || (isHoverBase && isBaseSeg);
-              const segLabel = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)} (${fmtNum(p.value)} tok · 占压缩阈值 ${fmtPct((p.value / effectiveBudget) * 100)})`;
+              const segPct = (p.value / effectiveBudget) * 100;
+              const segLabel = `${BUCKET_LABEL[p.key]}: ${fmtCompact(p.value)}（占压缩阈值 ${fmtPct(segPct)}）`;
+              const segTip: TipSpec = {
+                head: BUCKET_LABEL[p.key],
+                rows: [
+                  { label: '当前占用', value: fmtCompact(p.value), sub: fmtPct(segPct), color: p.color },
+                  {
+                    label: '占已用比例',
+                    value: fmtPct(usedBreakdownTotal > 0 ? (p.value / usedBreakdownTotal) * 100 : 0),
+                  },
+                ],
+                foot: '点击跳检视筛选该分类',
+              };
               return (
                 <button
                   key={p.key}
@@ -545,12 +590,13 @@ export function OverviewTab(props: {
                   className={`ci-bar-seg ${dimmed ? 'dim' : ''} ${active ? 'on' : ''}`}
                   style={{ width: `${p.widthPct.toFixed(3)}%`, background: p.color }}
                   aria-label={segLabel}
-                  title={segLabel}
-                  onMouseEnter={() => {
-                    setHoverFree(false);
-                    setHoverBase(null);
-                    setHoverCat(p.key);
-                  }}
+                  {...tip<HTMLButtonElement>(segTip, {
+                    onMouseEnter: () => {
+                      setHoverFree(false);
+                      setHoverBase(null);
+                      setHoverCat(p.key);
+                    },
+                  })}
                   onClick={() => onJumpCategory(p.key)}
                 />
               );
@@ -558,12 +604,25 @@ export function OverviewTab(props: {
             {remainToCompact > 0 ? (
               <span
                 className={`ci-bar-free ${hoverFree ? 'on' : ''}`}
-                title={`距自动压缩余量: ${fmtCompact(remainToCompact)} (${fmtNum(remainToCompact)} tok · ${fmtPct((remainToCompact / effectiveBudget) * 100)})`}
-                onMouseEnter={() => {
-                  setHoverCat(null);
-                  setHoverBase(null);
-                  setHoverFree(true);
-                }}
+                {...tip<HTMLSpanElement>(
+                  {
+                    head: '距自动压缩余量',
+                    rows: [
+                      {
+                        label: '剩余空间',
+                        value: fmtCompact(remainToCompact),
+                        sub: fmtPct((remainToCompact / effectiveBudget) * 100),
+                      },
+                    ],
+                  },
+                  {
+                    onMouseEnter: () => {
+                      setHoverCat(null);
+                      setHoverBase(null);
+                      setHoverFree(true);
+                    },
+                  },
+                )}
               />
             ) : null}
           </div>
@@ -573,20 +632,21 @@ export function OverviewTab(props: {
               className={`ci-base-marker ${isHoverBase ? 'on' : ''}`}
               style={{ left: `${baseLinePct.toFixed(3)}%` }}
               aria-label={`新会话起步约 ${fmtCompact(baseTokens)}，换新会话预计可省约 ${fmtCompact(reclaimableTokens)}`}
-              title={baseTip}
-              onMouseEnter={() => {
-                setHoverCat(null);
-                setHoverFree(false);
-                setHoverBase('line');
-              }}
-              onMouseLeave={() => setHoverBase((prev) => (prev === 'line' ? null : prev))}
-              onFocus={(e) => {
-                if (!e.currentTarget.matches(':focus-visible')) return;
-                setHoverCat(null);
-                setHoverFree(false);
-                setHoverBase('line');
-              }}
-              onBlur={() => setHoverBase((prev) => (prev === 'line' ? null : prev))}
+              {...tip<HTMLButtonElement>(baseTipSpec, {
+                onMouseEnter: () => {
+                  setHoverCat(null);
+                  setHoverFree(false);
+                  setHoverBase('line');
+                },
+                onMouseLeave: () => setHoverBase((prev) => (prev === 'line' ? null : prev)),
+                onFocus: (e) => {
+                  if (!e.currentTarget.matches(':focus-visible')) return;
+                  setHoverCat(null);
+                  setHoverFree(false);
+                  setHoverBase('line');
+                },
+                onBlur: () => setHoverBase((prev) => (prev === 'line' ? null : prev)),
+              })}
               onClick={() => onJumpCategory('system')}
             />
           ) : null}
@@ -617,20 +677,23 @@ export function OverviewTab(props: {
           ) : (
             <>
               {hoverBase === 'line' && baseTokens > 0 ? (
-                <span className="ci-hover-readout" title={baseTip}>
+                <span className="ci-hover-readout">
                   <span className="ci-dot" style={{ background: CATS[0].color }} />
                   <strong>{reclaimableTokens > 0 ? `换新可省 ~${fmtCompact(reclaimableTokens)}` : '仅占固定底座'}</strong>
                   <span className="ci-hover-val">({fmtPct(baseThresholdPct)})</span>
                 </span>
               ) : remainToCompact > 0 ? (
-                <span className="ci-progress-status" title={`距自动压缩余量约 ${fmtNum(remainToCompact)} tokens`}>
+                <span className="ci-progress-status">
                   距自动压缩约 <strong>{isEstimated ? '~' : ''}{fmtCompact(remainToCompact)}</strong>
                 </span>
               ) : isEstimated ? (
                 <span
                   className="ci-progress-status"
                   style={{ color: 'var(--ci-fg-2)', fontWeight: 500 }}
-                  title={`压缩后预估占用已接近参考阈值 ${fmtNum(effectiveBudget)} tokens，待下次模型请求返回后校准`}
+                  {...tip({
+                    head: '压缩后预估已近阈值',
+                    note: `参考阈值约 ~${fmtCompact(effectiveBudget)}，待下次模型请求返回后校准。`,
+                  })}
                 >
                   压缩后预估已近阈值 · 下次请求后校准
                 </span>
@@ -638,7 +701,10 @@ export function OverviewTab(props: {
                 <span
                   className="ci-progress-status"
                   style={{ color: 'var(--ci-warning)', fontWeight: 500 }}
-                  title={`已达到或超过自动压缩参考阈值 ${fmtNum(effectiveBudget)} tokens`}
+                  {...tip({
+                    head: '已达参考压缩阈值',
+                    note: `参考阈值约 ~${fmtCompact(effectiveBudget)}，建议提前 /compact 释放上下文。`,
+                  })}
                 >
                   已达压缩阈值 · 建议 /compact
                 </span>
@@ -683,7 +749,9 @@ export function OverviewTab(props: {
                   </div>
                 </div>
               ) : (
-                <span title={thresholdHint}>压缩阈值 ~{fmtCompact(effectiveBudget)}</span>
+                <span className="ci-tip-dotted" {...tip(thresholdTipSpec)}>
+                  压缩阈值 ~{fmtCompact(effectiveBudget)}
+                </span>
               )}
             </>
           )}
@@ -744,23 +812,24 @@ export function OverviewTab(props: {
                   : hoverCat !== null;
                 const isOn = isFilled ? hoverCat === cell.key : hoverFree;
                 return (
-                  <span
-                    key={idx}
-                    className={`ci-grid-cell ${isFilled ? 'filled' : ''} ${isDim ? 'dim' : ''} ${isOn ? 'on' : ''}`}
-                    style={isFilled ? { background: cell.color } : undefined}
-                    title={cell.tip}
-                    onMouseEnter={() => {
-                      setHoverBase(null);
-                      if (isFilled) {
-                        setHoverFree(false);
-                        setHoverCat(cell.key as OverviewBucketKey);
-                      } else {
-                        setHoverCat(null);
-                        setHoverFree(true);
-                      }
-                    }}
-                    onClick={() => isFilled && onJumpCategory(cell.key as OverviewBucketKey)}
-                  />
+                    <span
+                      key={idx}
+                      className={`ci-grid-cell ${isFilled ? 'filled' : ''} ${isDim ? 'dim' : ''} ${isOn ? 'on' : ''}`}
+                      style={isFilled ? { background: cell.color } : undefined}
+                      {...tip<HTMLSpanElement>(cell.tipSpec, {
+                        onMouseEnter: () => {
+                          setHoverBase(null);
+                          if (isFilled) {
+                            setHoverFree(false);
+                            setHoverCat(cell.key as OverviewBucketKey);
+                          } else {
+                            setHoverCat(null);
+                            setHoverFree(true);
+                          }
+                        },
+                      })}
+                      onClick={() => isFilled && onJumpCategory(cell.key as OverviewBucketKey)}
+                    />
                 );
               })}
             </div>
@@ -778,12 +847,27 @@ export function OverviewTab(props: {
                     key={p.key}
                     type="button"
                     className={`ci-legend-item ${hoverCat === p.key ? 'on' : ''}`}
-                    title={`${BUCKET_LABEL[p.key]}: ${fmtNum(p.value)} tokens`}
-                    onMouseEnter={() => {
-                      setHoverBase(null);
-                      setHoverFree(false);
-                      setHoverCat(p.key);
-                    }}
+                    {...tip<HTMLButtonElement>(
+                      {
+                        head: BUCKET_LABEL[p.key],
+                        rows: [
+                          {
+                            label: '当前占用',
+                            value: fmtCompact(p.value),
+                            sub: fmtPct((p.value / effectiveBudget) * 100),
+                            color: p.color,
+                          },
+                        ],
+                        foot: '点击跳检视筛选该分类',
+                      },
+                      {
+                        onMouseEnter: () => {
+                          setHoverBase(null);
+                          setHoverFree(false);
+                          setHoverCat(p.key);
+                        },
+                      },
+                    )}
                     onClick={() => onJumpCategory(p.key)}
                   >
                     <span className="ci-dot" style={{ background: p.color }} />
@@ -795,12 +879,25 @@ export function OverviewTab(props: {
               {remainToCompact > 0 ? (
                 <span
                   className={`ci-legend-item ${hoverFree ? 'on' : ''}`}
-                  title={`距自动压缩约 ${fmtNum(remainToCompact)} tokens`}
-                  onMouseEnter={() => {
-                    setHoverBase(null);
-                    setHoverCat(null);
-                    setHoverFree(true);
-                  }}
+                  {...tip<HTMLSpanElement>(
+                    {
+                      head: '距自动压缩余量',
+                      rows: [
+                        {
+                          label: '剩余空间',
+                          value: fmtCompact(remainToCompact),
+                          sub: fmtPct((remainToCompact / effectiveBudget) * 100),
+                        },
+                      ],
+                    },
+                    {
+                      onMouseEnter: () => {
+                        setHoverBase(null);
+                        setHoverCat(null);
+                        setHoverFree(true);
+                      },
+                    },
+                  )}
                 >
                   <span className="ci-dot free" />
                   <span>距压缩余量 ({fmtCompact(remainToCompact)})</span>
@@ -815,7 +912,15 @@ export function OverviewTab(props: {
       <section className="ci-kpi-grid">
         <div
           className="ci-kpi-card"
-          title={`累计 Cache ${fmtNum(s.sessionCacheReadTokens)} / ${fmtNum(s.sessionTotalPromptTokens)}`}
+          {...tip({
+            head: `累计 Cache 命中率 · ${cumHit}%`,
+            rows: [
+              { label: 'Cache 命中读取', value: fmtCompact(s.sessionCacheReadTokens), color: 'var(--color-green-500)' },
+              { label: '未命中新输入', value: fmtCompact(s.sessionInputTokens), color: 'var(--color-blue-500)' },
+              { label: '累计总输入', value: fmtCompact(s.sessionTotalPromptTokens) },
+            ],
+            foot: `最近一次请求命中 ${lastHit}%`,
+          })}
         >
           <span className="ci-label-sm">累计 Cache 命中率</span>
           <span className="ci-kpi-val" style={{ color: hitValueColor }}>
@@ -827,7 +932,17 @@ export function OverviewTab(props: {
         </div>
         <div
           className="ci-kpi-card"
-          title={`活跃耗时 ${fmtDuration(snap.timing.activeMs)}（模型推理 ${fmtDuration(snap.timing.llmMs)} · 工具执行 ${fmtDuration(snap.timing.toolBusyMs)}）`}
+          {...tip({
+            head: `活跃耗时 · ${snap.timing.activeMs > 0 ? fmtDuration(snap.timing.activeMs) : '0s'}`,
+            rows: [
+              { label: '模型推理', value: fmtDuration(snap.timing.llmMs), color: 'var(--color-blue-500)' },
+              { label: '工具执行', value: fmtDuration(snap.timing.toolBusyMs), color: 'var(--color-teal-500)' },
+              ...(snap.timing.overheadMs > 0
+                ? [{ label: '调度开销', value: fmtDuration(snap.timing.overheadMs) }]
+                : []),
+            ],
+            foot: snap.timing.tps > 0 ? `平均生成速度 ${snap.timing.tps.toFixed(0)} tok/s` : undefined,
+          })}
         >
           <span className="ci-label-sm">活跃耗时</span>
           <span className="ci-kpi-val">
@@ -838,7 +953,18 @@ export function OverviewTab(props: {
             {llmTimeShare > 0 ? ` · 推理占 ${llmTimeShare}%` : ''}
           </span>
         </div>
-        <div className="ci-kpi-card" title={`共 ${fmtNum(c.totalSteps)} 步 · 活跃 ${fmtNum(c.activeSteps)} 步 · ${fmtNum(c.turns)} 轮用户对话`}>
+        <div
+          className="ci-kpi-card"
+          {...tip({
+            head: '请求与步骤统计',
+            rows: [
+              { label: '模型请求', value: `${fmtCompact(c.steps)} 次` },
+              { label: '自动压缩', value: `${c.compactions} 次` },
+              { label: '活跃 / 总步骤', value: `${fmtCompact(c.activeSteps)} / ${fmtCompact(c.totalSteps)}` },
+              { label: '用户轮数', value: `${fmtCompact(c.turns)} 轮` },
+            ],
+          })}
+        >
           <span className="ci-label-sm">请求 / 压缩</span>
           <span className="ci-kpi-val">
             {fmtCompact(c.steps)} / {fmtCompact(c.compactions)}
@@ -849,7 +975,15 @@ export function OverviewTab(props: {
         </div>
         <div
           className="ci-kpi-card"
-          title={`工具调用 ${fmtNum(c.toolCalls)} 次 · 读文件 ${fmtNum(c.fileReads)} · 写文件 ${fmtNum(c.fileWrites)} · 搜索 ${fmtNum(c.fileSearches)} · 终端命令 ${fmtNum(c.commands)}`}
+          {...tip({
+            head: `工具调用 · ${fmtCompact(c.toolCalls)} 次`,
+            rows: [
+              { label: '读文件', value: `${fmtCompact(c.fileReads)} 次` },
+              { label: '写文件', value: `${fmtCompact(c.fileWrites)} 次` },
+              { label: '搜索', value: `${fmtCompact(c.fileSearches)} 次` },
+              { label: '终端命令', value: `${fmtCompact(c.commands)} 次` },
+            ],
+          })}
         >
           <span className="ci-label-sm">工具调用</span>
           <span className="ci-kpi-val">{fmtCompact(c.toolCalls)} 次</span>
@@ -866,17 +1000,19 @@ export function OverviewTab(props: {
             <h2 className="ci-card-title">上下文分类占比</h2>
             <span
               className="ci-card-sub ci-card-sub-ellipsis"
-              title={
-                isCumulativeBreakdown
-                  ? `全会话 ${fmtNum(cumulativeBreakdown.requestCount)} 次模型请求的输入分类累加，共 ${fmtNum(cumulativeBreakdown.total)} tokens（输入 + Cache${c.compactions > 0 ? `，含 ${c.compactions} 次压缩前历史` : ''}；不含模型生成输出；点击扇区或条目跳检视查看全部步骤）`
+              {...tip({
+                head: isCumulativeBreakdown ? '全会话累计输入分类' : '当前活跃窗口分类',
+                note: isCumulativeBreakdown
+                  ? `统计全会话 ${fmtCompact(cumulativeBreakdown.requestCount)} 次请求的输入累加（共 ${fmtCompact(cumulativeBreakdown.total)}${c.compactions > 0 ? `，含 ${c.compactions} 次压缩前历史` : ''}；不含生成输出）。`
                   : isEstimated
-                    ? `当前窗口压缩后预估合计约 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
-                    : `当前活跃窗口已用合计 ${fmtNum(used)} tokens（点击扇区或条目跳检视）`
-              }
+                    ? `当前窗口压缩后预估合计约 ${fmtCompact(used)}。`
+                    : `当前活跃窗口已用合计 ${fmtCompact(used)}。`,
+                foot: '点击扇区或条目跳检视',
+              })}
             >
               {isCumulativeBreakdown
                 ? cumulativeBreakdown.requestCount > 0
-                  ? `累计输入 · ${fmtCompact(cumulativeBreakdown.total)} · ${fmtNum(cumulativeBreakdown.requestCount)} 次`
+                  ? `累计输入 · ${fmtCompact(cumulativeBreakdown.total)} · ${fmtCompact(cumulativeBreakdown.requestCount)} 次`
                   : '累计输入 · 暂无请求'
                 : `当前窗口 · ${isEstimated ? `预估 ~${fmtCompact(used)}` : `合计 ${fmtCompact(used)}`}`}
             </span>
@@ -955,18 +1091,27 @@ export function OverviewTab(props: {
                       : isCumulativeBreakdown
                         ? '点击跳检视（全会话）'
                         : '点击跳检视';
-                  const detailNote = isCumulativeBreakdown
-                    ? p.key === 'rules'
-                      ? `占全会话累计输入 ${fmtPct(aPct)}，按单次 Rules 估算逐次累加，${actionHint}`
-                      : `占全会话累计输入 ${fmtPct(aPct)}，共 ${fmtNum(cumulativeBreakdown.requestCount)} 次请求累加，${actionHint}`
-                    : `占已用 ${fmtPct(aPct)} · 占压缩阈值 ${fmtPct(bPct)}，${actionHint}`;
                   return {
                     key: p.key,
                     label: BUCKET_LABEL[p.key],
                     color: p.color,
                     value: p.value,
                     formatted: fmtCompact(p.value),
-                    title: `${BUCKET_LABEL[p.key]} [${BUCKET_TAG[p.key]}]: ${fmtNum(p.value)} tokens（${detailNote}）`,
+                    tip: {
+                      head: `${BUCKET_LABEL[p.key]} · ${BUCKET_TAG[p.key]}`,
+                      rows: [
+                        {
+                          label: isCumulativeBreakdown ? '累计输入' : '当前占用',
+                          value: fmtCompact(p.value),
+                          sub: fmtPct(aPct),
+                          color: p.color,
+                        },
+                        ...(!isCumulativeBreakdown
+                          ? [{ label: '占压缩阈值', value: fmtPct(bPct) }]
+                          : [{ label: '累计请求数', value: `${fmtCompact(cumulativeBreakdown.requestCount)} 次` }]),
+                      ],
+                      foot: actionHint,
+                    },
                   };
                 })}
               />
@@ -981,7 +1126,16 @@ export function OverviewTab(props: {
           <h2 className="ci-card-title">会话累计消耗</h2>
           <div
             className="ci-usage-main"
-            title={`总计 ${fmtNum(s.totalBilledTokens)} tokens（输入 ${fmtNum(s.sessionInputTokens)} + Cache ${fmtNum(s.sessionCacheReadTokens)} + 输出 ${fmtNum(s.totalOutputTokens)}）`}
+            {...tip({
+              head: `主会话累计消耗 · ${fmtCompact(s.totalBilledTokens)}`,
+              rows: billedIoParts.map((p) => ({
+                label: p.detail,
+                value: fmtCompact(p.value),
+                sub: fmtPct((p.value / billedTotal) * 100),
+                color: p.color,
+              })),
+              foot: `缓存命中率 ${cumHit}%`,
+            })}
           >
             {fmtCompact(s.totalBilledTokens)}
           </div>
@@ -1003,8 +1157,20 @@ export function OverviewTab(props: {
                   width: `${Math.max(0.8, (p.value / billedTotal) * 100).toFixed(2)}%`,
                   background: p.color,
                 }}
-                title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / billedTotal) * 100)})`}
-                onMouseEnter={() => setHoverIo(p.key)}
+                {...tip<HTMLSpanElement>(
+                  {
+                    head: p.detail,
+                    rows: [
+                      {
+                        label: '主会话消耗',
+                        value: fmtCompact(p.value),
+                        sub: fmtPct((p.value / billedTotal) * 100),
+                        color: p.color,
+                      },
+                    ],
+                  },
+                  { onMouseEnter: () => setHoverIo(p.key) },
+                )}
               />
             ))}
         </div>
@@ -1017,8 +1183,20 @@ export function OverviewTab(props: {
               <span
                 key={p.key}
                 className={`ci-io-item ${on ? 'on' : ''} ${dim ? 'dim' : ''}`}
-                title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / billedTotal) * 100)})`}
-                onMouseEnter={() => setHoverIo(p.key)}
+                {...tip<HTMLSpanElement>(
+                  {
+                    head: p.detail,
+                    rows: [
+                      {
+                        label: '主会话消耗',
+                        value: fmtCompact(p.value),
+                        sub: fmtPct((p.value / billedTotal) * 100),
+                        color: p.color,
+                      },
+                    ],
+                  },
+                  { onMouseEnter: () => setHoverIo(p.key) },
+                )}
               >
                 <i style={{ background: p.color }} />
                 <span>{p.label}</span>
@@ -1040,72 +1218,116 @@ export function OverviewTab(props: {
           const subSafe = Math.max(1, subBilled);
           const subPrompt = su.inputTokens + su.cacheReadTokens;
           const subHitPct = subPrompt > 0 ? (su.cacheReadTokens / subPrompt) * 100 : 0;
-          const subIoParts = [
-            { key: 'input', detail: '子代理新输入（未命中 Cache）', value: su.inputTokens, color: 'var(--color-blue-500)' },
-            { key: 'cache', detail: '子代理 Cache 命中读取', value: su.cacheReadTokens, color: 'var(--color-green-500)' },
-            { key: 'output', detail: '子代理模型生成输出', value: su.outputTokens, color: 'var(--color-amber-500)' },
-          ];
           const maxSub = Math.max(1, su.items[0]?.billedTokens || 1);
+          const mainSplitTip: TipSpec = {
+            head: `主会话 · ${fmtCompact(mainBilled)} (${fmtPct(mainPct, 1)})`,
+            rows: billedIoParts.map((p) => ({
+              label: p.label,
+              value: fmtCompact(p.value),
+              sub: fmtPct((p.value / billedTotal) * 100),
+              color: p.color,
+            })),
+            foot: `缓存命中率 ${cumHit}%`,
+          };
+          const subSplitTip: TipSpec = {
+            head: `${su.count} 个子代理 · ${fmtCompact(subBilled)} (${fmtPct(subPct, 1)})`,
+            rows: [
+              {
+                label: '新输入',
+                value: fmtCompact(su.inputTokens),
+                sub: fmtPct((su.inputTokens / subSafe) * 100),
+                color: 'var(--color-blue-500)',
+              },
+              {
+                label: 'Cache 读取',
+                value: fmtCompact(su.cacheReadTokens),
+                sub: fmtPct((su.cacheReadTokens / subSafe) * 100),
+                color: 'var(--color-green-500)',
+              },
+              {
+                label: '生成输出',
+                value: fmtCompact(su.outputTokens),
+                sub: fmtPct((su.outputTokens / subSafe) * 100),
+                color: 'var(--color-amber-500)',
+              },
+            ],
+            foot: `子代理缓存命中率 ${fmtPct(subHitPct)}`,
+          };
           return (
             <div className="ci-subusage">
               <div className="ci-subusage-head">
                 <div
                   className="ci-subusage-title"
-                  title={`主会话 ${fmtNum(mainBilled)} + ${su.count} 个子代理 ${fmtNum(subBilled)} = 合计 ${fmtNum(combined)} tokens`}
+                  {...tip({
+                    head: `含子代理合计 · ${fmtCompact(combined)}`,
+                    rows: [
+                      {
+                        label: '主会话',
+                        value: fmtCompact(mainBilled),
+                        sub: fmtPct(mainPct, 1),
+                        color: 'var(--color-slate-500)',
+                      },
+                      {
+                        label: `${su.count} 个子代理`,
+                        value: fmtCompact(subBilled),
+                        sub: fmtPct(subPct, 1),
+                        color: 'var(--color-violet-500)',
+                      },
+                    ],
+                  })}
                 >
                   <span>含子代理合计</span>
                   <strong>{fmtCompact(combined)}</strong>
                 </div>
-                <div className="ci-subusage-actions">
-                  <button
-                    type="button"
-                    className="ci-subusage-btn"
-                    aria-expanded={subUsageOpen}
-                    onClick={() => setSubUsageOpen((v) => !v)}
-                  >
-                    明细 {subUsageOpen ? '▴' : '▾'}
-                  </button>
-                  {s.hasFleet ? (
-                    <button type="button" className="ci-subusage-btn accent" onClick={onOpenFleet}>
-                      多代理 →
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-
-              <div
-                className="ci-subusage-split"
-                title={`子代理合计 ${fmtNum(subBilled)} tok（新输入 ${fmtNum(su.inputTokens)} + Cache ${fmtNum(su.cacheReadTokens)} + 输出 ${fmtNum(su.outputTokens)} · 缓存命中 ${fmtPct(subHitPct)}）`}
-              >
-                <span>
-                  主会话 <b>{fmtCompact(mainBilled)}</b> <em>({fmtPct(mainPct, 0)})</em>
-                </span>
-                <span className="ci-subusage-sep" aria-hidden="true">·</span>
-                <span>
-                  {su.count} 子代理 <b className="sub">{fmtCompact(subBilled)}</b> <em>({fmtPct(subPct, 0)})</em>
-                </span>
+                <button
+                  type="button"
+                  className="ci-subusage-btn"
+                  aria-expanded={subUsageOpen}
+                  onClick={() => setSubUsageOpen((v) => !v)}
+                >
+                  明细 {subUsageOpen ? '▴' : '▾'}
+                </button>
               </div>
 
               <div
                 className="ci-io-bar ci-subusage-bar"
                 role="img"
-                aria-label="子代理新输入、Cache 与输出 Token 占比条"
-                onMouseLeave={() => setHoverIo(null)}
+                aria-label="主会话与子代理 Token 对比条"
+                onMouseLeave={() => setHoverSubSplit(null)}
               >
-                {subIoParts
-                  .filter((p) => p.value > 0)
-                  .map((p) => (
-                    <span
-                      key={p.key}
-                      className={hoverIo !== null && hoverIo !== p.key ? 'dim' : hoverIo === p.key ? 'on' : ''}
-                      style={{
-                        width: `${Math.max(0.8, (p.value / subSafe) * 100).toFixed(2)}%`,
-                        background: p.color,
-                      }}
-                      title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / subSafe) * 100)}) · 子代理缓存命中 ${fmtPct(subHitPct)}`}
-                      onMouseEnter={() => setHoverIo(p.key)}
-                    />
-                  ))}
+                {mainBilled > 0 ? (
+                  <span
+                    className={hoverSubSplit === 'sub' ? 'dim' : hoverSubSplit === 'main' ? 'on' : ''}
+                    style={{ width: `${Math.max(0.8, mainPct).toFixed(2)}%`, background: 'var(--color-slate-500)' }}
+                    {...tip<HTMLSpanElement>(mainSplitTip, { onMouseEnter: () => setHoverSubSplit('main') })}
+                  />
+                ) : null}
+                <span
+                  className={hoverSubSplit === 'main' ? 'dim' : hoverSubSplit === 'sub' ? 'on' : ''}
+                  style={{ width: `${Math.max(0.8, subPct).toFixed(2)}%`, background: 'var(--color-violet-500)' }}
+                  {...tip<HTMLSpanElement>(subSplitTip, { onMouseEnter: () => setHoverSubSplit('sub') })}
+                />
+              </div>
+
+              <div className="ci-io-legend" onMouseLeave={() => setHoverSubSplit(null)}>
+                <span
+                  className={`ci-io-item ${hoverSubSplit === 'main' ? 'on' : ''} ${hoverSubSplit === 'sub' ? 'dim' : ''}`}
+                  {...tip<HTMLSpanElement>(mainSplitTip, { onMouseEnter: () => setHoverSubSplit('main') })}
+                >
+                  <i style={{ background: 'var(--color-slate-500)' }} />
+                  <span>主会话</span>
+                  <strong>{fmtCompact(mainBilled)}</strong>
+                  <em>{fmtPct(mainPct, 1)}</em>
+                </span>
+                <span
+                  className={`ci-io-item ${hoverSubSplit === 'sub' ? 'on' : ''} ${hoverSubSplit === 'main' ? 'dim' : ''}`}
+                  {...tip<HTMLSpanElement>(subSplitTip, { onMouseEnter: () => setHoverSubSplit('sub') })}
+                >
+                  <i style={{ background: 'var(--color-violet-500)' }} />
+                  <span>{su.count} 子代理</span>
+                  <strong>{fmtCompact(subBilled)}</strong>
+                  <em>{fmtPct(subPct, 1)}</em>
+                </span>
               </div>
 
               {subUsageOpen ? (
@@ -1116,23 +1338,45 @@ export function OverviewTab(props: {
                     const itPrompt = it.inputTokens + it.cacheReadTokens;
                     const itHitPct = itPrompt > 0 ? (it.cacheReadTokens / itPrompt) * 100 : 0;
                     const itParts = [
-                      { key: 'input', label: '新输入', value: it.inputTokens, color: 'var(--color-blue-500)' },
-                      { key: 'cache', label: 'Cache', value: it.cacheReadTokens, color: 'var(--color-green-500)' },
-                      { key: 'output', label: '输出', value: it.outputTokens, color: 'var(--color-amber-500)' },
+                      { key: 'input', value: it.inputTokens, color: 'var(--color-blue-500)' },
+                      { key: 'cache', value: it.cacheReadTokens, color: 'var(--color-green-500)' },
+                      { key: 'output', value: it.outputTokens, color: 'var(--color-amber-500)' },
                     ];
-                    const itemTip =
-                      `${it.label}${it.shortModel ? ` · ${it.shortModel}` : ''}: ${fmtNum(it.billedTokens)} tokens` +
-                      `（新输入 ${fmtNum(it.inputTokens)} + Cache ${fmtNum(it.cacheReadTokens)} + 输出 ${fmtNum(it.outputTokens)} · 命中 ${fmtPct(itHitPct)}）` +
-                      (it.deleted ? ' · 历史账本（transcript 已删）' : ' · 点击检视该子代理');
-                    const content = (
-                      <>
-                        <span className="ci-subusage-row-top">
+                    const rowTip: TipSpec = {
+                      head: `${it.label}${it.shortModel ? ` · ${it.shortModel}` : ''}`,
+                      rows: [
+                        {
+                          label: '新输入',
+                          value: fmtCompact(it.inputTokens),
+                          sub: fmtPct((it.inputTokens / itSafe) * 100),
+                          color: 'var(--color-blue-500)',
+                        },
+                        {
+                          label: 'Cache 读取',
+                          value: fmtCompact(it.cacheReadTokens),
+                          sub: fmtPct((it.cacheReadTokens / itSafe) * 100),
+                          color: 'var(--color-green-500)',
+                        },
+                        {
+                          label: '生成输出',
+                          value: fmtCompact(it.outputTokens),
+                          sub: fmtPct((it.outputTokens / itSafe) * 100),
+                          color: 'var(--color-amber-500)',
+                        },
+                      ],
+                      foot: it.deleted
+                        ? `缓存命中率 ${fmtPct(itHitPct)} · 历史账本（transcript 已删）`
+                        : `缓存命中率 ${fmtPct(itHitPct)}`,
+                    };
+                    return (
+                      <div key={it.id} className="ci-subusage-row" {...tip<HTMLDivElement>(rowTip)}>
+                        <div className="ci-subusage-row-top">
                           <span className="ci-subusage-name">{it.label}</span>
                           {it.shortModel ? <span className="ci-subusage-model">{it.shortModel}</span> : null}
                           {it.deleted ? <span className="ci-subusage-tag">已删</span> : null}
                           <span className="ci-subusage-val">{fmtCompact(it.billedTokens)}</span>
-                        </span>
-                        <span className="ci-subusage-meter">
+                        </div>
+                        <div className="ci-subusage-meter">
                           <span className="ci-subusage-meter-fill" style={{ width: `${barPct.toFixed(1)}%` }}>
                             {itParts
                               .filter((p) => p.value > 0)
@@ -1143,26 +1387,10 @@ export function OverviewTab(props: {
                                     width: `${Math.max(1, (p.value / itSafe) * 100).toFixed(2)}%`,
                                     background: p.color,
                                   }}
-                                  title={`${it.label} · ${p.label}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / itSafe) * 100)})`}
                                 />
                               ))}
                           </span>
-                        </span>
-                      </>
-                    );
-                    return !it.deleted && onInspectSession ? (
-                      <button
-                        key={it.id}
-                        type="button"
-                        className="ci-subusage-row clickable"
-                        title={itemTip}
-                        onClick={() => onInspectSession(it.id)}
-                      >
-                        {content}
-                      </button>
-                    ) : (
-                      <div key={it.id} className="ci-subusage-row" title={itemTip}>
-                        {content}
+                        </div>
                       </div>
                     );
                   })}

@@ -26,6 +26,7 @@ import {
 import { initHostThemeSync } from './settings.ts';
 import { OverviewTab, type OverviewBucketKey } from './components/OverviewTab.tsx';
 import { TimelineTab, type TimelineJump } from './components/TimelineTab.tsx';
+import { TooltipHost } from './components/Tooltip.tsx';
 import { HotspotsTab } from './components/HotspotsTab.tsx';
 import { InspectorTab, type InspectorJump } from './components/InspectorTab.tsx';
 import { FleetView } from './components/FleetView.tsx';
@@ -1233,7 +1234,6 @@ export function App() {
               onJumpCategory={handleJumpCategory}
               onJumpRule={handleJumpRule}
               onOpenFleet={() => switchTab('fleet')}
-              onInspectSession={(id) => handleInspectSession(id, returnFromTab || undefined)}
               onOpenCacheGuard={handleOpenCacheGuard}
               onToast={showToast}
             />
@@ -1293,6 +1293,7 @@ export function App() {
           {toast}
         </div>
       ) : null}
+      <TooltipHost />
     </div>
   );
 }

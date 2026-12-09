@@ -69,6 +69,10 @@
   border-radius: 9px;
   background: color-mix(in srgb, var(--lc-layer-1) 76%, transparent);
   min-width: 0;
+  transition: border-color 0.14s ease;
+}
+.lc-pulse-stat-msg:hover {
+  border-color: color-mix(in srgb, var(--lc-pulse-violet) 42%, var(--lc-border-2));
 }
 .lc-pulse-stat span { display: block; font-size: 10px; color: var(--lc-fg-2); white-space: nowrap; }
 .lc-pulse-stat b { display: block; font-size: 18px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
@@ -303,6 +307,12 @@
   flex-direction: column;
   gap: 3px;
 }
+.lc-agent-actions-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
 .lc-agent-io-bar {
   display: flex;
   width: 100%;
@@ -312,6 +322,10 @@
   border-radius: 999px;
   overflow: hidden;
   background: color-mix(in srgb, var(--color-neutral-500) 18%, transparent);
+  transition: filter 0.14s ease;
+}
+.lc-agent-actions-stats:hover .lc-agent-io-bar {
+  filter: brightness(1.1);
 }
 .lc-agent-io-bar > span {
   display: block;

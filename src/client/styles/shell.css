@@ -739,3 +739,113 @@ html, body, #root {
   z-index: 60;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
 }
+
+/* Global Fast Structured Tooltip */
+.ci-tip-pop {
+  position: fixed;
+  z-index: 120;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(276px, calc(100vw - 16px));
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--ci-card-border);
+  background: var(--ci-card);
+  color: var(--ci-fg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+}
+.ci-tip-pop.ready {
+  opacity: 1;
+}
+.ci-tip-pop.anim {
+  animation: ci-tip-in-top 0.12s ease-out both;
+}
+.ci-tip-pop.anim[data-side="bottom"] {
+  animation-name: ci-tip-in-bottom;
+}
+@keyframes ci-tip-in-top {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes ci-tip-in-bottom {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+:root[data-theme="dark"] .ci-tip-pop {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+.ci-tip-head {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ci-fg);
+  line-height: 1.35;
+}
+.ci-tip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ci-tip-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ci-tip-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ci-fg-muted);
+  min-width: 0;
+}
+.ci-tip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  flex: none;
+}
+.ci-tip-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+  flex: none;
+}
+.ci-tip-val strong {
+  color: var(--ci-fg);
+  font-weight: 600;
+}
+.ci-tip-val em {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--ci-fg-muted);
+}
+.ci-tip-note {
+  font-size: 10.5px;
+  color: var(--ci-fg-muted);
+  line-height: 1.4;
+}
+.ci-tip-foot {
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--ci-border);
+  font-size: 10.5px;
+  color: var(--ci-fg-muted);
+  line-height: 1.35;
+}
+/* Restraint affordance: used ONLY on 1-2 standalone plain-text metrics without a card/bar wrapper */
+.ci-tip-dotted {
+  border-bottom: 1px dotted color-mix(in srgb, var(--ci-fg-muted) 42%, transparent);
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+.ci-tip-dotted:hover {
+  color: var(--ci-fg);
+  border-bottom-color: var(--ci-fg-muted);
+}

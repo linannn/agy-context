@@ -1,7 +1,7 @@
 import type { CSSProperties } from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import type { FleetAgent, FleetSnapshot } from '../../shared/types.ts';
-import { fmtCompact, fmtNum, fmtPct, fmtTime } from '../../shared/format.ts';
+import { fmtCompact, fmtPct, fmtTime } from '../../shared/format.ts';
 import { makeT, type Locale } from '../i18n.ts';
 import {
   activityTsOf,
@@ -10,6 +10,7 @@ import {
   type FoldedGroupInfo,
 } from './FleetNetworkGraph.tsx';
 import { Card, IconList, IconNetwork } from './Primitives.tsx';
+import { type TipSpec, useTip } from './Tooltip.tsx';
 
 const MAX_VISIBLE_FINISHED_SUBS = 2; // Default visible cap for non-running subagents
 const MIN_FOLD_GROUP = 2; // Collapse into a summary node only when >= 2 agents fold
@@ -47,6 +48,7 @@ export function FleetView(props: {
 }) {
   const { fleet, loading, error, onRetry, locale, onInspectSession, onToast } = props;
   const t = useMemo(() => makeT(locale), [locale]);
+  const tip = useTip();
 
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [showAllHistory, setShowAllHistory] = useState(false);
@@ -82,7 +84,6 @@ export function FleetView(props: {
     totalFleetOutput,
     subFleetInput,
     subFleetCache,
-    subFleetOutput,
   } = useMemo(() => {
     let total = 0;
     let root = 0;
@@ -93,7 +94,6 @@ export function FleetView(props: {
     let totOut = 0;
     let subIn = 0;
     let subCa = 0;
-    let subOut = 0;
     for (const a of agents) {
       const tok = a.totalBilledTokens || 0;
       const inp = a.inputTokens || 0;
@@ -108,7 +108,6 @@ export function FleetView(props: {
         sub += tok;
         subIn += inp;
         subCa += cac;
-        subOut += out;
         subCnt += 1;
       }
     }
@@ -122,7 +121,6 @@ export function FleetView(props: {
       totalFleetOutput: totOut,
       subFleetInput: subIn,
       subFleetCache: subCa,
-      subFleetOutput: subOut,
     };
   }, [agents]);
 
@@ -339,31 +337,67 @@ export function FleetView(props: {
             <span>委派任务</span>
             <b>{fleet.stats.tasks}</b>
           </div>
-          <div
-            className="lc-pulse-stat lc-pulse-stat-msg"
-            title={(() => {
-              const allPrompt = totalFleetInput + totalFleetCache;
-              const allHit = allPrompt > 0 ? fmtPct((totalFleetCache / allPrompt) * 100) : '0%';
-              if (subFleetCount <= 0) {
-                return `累计消耗 ${fmtNum(totalFleetBilled)} tok（新输入 ${fmtNum(totalFleetInput)} + Cache ${fmtNum(totalFleetCache)} + 输出 ${fmtNum(totalFleetOutput)} · 命中 ${allHit}）`;
-              }
-              const subPrompt = subFleetInput + subFleetCache;
-              const subHit = subPrompt > 0 ? fmtPct((subFleetCache / subPrompt) * 100) : '0%';
-              return (
-                `全队总消耗 ${fmtNum(totalFleetBilled)} tok（主会话 ${fmtNum(rootFleetBilled)} + ${subFleetCount} 个子代理 ${fmtNum(subFleetBilled)}）\n` +
-                `全队：新输入 ${fmtNum(totalFleetInput)} + Cache ${fmtNum(totalFleetCache)} + 输出 ${fmtNum(totalFleetOutput)}（命中 ${allHit}）\n` +
-                `子代理：新输入 ${fmtNum(subFleetInput)} + Cache ${fmtNum(subFleetCache)} + 输出 ${fmtNum(subFleetOutput)}（命中 ${subHit}）`
-              );
-            })()}
-          >
-            <span>总消耗</span>
-            <b>{fmtCompact(totalFleetBilled)}</b>
-            {subFleetCount > 0 ? (
-              <small className="lc-pulse-stat-sub">
-                主 {fmtCompact(rootFleetBilled)} · 子 {fmtCompact(subFleetBilled)}
-              </small>
-            ) : null}
-          </div>
+          {(() => {
+            const allPrompt = totalFleetInput + totalFleetCache;
+            const allHit = allPrompt > 0 ? fmtPct((totalFleetCache / allPrompt) * 100) : '0%';
+            const allSafe = Math.max(1, totalFleetBilled);
+            const subPrompt = subFleetInput + subFleetCache;
+            const subHit = subPrompt > 0 ? fmtPct((subFleetCache / subPrompt) * 100) : '0%';
+            const billedTip: TipSpec = {
+              head: `全队总消耗 · ${fmtCompact(totalFleetBilled)}`,
+              rows: [
+                ...(subFleetCount > 0
+                  ? [
+                      {
+                        label: '主会话',
+                        value: fmtCompact(rootFleetBilled),
+                        sub: fmtPct((rootFleetBilled / allSafe) * 100, 0),
+                        color: 'var(--color-slate-500)',
+                      },
+                      {
+                        label: `${subFleetCount} 子代理`,
+                        value: fmtCompact(subFleetBilled),
+                        sub: fmtPct((subFleetBilled / allSafe) * 100, 0),
+                        color: 'var(--color-violet-500)',
+                      },
+                    ]
+                  : []),
+                {
+                  label: '全队新输入',
+                  value: fmtCompact(totalFleetInput),
+                  sub: fmtPct((totalFleetInput / allSafe) * 100),
+                  color: 'var(--color-blue-500)',
+                },
+                {
+                  label: '全队 Cache',
+                  value: fmtCompact(totalFleetCache),
+                  sub: fmtPct((totalFleetCache / allSafe) * 100),
+                  color: 'var(--color-green-500)',
+                },
+                {
+                  label: '全队输出',
+                  value: fmtCompact(totalFleetOutput),
+                  sub: fmtPct((totalFleetOutput / allSafe) * 100),
+                  color: 'var(--color-amber-500)',
+                },
+              ],
+              foot:
+                subFleetCount > 0
+                  ? `全队命中 ${allHit} · 子代理命中 ${subHit}`
+                  : `缓存命中率 ${allHit}`,
+            };
+            return (
+              <div className="lc-pulse-stat lc-pulse-stat-msg" {...tip<HTMLDivElement>(billedTip)}>
+                <span>总消耗</span>
+                <b>{fmtCompact(totalFleetBilled)}</b>
+                {subFleetCount > 0 ? (
+                  <small className="lc-pulse-stat-sub">
+                    主 {fmtCompact(rootFleetBilled)} · 子 {fmtCompact(subFleetBilled)}
+                  </small>
+                ) : null}
+              </div>
+            );
+          })()}
         </div>
       </header>
 

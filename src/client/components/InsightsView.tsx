@@ -15,6 +15,7 @@ import { InsightsHeatmap } from './InsightsHeatmap.tsx';
 import { InsightsStatsBand } from './InsightsStatsBand.tsx';
 import { InsightsTrendChart } from './InsightsTrendChart.tsx';
 import { Card, Donut, SearchBox } from './Primitives.tsx';
+import { type TipSpec, useTip } from './Tooltip.tsx';
 import { UsageQuotaCard } from './UsageQuotaCard.tsx';
 
 const PAGE_SIZE = 12;
@@ -60,6 +61,7 @@ export function InsightsView(props: {
     onToast,
   } = props;
   const t = useMemo(() => makeT(locale), [locale]);
+  const tip = useTip();
 
   const [chartTab, setChartTab] = useState<'trend' | 'heatmap'>('trend');
   const [heatMetric, setHeatMetric] = useState<'tokens' | 'sessions'>('tokens');
@@ -266,7 +268,7 @@ export function InsightsView(props: {
       {/* Band 1: Left-aligned 6 KPIs | Merged Dual-Axis Trend & 8-Week Heatmap Card */}
       <div className="lc-ov-first">
         <div className="lc-ov-kpis">
-          <div className="lc-ov-kpi" title={`共 ${fmtNum(k.sessions)} 个会话`}>
+          <div className="lc-ov-kpi" title={k.sessions >= 1000 ? `共 ${fmtNum(k.sessions)} 个会话` : undefined}>
             <span className="lc-ov-kpi-label">{t('insights.sessions')}</span>
             <span className="lc-ov-kpi-val">{fmtCompact(k.sessions)}</span>
             <span className="lc-ov-kpi-sub">
@@ -278,16 +280,50 @@ export function InsightsView(props: {
             const subBilled = k.subagentBilledTokens || 0;
             const delBilled = k.deletedBilledTokens || 0;
             const unattrBilled = k.unattributedSubagentBilledTokens || 0;
+            const billedSafe = Math.max(1, k.billedTokens);
             const hiddenParts = [
               delBilled > 0 ? `已删会话 ${fmtCompact(delBilled)}` : '',
               unattrBilled > 0 ? `未归属子代理 ${fmtCompact(unattrBilled)}` : '',
             ].filter(Boolean);
-            const billedTitle =
-              `总消耗 ${fmtNum(k.billedTokens)} tok（新输入 ${fmtNum(k.inputTokens)} + Cache ${fmtNum(k.cacheReadTokens)} + 输出 ${fmtNum(k.outputTokens)}）· ${fmtNum(k.totalTurns)} 轮对话` +
-              (subBilled > 0 ? ` · 含子代理 ${fmtCompact(subBilled)}` : '') +
-              (hiddenParts.length > 0 ? ` · 未列于下方：${hiddenParts.join(' + ')}` : '');
+            const billedTip: TipSpec = {
+              head: `累计计费 · ${fmtCompact(k.billedTokens)}`,
+              rows: [
+                {
+                  label: '新输入',
+                  value: fmtCompact(k.inputTokens),
+                  sub: fmtPct((k.inputTokens / billedSafe) * 100),
+                  color: 'var(--color-blue-500)',
+                },
+                {
+                  label: 'Cache 读取',
+                  value: fmtCompact(k.cacheReadTokens),
+                  sub: fmtPct((k.cacheReadTokens / billedSafe) * 100),
+                  color: 'var(--color-green-500)',
+                },
+                {
+                  label: '生成输出',
+                  value: fmtCompact(k.outputTokens),
+                  sub: fmtPct((k.outputTokens / billedSafe) * 100),
+                  color: 'var(--color-amber-500)',
+                },
+                ...(subBilled > 0
+                  ? [
+                      {
+                        label: '其中子代理',
+                        value: fmtCompact(subBilled),
+                        sub: fmtPct((subBilled / billedSafe) * 100),
+                        color: 'var(--color-violet-500)',
+                      },
+                    ]
+                  : []),
+              ],
+              foot:
+                hiddenParts.length > 0
+                  ? `未列于下方：${hiddenParts.join(' + ')}`
+                  : `共 ${fmtCompact(k.totalTurns)} 轮对话`,
+            };
             return (
-              <div className="lc-ov-kpi" title={billedTitle}>
+              <div className="lc-ov-kpi" {...tip<HTMLDivElement>(billedTip)}>
                 <span className="lc-ov-kpi-label">{t('insights.billed')}</span>
                 <span className="lc-ov-kpi-val">{fmtCompact(k.billedTokens)}</span>
                 <span className="lc-ov-kpi-sub">
@@ -298,7 +334,18 @@ export function InsightsView(props: {
               </div>
             );
           })()}
-          <div className="lc-ov-kpi" title={`累计命中率 · 共 ${fmtNum(k.llmCalls)} 次请求`}>
+          <div
+            className="lc-ov-kpi"
+            {...tip<HTMLDivElement>({
+              head: `累计缓存命中率 · ${fmtPct(k.cacheHitRate * 100)}`,
+              rows: [
+                { label: 'Cache 读取', value: fmtCompact(k.cacheReadTokens), color: 'var(--color-green-500)' },
+                { label: '新输入', value: fmtCompact(k.inputTokens), color: 'var(--color-blue-500)' },
+                { label: '累计总输入', value: fmtCompact(k.inputTokens + k.cacheReadTokens) },
+              ],
+              foot: `共 ${fmtCompact(k.llmCalls)} 次模型请求`,
+            })}
+          >
             <span className="lc-ov-kpi-label">{t('insights.cacheHit')}</span>
             <span
               className="lc-ov-kpi-val"
@@ -315,7 +362,7 @@ export function InsightsView(props: {
             </span>
             <span className="lc-ov-kpi-sub">{fmtCompact(k.llmCalls)} 次请求</span>
           </div>
-          <div className="lc-ov-kpi" title={`共 ${fmtNum(k.toolCalls)} 次工具调用`}>
+          <div className="lc-ov-kpi" title={k.toolCalls >= 1000 ? `共 ${fmtNum(k.toolCalls)} 次工具调用` : undefined}>
             <span className="lc-ov-kpi-label">{t('insights.toolCalls')}</span>
             <span className="lc-ov-kpi-val">{fmtCompact(k.toolCalls)}</span>
             <span className="lc-ov-kpi-sub">{fmtDuration(k.toolBusyMs)}</span>
@@ -325,7 +372,7 @@ export function InsightsView(props: {
             <span className="lc-ov-kpi-val">{fmtDuration(k.activeMs)}</span>
             <span className="lc-ov-kpi-sub">{data.timing.tps > 0 ? `${data.timing.tps} tok/s` : '—'}</span>
           </div>
-          <div className="lc-ov-kpi" title={`共 ${fmtNum(k.compactions)} 次压缩`}>
+          <div className="lc-ov-kpi" title={k.compactions >= 1000 ? `共 ${fmtNum(k.compactions)} 次压缩` : undefined}>
             <span className="lc-ov-kpi-label">{t('insights.compactions')}</span>
             <span className="lc-ov-kpi-val">{fmtCompact(k.compactions)}</span>
             <span className="lc-ov-kpi-sub">次压缩</span>
@@ -697,31 +744,72 @@ export function InsightsView(props: {
                           centerSub={fmtPct(s.occupancyPct, 0)}
                         />
                         <div className="lc-ov-session-meta">
-                          <div title={`共 ${fmtNum(s.turns)} 轮对话 · ${fmtNum(s.steps)} 次模型请求`}>
+                          <div>
                             {fmtCompact(s.turns)} 轮 · 缓存命中 {fmtPct(s.cacheHitRate * 100)}
                           </div>
-                          <div
-                            title={
-                              s.subagentCount && s.subagentCount > 0
-                                ? `总消耗 ${fmtNum(s.billedTokens)} tok（主会话 ${fmtNum(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))} + ${s.subagentCount} 个子代理 ${fmtNum(s.subagentBilledTokens || 0)}）· 新输入 ${fmtNum(s.inputTokens)} + 缓存读取 ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`
-                                : `新输入 ${fmtNum(s.inputTokens)} + 缓存读取 ${fmtNum(s.cacheReadTokens)} + 输出 ${fmtNum(s.outputTokens)}`
-                            }
-                          >
-                            消耗 <b style={{ color: 'var(--lc-fg)' }}>{fmtCompact(s.billedTokens)}</b>（输入{' '}
-                            {fmtCompact(s.inputTokens + s.cacheReadTokens)} · 输出 {fmtCompact(s.outputTokens)}）
-                          </div>
-                          {s.subagentCount && s.subagentCount > 0 ? (
-                            <div
-                              className="lc-ov-session-subagents"
-                              title={`主会话自身 ${fmtNum(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))} tok + ${s.subagentCount} 个子代理 ${fmtNum(s.subagentBilledTokens || 0)} tok`}
-                            >
-                              <i className="lc-ov-sub-dot" aria-hidden="true" />
-                              <span>
-                                主会话 {fmtCompact(s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0)))} ·{' '}
-                                {s.subagentCount} 子代理 <b>{fmtCompact(s.subagentBilledTokens || 0)}</b>
-                              </span>
-                            </div>
-                          ) : null}
+                          {(() => {
+                            const hasSub = Boolean(s.subagentCount && s.subagentCount > 0);
+                            const ownBilled = s.ownBilledTokens ?? Math.max(0, s.billedTokens - (s.subagentBilledTokens || 0));
+                            const subBilled = s.subagentBilledTokens || 0;
+                            const sSafe = Math.max(1, s.billedTokens);
+                            const sessTip: TipSpec = {
+                              head: `消耗明细 · ${fmtCompact(s.billedTokens)}`,
+                              rows: [
+                                ...(hasSub
+                                  ? [
+                                      {
+                                        label: '主会话',
+                                        value: fmtCompact(ownBilled),
+                                        sub: fmtPct((ownBilled / sSafe) * 100, 0),
+                                        color: 'var(--color-slate-500)',
+                                      },
+                                      {
+                                        label: `${s.subagentCount} 子代理`,
+                                        value: fmtCompact(subBilled),
+                                        sub: fmtPct((subBilled / sSafe) * 100, 0),
+                                        color: 'var(--color-violet-500)',
+                                      },
+                                    ]
+                                  : []),
+                                {
+                                  label: '新输入',
+                                  value: fmtCompact(s.inputTokens),
+                                  sub: fmtPct((s.inputTokens / sSafe) * 100),
+                                  color: 'var(--color-blue-500)',
+                                },
+                                {
+                                  label: 'Cache 读取',
+                                  value: fmtCompact(s.cacheReadTokens),
+                                  sub: fmtPct((s.cacheReadTokens / sSafe) * 100),
+                                  color: 'var(--color-green-500)',
+                                },
+                                {
+                                  label: '生成输出',
+                                  value: fmtCompact(s.outputTokens),
+                                  sub: fmtPct((s.outputTokens / sSafe) * 100),
+                                  color: 'var(--color-amber-500)',
+                                },
+                              ],
+                              foot: `共 ${fmtCompact(s.steps)} 次请求 · 缓存命中 ${fmtPct(s.cacheHitRate * 100)}`,
+                            };
+                            return (
+                              <div className="lc-ov-session-billing" {...tip<HTMLDivElement>(sessTip)}>
+                                <div>
+                                  消耗 <b style={{ color: 'var(--lc-fg)' }}>{fmtCompact(s.billedTokens)}</b>（输入{' '}
+                                  {fmtCompact(s.inputTokens + s.cacheReadTokens)} · 输出 {fmtCompact(s.outputTokens)}）
+                                </div>
+                                {hasSub ? (
+                                  <div className="lc-ov-session-subagents">
+                                    <i className="lc-ov-sub-dot" aria-hidden="true" />
+                                    <span>
+                                      主会话 {fmtCompact(ownBilled)} · {s.subagentCount} 子代理{' '}
+                                      <b>{fmtCompact(subBilled)}</b>
+                                    </span>
+                                  </div>
+                                ) : null}
+                              </div>
+                            );
+                          })()}
                           <div className="lc-ov-session-actions">
                             <button
                               type="button"
