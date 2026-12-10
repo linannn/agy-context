@@ -99,12 +99,21 @@ export function InspectorTab(props: {
   const [focusedTarget, setFocusedTarget] = useState<
     { kind: 'step'; seq: number } | { kind: 'rule'; path: string } | null
   >(null);
-  const [pendingScroll, setPendingScroll] = useState<{ domId: string; nonce: number } | null>(null);
+  const [pendingScrollNonce, setPendingScrollNonce] = useState<number | null>(null);
   const [flashActive, setFlashActive] = useState(false);
+  const focusedCardRef = useRef<HTMLDivElement | null>(null);
   const flashTimerRef = useRef<number>(0);
   const scrollRafRef = useRef<number>(0);
   const lastScrolledNonceRef = useRef<number>(0);
   const lastJumpNonceRef = useRef<number>(0);
+
+  const clearJumpFocus = useCallback(() => {
+    setFocusedTarget(null);
+    setPendingScrollNonce(null);
+    setFlashActive(false);
+    window.clearTimeout(flashTimerRef.current);
+    window.cancelAnimationFrame(scrollRafRef.current);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -142,12 +151,8 @@ export function InspectorTab(props: {
     setLimit(PAGE_SIZE);
     setDeltaMode(false);
     setDeltaTargetSeq(null);
-    setFocusedTarget(null);
-    setPendingScroll(null);
-    setFlashActive(false);
-    window.clearTimeout(flashTimerRef.current);
-    window.cancelAnimationFrame(scrollRafRef.current);
-  }, [snap.conversationId]);
+    clearJumpFocus();
+  }, [snap.conversationId, clearJumpFocus]);
 
   const loadStep = useCallback(
     async (stepIndex: number, forceOpen = false) => {
@@ -346,13 +351,11 @@ export function InspectorTab(props: {
       setSearch('');
       setDeltaMode(false);
       loadRule(jump.rulePath, true);
-      const idx = rulesList.findIndex((r) => r.path === jump.rulePath);
-      if (idx >= 0) {
+      if (rulesList.some((r) => r.path === jump.rulePath)) {
         setFocusedTarget({ kind: 'rule', path: jump.rulePath });
-        setPendingScroll({ domId: `insp-rule-${idx}`, nonce: jump.nonce });
+        setPendingScrollNonce(jump.nonce);
       } else {
-        setFocusedTarget(null);
-        setPendingScroll(null);
+        clearJumpFocus();
       }
       return;
     }
@@ -373,11 +376,17 @@ export function InspectorTab(props: {
           }
         }
         const delta = computeStepDelta(snap.nodes, reqs, snap.current, jump.deltaSeq, baseSeq);
-        const addedNodes = snap.nodes.filter((n) => delta.addedSeqs.includes(n.seq));
-        const topAdded = addedNodes.reduce<SurfaceNode | null>(
-          (best, n) => (nodeEffectiveTokens(n) > (best ? nodeEffectiveTokens(best) : -1) ? n : best),
-          null,
-        );
+        const addedSet = new Set(delta.addedSeqs);
+        const removedSet = new Set(delta.removedSeqs);
+        const pickTopNode = (seqSet: Set<number>): SurfaceNode | null => {
+          let best: SurfaceNode | null = null;
+          for (const n of snap.nodes) {
+            if (!seqSet.has(n.seq)) continue;
+            if (!best || nodeEffectiveTokens(n) > nodeEffectiveTokens(best)) best = n;
+          }
+          return best;
+        };
+        const focusNode = pickTopNode(addedSet) ?? pickTopNode(removedSet);
         setScope('all');
         setFilterType('all');
         setExactFilter(null);
@@ -387,10 +396,13 @@ export function InspectorTab(props: {
         setDeltaTargetSeq(jump.deltaSeq);
         setDeltaMode(true);
         setLimit((prev) => Math.max(prev, Math.max(PAGE_SIZE, delta.addedSeqs.length + delta.removedSeqs.length)));
-        const focusSeq = topAdded?.seq ?? jump.deltaSeq;
-        loadStep(focusSeq, true);
-        setFocusedTarget({ kind: 'step', seq: focusSeq });
-        setPendingScroll({ domId: `insp-step-${focusSeq}`, nonce: jump.nonce });
+        if (focusNode) {
+          loadStep(focusNode.seq, true);
+          setFocusedTarget({ kind: 'step', seq: focusNode.seq });
+          setPendingScrollNonce(jump.nonce);
+        } else {
+          clearJumpFocus();
+        }
         return;
       }
       // Fallback if deltaSeq is not a request step
@@ -412,10 +424,9 @@ export function InspectorTab(props: {
       loadStep(jump.deltaSeq, true);
       if (fallbackIdx >= 0) {
         setFocusedTarget({ kind: 'step', seq: jump.deltaSeq });
-        setPendingScroll({ domId: `insp-step-${jump.deltaSeq}`, nonce: jump.nonce });
+        setPendingScrollNonce(jump.nonce);
       } else {
-        setFocusedTarget(null);
-        setPendingScroll(null);
+        clearJumpFocus();
       }
       return;
     }
@@ -458,16 +469,14 @@ export function InspectorTab(props: {
       loadStep(jump.seq, true);
       if (targetIdx >= 0) {
         setFocusedTarget({ kind: 'step', seq: jump.seq });
-        setPendingScroll({ domId: `insp-step-${jump.seq}`, nonce: jump.nonce });
+        setPendingScrollNonce(jump.nonce);
       } else {
-        setFocusedTarget(null);
-        setPendingScroll(null);
+        clearJumpFocus();
       }
     } else {
-      setFocusedTarget(null);
-      setPendingScroll(null);
+      clearJumpFocus();
     }
-  }, [jump, snap.nodes, snap.requests, snap.current, rulesList, loadStep, loadRule, onConsumeJump]);
+  }, [jump, snap.nodes, snap.requests, snap.current, rulesList, loadStep, loadRule, clearJumpFocus, onConsumeJump]);
 
   const deltaInfo = useMemo(() => {
     if (!deltaMode || snap.requests.length === 0) return null;
@@ -542,22 +551,25 @@ export function InspectorTab(props: {
     return list;
   }, [snap.nodes, scope, filterType, exactFilter, search, sort, deltaInfo]);
 
-  const visible = matchingNodes.slice(0, limit);
+  const visible = useMemo(() => matchingNodes.slice(0, limit), [matchingNodes, limit]);
 
-  // Scroll the jumped step/rule into center view once its DOM node is mounted after filter/scope/limit commits
+  // Dock the jumped step/rule cleanly below the sticky header once its card node is mounted
   useEffect(() => {
-    if (!pendingScroll || pendingScroll.nonce === lastScrolledNonceRef.current) return;
-    const el = document.getElementById(pendingScroll.domId);
+    if (pendingScrollNonce === null || pendingScrollNonce === lastScrolledNonceRef.current) return;
+    const el = focusedCardRef.current;
     if (!el) return;
-    lastScrolledNonceRef.current = pendingScroll.nonce;
-    setFlashActive(true);
+    lastScrolledNonceRef.current = pendingScrollNonce;
+    setPendingScrollNonce(null);
+    setFlashActive(false);
     window.clearTimeout(flashTimerRef.current);
-    flashTimerRef.current = window.setTimeout(() => setFlashActive(false), 1550);
     window.cancelAnimationFrame(scrollRafRef.current);
     scrollRafRef.current = window.requestAnimationFrame(() => {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      if (!el.isConnected) return;
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setFlashActive(true);
+      flashTimerRef.current = window.setTimeout(() => setFlashActive(false), 1550);
     });
-  }, [pendingScroll, visible, matchingRules]);
+  }, [pendingScrollNonce, focusedTarget, visible, matchingRules]);
   const showRulesBanner =
     filterType === 'all' && !deltaMode && !search.trim() && rulesList.length > 0;
   const rulesEstSum = useMemo(() => matchingRules.reduce((a, r) => a + r.estTokens, 0), [matchingRules]);
@@ -588,7 +600,7 @@ export function InspectorTab(props: {
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value);
-                setFocusedTarget(null);
+                clearJumpFocus();
                 setLimit(PAGE_SIZE);
               }}
             />
@@ -598,7 +610,7 @@ export function InspectorTab(props: {
                 className="ci-search-x"
                 onClick={() => {
                   setSearch('');
-                  setFocusedTarget(null);
+                  clearJumpFocus();
                 }}
                 aria-label="清除搜索"
               >
@@ -615,7 +627,7 @@ export function InspectorTab(props: {
             onClick={() => {
               const next = !deltaMode;
               setDeltaMode(next);
-              setFocusedTarget(null);
+              clearJumpFocus();
               if (!next) setLimit(PAGE_SIZE);
               if (next && filterType === 'rules') setFilterType('all');
             }}
@@ -632,7 +644,7 @@ export function InspectorTab(props: {
               value={scope}
               onChange={(e) => {
                 setScope(e.target.value as 'active' | 'all');
-                setFocusedTarget(null);
+                clearJumpFocus();
                 setLimit(PAGE_SIZE);
               }}
             >
@@ -648,7 +660,7 @@ export function InspectorTab(props: {
               value={sort}
               onChange={(e) => {
                 setSort(e.target.value as 'order-desc' | 'order-asc' | 'tokens-desc');
-                setFocusedTarget(null);
+                clearJumpFocus();
                 setLimit(PAGE_SIZE);
               }}
             >
@@ -674,8 +686,14 @@ export function InspectorTab(props: {
             removedCount={deltaInfo.delta.removedSeqs.length}
             netTokens={deltaInfo.delta.netTokens}
             deltaBaseKind={deltaBaseKind}
-            onSelectTarget={setDeltaTargetSeq}
-            onSelectBaseKind={setDeltaBaseKind}
+            onSelectTarget={(seq) => {
+              clearJumpFocus();
+              setDeltaTargetSeq(seq);
+            }}
+            onSelectBaseKind={(kind) => {
+              clearJumpFocus();
+              setDeltaBaseKind(kind);
+            }}
           />
         ) : null}
 
@@ -688,7 +706,7 @@ export function InspectorTab(props: {
               onClick={() => {
                 setFilterType(p.key);
                 setExactFilter(null);
-                setFocusedTarget(null);
+                clearJumpFocus();
                 if (p.key === 'rules') setDeltaMode(false);
                 setLimit(PAGE_SIZE);
               }}
@@ -704,7 +722,7 @@ export function InspectorTab(props: {
               title="点击清除精准工具/Skill 筛选"
               onClick={() => {
                 setExactFilter(null);
-                setFocusedTarget(null);
+                clearJumpFocus();
                 setLimit(PAGE_SIZE);
               }}
             >
@@ -720,7 +738,10 @@ export function InspectorTab(props: {
         <button
           type="button"
           className="ci-rules-banner"
-          onClick={() => setFilterType('rules')}
+          onClick={() => {
+            clearJumpFocus();
+            setFilterType('rules');
+          }}
         >
           <span className="ci-step-cat" style={{ '--cat-c': 'var(--cat-rules)' } as CSSProperties}>
             RULE
@@ -736,13 +757,13 @@ export function InspectorTab(props: {
       {/* Rules Cards */}
       {matchingRules.length > 0 ? (
         <div className="ci-insp-list">
-          {matchingRules.map((rule, idx) => {
+          {matchingRules.map((rule) => {
             const detail = activeExpandedRules.get(rule.path);
             const isFocusedRule = focusedTarget?.kind === 'rule' && focusedTarget.path === rule.path;
             return (
               <div
                 key={rule.path}
-                id={`insp-rule-${idx}`}
+                ref={isFocusedRule ? focusedCardRef : undefined}
                 className={`ci-step-card ${isFocusedRule ? 'focused' : ''} ${isFocusedRule && flashActive ? 'flash' : ''}`}
               >
                 <button
@@ -750,7 +771,7 @@ export function InspectorTab(props: {
                   className="ci-step-summary"
                   aria-expanded={Boolean(detail)}
                   onClick={() => {
-                    setFocusedTarget(null);
+                    clearJumpFocus();
                     loadRule(rule.path);
                   }}
                 >
@@ -830,7 +851,7 @@ export function InspectorTab(props: {
                   return (
                     <div
                       key={n.seq}
-                      id={`insp-step-${n.seq}`}
+                      ref={isFocusedStep ? focusedCardRef : undefined}
                       className={`ci-step-card ${isAdded ? 'delta-add' : ''} ${isRemoved ? 'delta-del' : ''} ${isFocusedStep ? 'focused' : ''} ${isFocusedStep && flashActive ? 'flash' : ''}`}
                     >
                       <button
@@ -838,7 +859,7 @@ export function InspectorTab(props: {
                         className="ci-step-summary"
                         aria-expanded={Boolean(detail)}
                         onClick={() => {
-                          setFocusedTarget(null);
+                          clearJumpFocus();
                           loadStep(n.seq);
                         }}
                       >

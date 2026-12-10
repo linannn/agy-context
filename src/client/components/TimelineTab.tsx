@@ -106,11 +106,13 @@ export function TimelineTab(props: {
   const chartCardRef = useRef<HTMLElement | null>(null);
   const eventsCardRef = useRef<HTMLElement | null>(null);
   const eventsFlashTimerRef = useRef<number>(0);
+  const eventsScrollRafRef = useRef<number>(0);
   const lastJumpNonceRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
       window.clearTimeout(eventsFlashTimerRef.current);
+      window.cancelAnimationFrame(eventsScrollRafRef.current);
     };
   }, []);
 
@@ -138,6 +140,9 @@ export function TimelineTab(props: {
     setEventsOpen(true);
     setEventsScope('notable');
     setEventsShowAll(false);
+    setEventsFlash(false);
+    window.clearTimeout(eventsFlashTimerRef.current);
+    window.cancelAnimationFrame(eventsScrollRafRef.current);
   }, [snap.conversationId]);
 
   const selectRangePreset = (next: Exclude<ChartRangePreset, 'custom'>) => {
@@ -152,11 +157,13 @@ export function TimelineTab(props: {
     if (jump.target === 'events') {
       setEventsOpen(true);
       setEventsScope('notable');
-      setEventsFlash(true);
+      setEventsFlash(false);
       window.clearTimeout(eventsFlashTimerRef.current);
-      eventsFlashTimerRef.current = window.setTimeout(() => setEventsFlash(false), 1550);
-      requestAnimationFrame(() => {
+      window.cancelAnimationFrame(eventsScrollRafRef.current);
+      eventsScrollRafRef.current = window.requestAnimationFrame(() => {
         eventsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        setEventsFlash(true);
+        eventsFlashTimerRef.current = window.setTimeout(() => setEventsFlash(false), 1550);
       });
     }
   }, [jump, onConsumeJump]);
