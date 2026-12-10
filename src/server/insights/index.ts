@@ -407,14 +407,24 @@ export function syncSessionIntoInsights(
   const existing = indexMap.get(id);
   if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
     const meta = peekCachedConvMeta(id);
-    const wsRoot = snap.summary.workspaceRoot || existing.workspaceRoot || undefined;
+    const freshWsRoot = snap.summary.workspaceRoot || undefined;
+    const existingWsGone = Boolean(existing.workspaceRoot && !existsSync(existing.workspaceRoot));
+    const staleFallbackWs =
+      existingWsGone &&
+      (!freshWsRoot ||
+        freshWsRoot === existing.workspaceRoot ||
+        existing.workspaceRoot!.startsWith(`${freshWsRoot.replace(/\/+$/, '')}/`));
+    const wsRoot = staleFallbackWs ? existing.workspaceRoot : freshWsRoot || existing.workspaceRoot || undefined;
     let dirty = false;
+    let wsRootChanged = false;
     if (wsRoot && existing.workspaceRoot !== wsRoot) {
       existing.workspaceRoot = wsRoot;
+      wsRootChanged = true;
       dirty = true;
     }
-    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
-    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    const projSeed = wsRootChanged ? wsRoot : existing.projectPath || wsRoot;
+    if (meta?.projectId && projSeed) registerProjectName(meta.projectId, projSeed, false);
+    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, projSeed, false);
     if (
       proj.id !== '__unlinked__' &&
       (!existing.projectName ||

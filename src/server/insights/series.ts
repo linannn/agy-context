@@ -67,8 +67,9 @@ export function resolveSubagentOwnership(params: {
     if (isDeleted) deletedIds.add(id);
     const meta = isDeleted ? undefined : convMetaMap.get(id);
     const pid = meta?.projectId || s.projectId;
-    if (!isDeleted && pid && s.workspaceRoot) {
-      registerProjectName(pid, s.workspaceRoot, false);
+    const projSeed = s.projectPath || s.workspaceRoot;
+    if (!isDeleted && pid && projSeed) {
+      registerProjectName(pid, projSeed, false);
     }
     const metaParentId = sanitizeParentId(meta?.parentConversationId, id);
     const isKnownTopLevel = !isDeleted && !metaParentId && isKnownTopLevelConversation(id);

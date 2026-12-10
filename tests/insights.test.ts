@@ -2822,7 +2822,7 @@ test('buildInsightsSnapshot slices cross-day session card metrics in today range
   }
 });
 
-test('sibling Git worktree merges into main repo project in Insights while submodule stays separate', async () => {
+test('sibling Git worktree merges into main repo project and survives removal while nested submodules stay separate', async () => {
   const root = mkdtempSync(join(process.cwd(), '.agy-test-wt-sibling-'));
   const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
@@ -2836,13 +2836,17 @@ test('sibling Git worktree merges into main repo project in Insights while submo
     const mainRepo = join(root, 'my-repo');
     const siblingWt = join(root, 'my-repo-feat');
     const relWt = join(root, 'my-repo-rel');
+    const nestedWt = join(mainRepo, '.worktrees', 'topic');
     const subMod = join(mainRepo, 'vendor', 'lib-a');
+    const nestedSubMod = join(nestedWt, 'vendor', 'lib-b');
 
     mkdirSync(join(mainRepo, '.git', 'worktrees', 'my-repo-feat'), { recursive: true });
     mkdirSync(join(mainRepo, '.git', 'worktrees', 'my-repo-rel'), { recursive: true });
+    mkdirSync(join(mainRepo, '.git', 'worktrees', 'topic', 'modules', 'vendor', 'lib-b'), { recursive: true });
     mkdirSync(join(mainRepo, '.git', 'modules', 'lib-a'), { recursive: true });
     writeFileSync(join(mainRepo, '.git', 'worktrees', 'my-repo-feat', 'commondir'), '../..\n');
     writeFileSync(join(mainRepo, '.git', 'worktrees', 'my-repo-rel', 'commondir'), '../..\n');
+    writeFileSync(join(mainRepo, '.git', 'worktrees', 'topic', 'commondir'), '../..\n');
     writeFileSync(join(mainRepo, 'index.ts'), 'export const main = 1;\n');
 
     mkdirSync(siblingWt, { recursive: true });
@@ -2853,15 +2857,26 @@ test('sibling Git worktree merges into main repo project in Insights while submo
     writeFileSync(join(relWt, '.git'), 'gitdir: ../my-repo/.git/worktrees/my-repo-rel\n');
     writeFileSync(join(relWt, 'index.ts'), 'export const rel = 3;\n');
 
-    // Submodule uses `.git` file without `commondir` and must NOT collapse into parent repo
+    mkdirSync(nestedWt, { recursive: true });
+    writeFileSync(join(nestedWt, '.git'), 'gitdir: ../../.git/worktrees/topic\n');
+    writeFileSync(join(nestedWt, 'index.ts'), 'export const nested = 4;\n');
+
+    // Submodules use `.git` files without `commondir` and must NOT collapse into parent repo,
+    // even when nested inside `.worktrees/<topic>/...`.
     mkdirSync(subMod, { recursive: true });
     writeFileSync(join(subMod, '.git'), 'gitdir: ../../.git/modules/lib-a\n');
-    writeFileSync(join(subMod, 'index.ts'), 'export const sub = 4;\n');
+    writeFileSync(join(subMod, 'index.ts'), 'export const sub = 5;\n');
+
+    mkdirSync(nestedSubMod, { recursive: true });
+    writeFileSync(join(nestedSubMod, '.git'), 'gitdir: ../../../../.git/worktrees/topic/modules/vendor/lib-b\n');
+    writeFileSync(join(nestedSubMod, 'index.ts'), 'export const nestedSub = 6;\n');
 
     assert.equal(canonicalProjectPathFromWorkspaceRoot(mainRepo), mainRepo);
     assert.equal(canonicalProjectPathFromWorkspaceRoot(siblingWt), mainRepo);
     assert.equal(canonicalProjectPathFromWorkspaceRoot(relWt), mainRepo);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(nestedWt), mainRepo);
     assert.equal(canonicalProjectPathFromWorkspaceRoot(subMod), subMod);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(nestedSubMod), nestedSubMod);
 
     const appData = join(root, 'app');
     const now = Date.now();
@@ -2869,8 +2884,9 @@ test('sibling Git worktree merges into main repo project in Insights while submo
     const writeSession = (convId: string, filePath: string, inputTokens: number) => {
       const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
       mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'transcript.jsonl');
       writeFileSync(
-        join(dir, 'transcript.jsonl'),
+        file,
         [
           { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(30_000), content: 'read file' },
           {
@@ -2888,12 +2904,17 @@ test('sibling Git worktree merges into main repo project in Insights while submo
           .map((r) => JSON.stringify(r))
           .join('\n') + '\n',
       );
+      return file;
     };
 
     const mainConv = 'bbbb9999-9999-4999-8999-000000000001';
     const wtConv = 'bbbb9999-9999-4999-8999-000000000002';
+    const nestedWtConv = 'bbbb9999-9999-4999-8999-000000000003';
+    const nestedSubConv = 'bbbb9999-9999-4999-8999-000000000004';
     writeSession(mainConv, join(mainRepo, 'index.ts'), 100);
-    writeSession(wtConv, join(siblingWt, 'index.ts'), 200);
+    const wtTranscript = writeSession(wtConv, join(siblingWt, 'index.ts'), 200);
+    writeSession(nestedWtConv, join(nestedWt, 'index.ts'), 150);
+    writeSession(nestedSubConv, join(nestedSubMod, 'index.ts'), 300);
 
     let ins = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
     for (let attempt = 0; attempt < 20 && ins.backfill.running; attempt++) {
@@ -2901,19 +2922,72 @@ test('sibling Git worktree merges into main repo project in Insights while submo
       ins = buildInsightsSnapshot([appData], { preset: '7d' });
     }
 
-    assert.equal(ins.projects.length, 1, 'main repo and sibling worktree must merge into a single project');
-    assert.equal(ins.projects[0].key, mainRepo);
-    assert.equal(ins.projects[0].name, 'my-repo');
-    assert.equal(ins.projects[0].sessions, 2);
-    assert.equal(ins.projects[0].tokens, 320);
+    assert.equal(ins.projects.length, 2, 'worktrees merge into main repo while nested submodule stays separate');
+    const mainProj = ins.projects.find((p) => p.key === mainRepo);
+    const subProj = ins.projects.find((p) => p.key === nestedSubMod);
+    assert.ok(mainProj && subProj);
+    assert.equal(mainProj.name, 'my-repo');
+    assert.equal(mainProj.sessions, 3);
+    assert.equal(mainProj.tokens, 480);
+    assert.equal(subProj.name, 'lib-b');
+    assert.equal(subProj.sessions, 1);
+    assert.equal(subProj.tokens, 310);
 
-    const mainSess = ins.sessions.find((s) => s.id === mainConv);
     const wtSess = ins.sessions.find((s) => s.id === wtConv);
-    assert.ok(mainSess && wtSess);
-    assert.equal(mainSess.projectKey, mainRepo);
+    const nestedWtSess = ins.sessions.find((s) => s.id === nestedWtConv);
+    const nestedSubSess = ins.sessions.find((s) => s.id === nestedSubConv);
+    assert.ok(wtSess && nestedWtSess && nestedSubSess);
     assert.equal(wtSess.projectKey, mainRepo);
-    assert.equal(mainSess.project, 'my-repo');
-    assert.equal(wtSess.project, 'my-repo');
+    assert.equal(wtSess.projectPath, mainRepo);
+    assert.equal(nestedWtSess.projectKey, mainRepo);
+    assert.equal(nestedSubSess.projectKey, nestedSubMod);
+    assert.equal(nestedSubSess.project, 'lib-b');
+
+    // Remove the sibling worktree on disk, then verify in-memory refresh, syncSessionIntoInsights,
+    // and full disk-cache reload all keep the historical worktree session grouped with mainRepo.
+    await flushInsightsDiskCacheForTests();
+    rmSync(siblingWt, { recursive: true, force: true });
+
+    const afterRemove = buildInsightsSnapshot([appData], { preset: '7d' });
+    const mainAfterRemove = afterRemove.projects.find((p) => p.key === mainRepo);
+    assert.equal(afterRemove.projects.length, 2);
+    assert.equal(mainAfterRemove?.sessions, 3);
+    assert.equal(mainAfterRemove?.tokens, 480);
+
+    const wtSnap = analyzeConversation(appData, wtConv, { includeLocalConfig: false });
+    assert.ok(wtSnap);
+    const wtStat = statSync(wtTranscript);
+    syncSessionIntoInsights(appData, wtConv, wtSnap, wtStat.mtimeMs, wtStat.size, [appData]);
+
+    // Manual forceRefresh re-indexes all sessions; removed sibling worktree must keep its mainRepo attribution.
+    let afterForce = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    for (let attempt = 0; attempt < 20 && afterForce.backfill.running; attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+      afterForce = buildInsightsSnapshot([appData], { preset: '7d' });
+    }
+    const mainAfterForce = afterForce.projects.find((p) => p.key === mainRepo);
+    const forcedWtSess = afterForce.sessions.find((s) => s.id === wtConv);
+    assert.equal(afterForce.projects.length, 2, 'forceRefresh must not split removed sibling worktree out');
+    assert.equal(mainAfterForce?.sessions, 3);
+    assert.equal(mainAfterForce?.tokens, 480);
+    assert.equal(forcedWtSess?.projectKey, mainRepo);
+    assert.equal(forcedWtSess?.project, 'my-repo');
+    assert.equal(forcedWtSess?.projectPath, mainRepo);
+    await flushInsightsDiskCacheForTests();
+
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    invalidateConversationDirCache();
+
+    const afterReload = buildInsightsSnapshot([appData], { preset: '7d' });
+    const mainAfterReload = afterReload.projects.find((p) => p.key === mainRepo);
+    const reloadedWtSess = afterReload.sessions.find((s) => s.id === wtConv);
+    assert.equal(afterReload.projects.length, 2, 'reloaded disk cache must not split removed sibling worktree out');
+    assert.equal(mainAfterReload?.sessions, 3);
+    assert.equal(mainAfterReload?.tokens, 480);
+    assert.equal(reloadedWtSess?.projectKey, mainRepo);
+    assert.equal(reloadedWtSess?.project, 'my-repo');
+    assert.equal(reloadedWtSess?.projectPath, mainRepo);
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();

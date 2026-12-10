@@ -224,7 +224,10 @@ export function aggregateInsightsRange(params: {
     const meta = isDeleted ? undefined : convMetaMap.get(s.id);
     const running = !isDeleted && meta?.runState === 'RUN_STATE_RUNNING';
     const archived = !isDeleted && meta?.archived === true;
-    const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.workspaceRoot);
+    // Tradeoff: re-canonicalizing `s.projectPath` lets pre-canonical v12 cache entries upgrade
+    // in place without a v13 migration; a deleted `.worktrees/<topic>` submodule may therefore
+    // fall back to its parent repo via the `.worktrees` path heuristic.
+    const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.projectPath || s.workspaceRoot);
     const proj =
       rawProj.id !== '__unlinked__'
         ? rawProj
@@ -623,7 +626,7 @@ export function aggregateInsightsRange(params: {
       title,
       project,
       projectKey,
-      projectId: meta?.projectId || s.workspaceRoot || undefined,
+      projectId: meta?.projectId || s.projectId || proj.path || s.workspaceRoot || undefined,
       projectPath: proj.path,
       createdAt: s.createdAt,
       updatedAt: hasRollup ? Math.max(s.updatedAt, rollup!.latestUpdatedAt) : s.updatedAt,

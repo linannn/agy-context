@@ -460,7 +460,7 @@ function memberHueOf(index, isRoot) {
 }
 
 // src/server/insights/index.ts
-import { accessSync, constants, existsSync as existsSync4, mkdirSync, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync5, mkdirSync, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
 import { dirname as dirname3, join as join7 } from "node:path";
@@ -1169,27 +1169,29 @@ function readSmallTextFile(p) {
     return null;
   }
 }
-function resolveWorktreeMainRepo(worktreeRoot, home) {
-  const dotGitText = readSmallTextFile(join4(worktreeRoot, ".git"));
+function resolveGitFileProjectRoot(root, home) {
+  const dotGitText = readSmallTextFile(join4(root, ".git"));
   if (!dotGitText) return null;
   const match = dotGitText.match(/^\s*gitdir:\s*(.+?)\s*$/m);
   if (!match?.[1]) return null;
-  const gitDir = resolve(worktreeRoot, match[1]);
+  const gitDir = resolve(root, match[1]);
   const commonRaw = readSmallTextFile(join4(gitDir, "commondir"))?.trim();
-  if (!commonRaw) return null;
-  const commonDir = resolve(gitDir, commonRaw).replace(/\/+$/, "");
-  if (basename3(commonDir) !== ".git" || !isDirectorySafe(commonDir)) return null;
-  const mainRepo = dirname2(commonDir).replace(/\/+$/, "");
-  if (!mainRepo || mainRepo === home) return null;
-  return isDirectorySafe(mainRepo) ? mainRepo : null;
+  if (commonRaw) {
+    const commonDir = resolve(gitDir, commonRaw).replace(/\/+$/, "");
+    if (basename3(commonDir) === ".git" && isDirectorySafe(commonDir)) {
+      const mainRepo = dirname2(commonDir).replace(/\/+$/, "");
+      if (mainRepo && mainRepo !== home && isDirectorySafe(mainRepo)) return mainRepo;
+    }
+  }
+  return isDirectorySafe(gitDir) ? root : null;
 }
 function canonicalProjectPathFromWorkspaceRoot(rootPath) {
   const clean = rootPath.replace(/\/+$/, "");
   if (!clean) return "";
   if (isDirectorySafe(join4(clean, ".git"))) return clean;
   const home = homedir2().replace(/\/+$/, "");
-  const linkedMainRepo = resolveWorktreeMainRepo(clean, home);
-  if (linkedMainRepo) return linkedMainRepo;
+  const gitFileRoot = resolveGitFileProjectRoot(clean, home);
+  if (gitFileRoot) return gitFileRoot;
   const segs = clean.split("/");
   for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
     const seg = segs[wtIdx];
@@ -1205,21 +1207,17 @@ function canonicalProjectPathFromWorkspaceRoot(rootPath) {
   }
   return clean;
 }
-function projectNameFromWorkspaceRoot(rootPath) {
-  const canon = canonicalProjectPathFromWorkspaceRoot(rootPath);
-  if (!canon) return "";
-  return basename3(canon) || canon;
-}
 var MAX_DIR_ASCEND_DEPTH = 24;
 function registerProjectName(projectId, workspaceRoot, authoritative = false) {
   if (!projectId || !workspaceRoot) return;
-  const name = projectNameFromWorkspaceRoot(workspaceRoot);
+  const canon = canonicalProjectPathFromWorkspaceRoot(workspaceRoot);
+  const name = canon ? basename3(canon) || canon : "";
   if (!name) return;
   const prev = projectRegistry.get(projectId);
-  const promotesToAncestorRoot = Boolean(prev?.path) && prev.path !== workspaceRoot && isUnderDir(prev.path, workspaceRoot);
+  const promotesToAncestorRoot = Boolean(prev?.path) && prev.path !== canon && isUnderDir(prev.path, canon);
   if (!prev || promotesToAncestorRoot || authoritative && !prev.authoritative) {
     projectRegistry.delete(projectId);
-    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative: authoritative || Boolean(prev?.authoritative) });
+    projectRegistry.set(projectId, { name, path: canon, authoritative: authoritative || Boolean(prev?.authoritative) });
     if (projectRegistry.size > PROJECT_REGISTRY_MAX) {
       const oldest = projectRegistry.keys().next().value;
       if (oldest !== void 0) projectRegistry.delete(oldest);
@@ -1230,9 +1228,10 @@ function resolveProjectDisplay(projectId, workspaceRoot, authoritative = false) 
   const pid = (projectId || "").trim();
   const root = (workspaceRoot || "").trim();
   if (root) {
-    const name = projectNameFromWorkspaceRoot(root);
-    if (pid) registerProjectName(pid, root, authoritative);
-    if (name) return { id: pid || root, name, path: root };
+    const canon = canonicalProjectPathFromWorkspaceRoot(root);
+    const name = canon ? basename3(canon) || canon : "";
+    if (pid) registerProjectName(pid, canon || root, authoritative);
+    if (name) return { id: pid || canon || root, name, path: canon || root };
   }
   if (pid) {
     const hit = projectRegistry.get(pid);
@@ -4518,6 +4517,9 @@ function resolveRange(preset, customFrom, customTo, now = /* @__PURE__ */ new Da
   return { from: "2000-01-01", to: today, sliceByDay: false, isCustomValid: false };
 }
 
+// src/server/insights/sessionStats.ts
+import { existsSync as existsSync4 } from "node:fs";
+
 // src/server/insights/subagentUsage.ts
 import { existsSync as existsSync3, readFileSync as readFileSync4 } from "node:fs";
 import { join as join6 } from "node:path";
@@ -5179,14 +5181,20 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     childIdSet.add(cid);
   }
   const childIds = [...childIdSet];
-  const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0;
-  if (meta?.projectId && wsRoot) {
-    registerProjectName(meta.projectId, wsRoot, false);
+  const freshWsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || void 0;
+  const existingWsGone = Boolean(existing?.workspaceRoot && !existsSync4(existing.workspaceRoot));
+  const staleFallbackWs = existingWsGone && (!freshWsRoot || freshWsRoot === existing.workspaceRoot || existing.workspaceRoot.startsWith(`${freshWsRoot.replace(/\/+$/, "")}/`));
+  const wsRoot = staleFallbackWs ? existing.workspaceRoot : freshWsRoot || existing?.workspaceRoot || void 0;
+  const preserveExistingProj = Boolean(existing?.projectPath) && (!freshWsRoot || freshWsRoot === existing?.workspaceRoot || staleFallbackWs);
+  const projSeed = preserveExistingProj ? existing.projectPath : wsRoot;
+  const effectivePid = meta?.projectId || existing?.projectId;
+  if (effectivePid && projSeed) {
+    registerProjectName(effectivePid, projSeed, false);
   }
-  const proj = resolveProjectDisplay(meta?.projectId, wsRoot, false);
-  const projectId = meta?.projectId || void 0;
-  const projectName = proj.id !== "__unlinked__" ? proj.name : void 0;
-  const projectPath = proj.path || wsRoot || void 0;
+  const proj = resolveProjectDisplay(effectivePid, projSeed, false);
+  const projectId = effectivePid || void 0;
+  const projectName = proj.id !== "__unlinked__" ? proj.name : existing?.projectName;
+  const projectPath = proj.path || existing?.projectPath || wsRoot || void 0;
   return {
     id,
     mtime,
@@ -5251,8 +5259,9 @@ function resolveSubagentOwnership(params) {
     if (isDeleted) deletedIds.add(id);
     const meta = isDeleted ? void 0 : convMetaMap.get(id);
     const pid = meta?.projectId || s.projectId;
-    if (!isDeleted && pid && s.workspaceRoot) {
-      registerProjectName(pid, s.workspaceRoot, false);
+    const projSeed = s.projectPath || s.workspaceRoot;
+    if (!isDeleted && pid && projSeed) {
+      registerProjectName(pid, projSeed, false);
     }
     const metaParentId = sanitizeParentId(meta?.parentConversationId, id);
     const isKnownTopLevel = !isDeleted && !metaParentId && isKnownTopLevelConversation(id);
@@ -5752,7 +5761,7 @@ function aggregateInsightsRange(params) {
     const meta = isDeleted ? void 0 : convMetaMap.get(s.id);
     const running = !isDeleted && meta?.runState === "RUN_STATE_RUNNING";
     const archived = !isDeleted && meta?.archived === true;
-    const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.workspaceRoot);
+    const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.projectPath || s.workspaceRoot);
     const proj = rawProj.id !== "__unlinked__" ? rawProj : s.projectName ? { id: s.projectId || s.projectPath || s.projectName, name: s.projectName, path: s.projectPath } : rawProj;
     const title = meta?.title || s.firstSnippet.slice(0, 80) || s.id.slice(0, 8);
     if (!isDeleted && rawProj.id !== "__unlinked__") {
@@ -6118,7 +6127,7 @@ function aggregateInsightsRange(params) {
       title,
       project,
       projectKey,
-      projectId: meta?.projectId || s.workspaceRoot || void 0,
+      projectId: meta?.projectId || s.projectId || proj.path || s.workspaceRoot || void 0,
       projectPath: proj.path,
       createdAt: s.createdAt,
       updatedAt: hasRollup ? Math.max(s.updatedAt, rollup.latestUpdatedAt) : s.updatedAt,
@@ -6299,7 +6308,7 @@ function loadDiskCacheOnce(appDataDirs) {
   backfillState.loadedDisk = true;
   const p = cacheFilePath(12);
   try {
-    if (existsSync4(p)) {
+    if (existsSync5(p)) {
       const parsed = JSON.parse(readFileSync5(p, "utf-8"));
       if (parsed?.version === 12 && isPlainObj(parsed.sessions)) {
         for (const [id, entry] of Object.entries(parsed.sessions)) {
@@ -6312,7 +6321,7 @@ function loadDiskCacheOnce(appDataDirs) {
     }
     for (const legacyVer of [11, 10, 9, 8, 7]) {
       const legacyPath = cacheFilePath(legacyVer);
-      if (!existsSync4(legacyPath)) continue;
+      if (!existsSync5(legacyPath)) continue;
       try {
         const legacy = JSON.parse(readFileSync5(legacyPath, "utf-8"));
         if (legacy?.version !== legacyVer || !isPlainObj(legacy.sessions)) continue;
@@ -6507,14 +6516,20 @@ function syncSessionIntoInsights(appData, id, snap, mtime, size, appDataDirs) {
   const existing = indexMap.get(id);
   if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
     const meta = peekCachedConvMeta(id);
-    const wsRoot = snap.summary.workspaceRoot || existing.workspaceRoot || void 0;
+    const freshWsRoot = snap.summary.workspaceRoot || void 0;
+    const existingWsGone = Boolean(existing.workspaceRoot && !existsSync5(existing.workspaceRoot));
+    const staleFallbackWs = existingWsGone && (!freshWsRoot || freshWsRoot === existing.workspaceRoot || existing.workspaceRoot.startsWith(`${freshWsRoot.replace(/\/+$/, "")}/`));
+    const wsRoot = staleFallbackWs ? existing.workspaceRoot : freshWsRoot || existing.workspaceRoot || void 0;
     let dirty = false;
+    let wsRootChanged = false;
     if (wsRoot && existing.workspaceRoot !== wsRoot) {
       existing.workspaceRoot = wsRoot;
+      wsRootChanged = true;
       dirty = true;
     }
-    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
-    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    const projSeed = wsRootChanged ? wsRoot : existing.projectPath || wsRoot;
+    if (meta?.projectId && projSeed) registerProjectName(meta.projectId, projSeed, false);
+    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, projSeed, false);
     if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || proj.path && existing.projectPath !== proj.path || meta?.projectId && existing.projectId !== meta.projectId)) {
       existing.projectName = proj.name;
       if (proj.path) existing.projectPath = proj.path;
@@ -6556,7 +6571,7 @@ function areBrainsReadable(appDataDirs) {
   let foundAny = false;
   for (const d of appDataDirs) {
     const brainDir = join7(d, "brain");
-    if (!existsSync4(brainDir)) continue;
+    if (!existsSync5(brainDir)) continue;
     try {
       if (!statSync5(brainDir).isDirectory()) return false;
       accessSync(brainDir, constants.R_OK);
@@ -6805,7 +6820,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
 }
 
 // src/server/fleet/swarmIndex.ts
-import { existsSync as existsSync5, readdirSync as readdirSync4, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
+import { existsSync as existsSync6, readdirSync as readdirSync4, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join as join8 } from "node:path";
 var swarmScanCache = /* @__PURE__ */ new Map();
@@ -6851,7 +6866,7 @@ async function brainDirsMtimeSigAsync(appDataDirs) {
 }
 function readJsonSafe(path) {
   try {
-    if (!existsSync5(path)) return null;
+    if (!existsSync6(path)) return null;
     return JSON.parse(readFileSync6(path, "utf-8"));
   } catch {
     return null;
@@ -6913,7 +6928,7 @@ function scanSwarmIndexSync(appDataDirs, dirKey) {
       if (!ID_RE.test(id)) continue;
       const swarmDir = join8(appData, "brain", id, ".system_generated", "swarm");
       const mPath = join8(swarmDir, "members.json");
-      if (!existsSync5(mPath)) continue;
+      if (!existsSync6(mPath)) continue;
       const membersFile = readJsonSafe(mPath);
       if (!membersFile || !isPlainRecord(membersFile.members)) continue;
       registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
@@ -7087,7 +7102,7 @@ function getSwarmViewCandidatePaths(swarm) {
 }
 
 // src/server/fleet/events.ts
-import { existsSync as existsSync6, readFileSync as readFileSync7 } from "node:fs";
+import { existsSync as existsSync7, readFileSync as readFileSync7 } from "node:fs";
 import { join as join9 } from "node:path";
 var TERMINAL_STEP_STATUSES = /* @__PURE__ */ new Set(["CANCELLED", "CANCELED", "ABORTED", "ERROR", "FAILED"]);
 var MESSAGE_HEADER_RE = /(?:^\s*|<SYSTEM_MESSAGE>\s*)\[Message\]([^\r\n]*)/i;
@@ -7275,7 +7290,7 @@ function collectFleetEventsAndTasks(params) {
   }
   if (swarm) {
     const boardPath = join9(swarm.swarmDir, "board.jsonl");
-    if (existsSync6(boardPath)) {
+    if (existsSync7(boardPath)) {
       try {
         const lines = readFileSync7(boardPath, "utf-8").split("\n").filter((l) => l.trim());
         const seenBoardIds = /* @__PURE__ */ new Set();
@@ -7319,7 +7334,7 @@ function collectFleetEventsAndTasks(params) {
       }
     }
     const viewCandidates = swarmViewPaths && swarmViewPaths.length > 0 ? swarmViewPaths : [join9(swarm.swarmDir, "view.json")];
-    const chosenViewPath = viewCandidates.find((p) => existsSync6(p)) || viewCandidates[0];
+    const chosenViewPath = viewCandidates.find((p) => existsSync7(p)) || viewCandidates[0];
     const viewFile = readJsonSafe(chosenViewPath);
     if (isPlainRecord(viewFile) && Array.isArray(viewFile.workstreams)) {
       const seenWsIds = /* @__PURE__ */ new Set();
@@ -7731,7 +7746,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
 }
 
 // src/server/cacheGuardConfig.ts
-import { existsSync as existsSync7, mkdirSync as mkdirSync2, readFileSync as readFileSync8, statSync as statSync8 } from "node:fs";
+import { existsSync as existsSync8, mkdirSync as mkdirSync2, readFileSync as readFileSync8, statSync as statSync8 } from "node:fs";
 import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
 import { basename as basename5, dirname as dirname4, join as join11 } from "node:path";
@@ -7766,7 +7781,7 @@ function cacheGuardConfigPath(env = process.env) {
 }
 function readCacheGuardSettingsSync(configFilePath) {
   const p = configFilePath || cacheGuardConfigPath();
-  if (!existsSync7(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
+  if (!existsSync8(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
   try {
     const parsed = JSON.parse(readFileSync8(p, "utf-8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
@@ -7831,7 +7846,7 @@ function updateCacheGuardSettings(patch) {
 }
 
 // src/server/prefs.ts
-import { existsSync as existsSync8, mkdirSync as mkdirSync3, readFileSync as readFileSync9 } from "node:fs";
+import { existsSync as existsSync9, mkdirSync as mkdirSync3, readFileSync as readFileSync9 } from "node:fs";
 import { rename as rename3, unlink as unlink3, writeFile as writeFile3 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
 import { dirname as dirname5, join as join12 } from "node:path";
@@ -7866,7 +7881,7 @@ function loadPrefsOnce() {
   if (loadedDisk && cachedPrefs) return cachedPrefs;
   loadedDisk = true;
   const p = prefsFilePath();
-  if (existsSync8(p)) {
+  if (existsSync9(p)) {
     try {
       const parsed = JSON.parse(readFileSync9(p, "utf-8"));
       if (parsed && parsed.version === 1 && Array.isArray(parsed.selectedQuotaBucketIds)) {
@@ -7958,7 +7973,7 @@ async function updateUiPrefs(patch) {
 
 // src/server/usage.ts
 import { execFile } from "node:child_process";
-import { accessSync as accessSync2, constants as constants2, existsSync as existsSync9, mkdirSync as mkdirSync4, readFileSync as readFileSync10, statSync as statSync9 } from "node:fs";
+import { accessSync as accessSync2, constants as constants2, existsSync as existsSync10, mkdirSync as mkdirSync4, readFileSync as readFileSync10, statSync as statSync9 } from "node:fs";
 import { rename as rename4, unlink as unlink4, writeFile as writeFile4 } from "node:fs/promises";
 import { homedir as homedir7 } from "node:os";
 import { dirname as dirname6, join as join13 } from "node:path";
@@ -8267,7 +8282,7 @@ function loadUsageCacheOnce() {
   loadedDisk2 = true;
   const p = usageCachePath();
   try {
-    if (!existsSync9(p)) return;
+    if (!existsSync10(p)) return;
     const parsed = JSON.parse(readFileSync10(p, "utf-8"));
     if (parsed?.version === 1) {
       const clean = sanitizeCachedUsage(parsed.snapshot);

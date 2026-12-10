@@ -145,20 +145,24 @@ function readSmallTextFile(p: string): string | null {
   }
 }
 
-function resolveWorktreeMainRepo(worktreeRoot: string, home: string): string | null {
-  const dotGitText = readSmallTextFile(join(worktreeRoot, '.git'));
+function resolveGitFileProjectRoot(root: string, home: string): string | null {
+  const dotGitText = readSmallTextFile(join(root, '.git'));
   if (!dotGitText) return null;
   const match = dotGitText.match(/^\s*gitdir:\s*(.+?)\s*$/m);
   if (!match?.[1]) return null;
-  const gitDir = resolve(worktreeRoot, match[1]);
+  const gitDir = resolve(root, match[1]);
   // Linked git worktrees always record `commondir` (submodules do not), preventing false merges.
   const commonRaw = readSmallTextFile(join(gitDir, 'commondir'))?.trim();
-  if (!commonRaw) return null;
-  const commonDir = resolve(gitDir, commonRaw).replace(/\/+$/, '');
-  if (basename(commonDir) !== '.git' || !isDirectorySafe(commonDir)) return null;
-  const mainRepo = dirname(commonDir).replace(/\/+$/, '');
-  if (!mainRepo || mainRepo === home) return null;
-  return isDirectorySafe(mainRepo) ? mainRepo : null;
+  if (commonRaw) {
+    const commonDir = resolve(gitDir, commonRaw).replace(/\/+$/, '');
+    if (basename(commonDir) === '.git' && isDirectorySafe(commonDir)) {
+      const mainRepo = dirname(commonDir).replace(/\/+$/, '');
+      if (mainRepo && mainRepo !== home && isDirectorySafe(mainRepo)) return mainRepo;
+    }
+  }
+  // An existing gitdir without a main-repo `.git` commondir (e.g. a submodule inside `.worktrees`)
+  // owns independent Git metadata and must not fall through to ancestor `.worktrees` path folding.
+  return isDirectorySafe(gitDir) ? root : null;
 }
 
 export function canonicalProjectPathFromWorkspaceRoot(rootPath: string): string {
@@ -167,8 +171,8 @@ export function canonicalProjectPathFromWorkspaceRoot(rootPath: string): string 
   // An existing standalone git repo has a `.git` directory; real git worktrees use a `.git` file.
   if (isDirectorySafe(join(clean, '.git'))) return clean;
   const home = homedir().replace(/\/+$/, '');
-  const linkedMainRepo = resolveWorktreeMainRepo(clean, home);
-  if (linkedMainRepo) return linkedMainRepo;
+  const gitFileRoot = resolveGitFileProjectRoot(clean, home);
+  if (gitFileRoot) return gitFileRoot;
   const segs = clean.split('/');
   for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
     const seg = segs[wtIdx];
@@ -199,14 +203,15 @@ export function registerProjectName(
   authoritative = false,
 ): void {
   if (!projectId || !workspaceRoot) return;
-  const name = projectNameFromWorkspaceRoot(workspaceRoot);
+  const canon = canonicalProjectPathFromWorkspaceRoot(workspaceRoot);
+  const name = canon ? basename(canon) || canon : '';
   if (!name) return;
   const prev = projectRegistry.get(projectId);
   const promotesToAncestorRoot =
-    Boolean(prev?.path) && prev!.path !== workspaceRoot && isUnderDir(prev!.path, workspaceRoot);
+    Boolean(prev?.path) && prev!.path !== canon && isUnderDir(prev!.path, canon);
   if (!prev || promotesToAncestorRoot || (authoritative && !prev.authoritative)) {
     projectRegistry.delete(projectId);
-    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative: authoritative || Boolean(prev?.authoritative) });
+    projectRegistry.set(projectId, { name, path: canon, authoritative: authoritative || Boolean(prev?.authoritative) });
     if (projectRegistry.size > PROJECT_REGISTRY_MAX) {
       const oldest = projectRegistry.keys().next().value;
       if (oldest !== undefined) projectRegistry.delete(oldest);
@@ -222,9 +227,10 @@ export function resolveProjectDisplay(
   const pid = (projectId || '').trim();
   const root = (workspaceRoot || '').trim();
   if (root) {
-    const name = projectNameFromWorkspaceRoot(root);
-    if (pid) registerProjectName(pid, root, authoritative);
-    if (name) return { id: pid || root, name, path: root };
+    const canon = canonicalProjectPathFromWorkspaceRoot(root);
+    const name = canon ? basename(canon) || canon : '';
+    if (pid) registerProjectName(pid, canon || root, authoritative);
+    if (name) return { id: pid || canon || root, name, path: canon || root };
   }
   if (pid) {
     const hit = projectRegistry.get(pid);

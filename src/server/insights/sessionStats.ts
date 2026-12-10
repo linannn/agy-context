@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import type { BilledCategory } from '../../shared/types.ts';
 import {
   CACHE_SURVIVAL_ALIVE_RATIO,
@@ -483,7 +484,10 @@ export function buildIndexedSummaryFromSnap(
   snap: IndexableSessionSnapshot,
   mtime: number,
   size: number,
-  existing?: { isSubagent?: boolean; parentId?: string },
+  existing?: Pick<
+    IndexedSessionSummary,
+    'isSubagent' | 'parentId' | 'workspaceRoot' | 'projectId' | 'projectName' | 'projectPath'
+  >,
 ): IndexedSessionSummary {
   const stats = computeIndexedSessionStats(snap, mtime);
 
@@ -531,14 +535,25 @@ export function buildIndexedSummaryFromSnap(
   }
   const childIds = [...childIdSet];
 
-  const wsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || undefined;
-  if (meta?.projectId && wsRoot) {
-    registerProjectName(meta.projectId, wsRoot, false);
+  const freshWsRoot = snap.summary.workspaceRoot || peekConversationWorkspaceRoot(appData, id) || undefined;
+  const existingWsGone = Boolean(existing?.workspaceRoot && !existsSync(existing.workspaceRoot));
+  const staleFallbackWs =
+    existingWsGone &&
+    (!freshWsRoot ||
+      freshWsRoot === existing!.workspaceRoot ||
+      existing!.workspaceRoot!.startsWith(`${freshWsRoot.replace(/\/+$/, '')}/`));
+  const wsRoot = staleFallbackWs ? existing!.workspaceRoot : freshWsRoot || existing?.workspaceRoot || undefined;
+  const preserveExistingProj =
+    Boolean(existing?.projectPath) && (!freshWsRoot || freshWsRoot === existing?.workspaceRoot || staleFallbackWs);
+  const projSeed = preserveExistingProj ? existing!.projectPath : wsRoot;
+  const effectivePid = meta?.projectId || existing?.projectId;
+  if (effectivePid && projSeed) {
+    registerProjectName(effectivePid, projSeed, false);
   }
-  const proj = resolveProjectDisplay(meta?.projectId, wsRoot, false);
-  const projectId = meta?.projectId || undefined;
-  const projectName = proj.id !== '__unlinked__' ? proj.name : undefined;
-  const projectPath = proj.path || wsRoot || undefined;
+  const proj = resolveProjectDisplay(effectivePid, projSeed, false);
+  const projectId = effectivePid || undefined;
+  const projectName = proj.id !== '__unlinked__' ? proj.name : existing?.projectName;
+  const projectPath = proj.path || existing?.projectPath || wsRoot || undefined;
 
   return {
     id,
