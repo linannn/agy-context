@@ -13,7 +13,7 @@ import {
   peekConversationWorkspaceRoot,
   projectNameFromWorkspaceRoot,
   resolveProjectDisplay,
-} from '../src/server/transcript.ts';
+} from '../src/server/transcript/index.ts';
 import { fmtDuration } from '../src/shared/format.ts';
 import {
   collectWorkspaceDirs,

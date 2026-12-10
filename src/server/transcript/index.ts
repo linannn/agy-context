@@ -6,8 +6,8 @@ import type {
   SessionSnapshot,
   StepDetailResponse,
   TimingStatsData,
-} from '../shared/types.ts';
-import { emptyBreakdown } from '../shared/categories.ts';
+} from '../../shared/types.ts';
+import { emptyBreakdown } from '../../shared/categories.ts';
 import {
   distributeInteger,
   estimateTextTokens,
@@ -21,7 +21,7 @@ import {
   resolveCompactionThreshold,
   resolveTranscriptPath,
   shortModelName,
-} from './transcriptIO.ts';
+} from './io.ts';
 import {
   collectWorkspaceDirs,
   getLocalConfigRef,
@@ -29,7 +29,7 @@ import {
   LOCAL_CONFIG_TTL_MS,
   peekWorkspaceRootFromResolved,
   registerProjectName,
-} from './workspaceConfig.ts';
+} from '../workspaceConfig.ts';
 import {
   buildSurfaceNodes,
   computeStepTimeBounds,
@@ -38,23 +38,28 @@ import {
   normalizeTranscriptSteps,
   type CachedMatchedTool,
   type InternalStep,
-} from './transcriptSteps.ts';
-import { buildTimelineAndModels } from './transcriptTimeline.ts';
-import { extractStepArtifacts } from './transcriptExtractors.ts';
+} from './steps.ts';
+import { buildTimelineAndModels } from './timeline.ts';
+import { extractStepArtifacts } from './extractors.ts';
 
 export {
   distributeInteger,
   estimateTextTokens,
+  extractSubagentDispatchSender,
   inferContextWindow,
   invalidateConversationDirCache,
+  isUnsafeObjectKey,
   listRecentConversations,
   oneLine,
   parseTranscriptBuffer,
   peekConversationPromptSnippet,
+  peekConversationSubagentInfo,
   readStepDetail,
   resolveTranscriptPath,
   shortModelName,
-} from './transcriptIO.ts';
+  SUBAGENT_DISPATCH_MSG_RE,
+  type ResolvedTranscriptPath,
+} from './io.ts';
 
 export {
   getLocalConfigRef,
@@ -63,7 +68,7 @@ export {
   projectNameFromWorkspaceRoot,
   registerProjectName,
   resolveProjectDisplay,
-} from './workspaceConfig.ts';
+} from '../workspaceConfig.ts';
 
 const CACHE_MAX_ENTRIES = 64;
 

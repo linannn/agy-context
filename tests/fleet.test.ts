@@ -9,9 +9,9 @@ import {
   getLocalConfigRef,
   invalidateConversationDirCache,
   listRecentConversations,
-} from '../src/server/transcript.ts';
-import { normalizeArgs } from '../src/server/transcriptIO.ts';
-import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet.ts';
+} from '../src/server/transcript/index.ts';
+import { normalizeArgs } from '../src/server/transcript/io.ts';
+import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet/index.ts';
 import {
   ensureConversationMeta,
   isKnownTopLevelConversation,
@@ -24,7 +24,7 @@ import {
   flushInsightsDiskCacheForTests,
   resetInsightsStateForTests,
   summarizeSessionSubagentUsage,
-} from '../src/server/insights.ts';
+} from '../src/server/insights/index.ts';
 
 test('Fleet and Insights work against synthetic brain + swarm directory', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ctx-brain-'));

@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { ID_RE, peekCachedConvMeta } from './conversationService.ts';
+import { ID_RE, peekCachedConvMeta } from '../conversationService.ts';
 
 export interface SwarmMemberRaw {
   conversation_id?: string;

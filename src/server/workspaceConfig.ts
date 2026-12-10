@@ -10,12 +10,8 @@ import type {
   RuleDetailResponse,
   RuleScope,
 } from '../shared/types.ts';
-import {
-  estimateTextTokens,
-  MAX_DISPLAY_BYTES,
-  type ResolvedTranscriptPath,
-  UUID_RE,
-} from './transcriptIO.ts';
+import { estimateTextTokens, MAX_DISPLAY_BYTES, UUID_RE } from '../shared/modelUtils.ts';
+import type { ResolvedTranscriptPath } from './transcript/index.ts';
 
 export const LOCAL_CONFIG_TTL_MS = 30_000;
 export const HOST_RULE_MAX_INLINE_BYTES = 24_000;

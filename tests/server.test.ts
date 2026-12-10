@@ -14,8 +14,8 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { invalidateConversationDirCache } from '../src/server/transcript.ts';
-import { buildFleetSnapshot } from '../src/server/fleet.ts';
+import { invalidateConversationDirCache } from '../src/server/transcript/index.ts';
+import { buildFleetSnapshot } from '../src/server/fleet/index.ts';
 import { createStaticAssetStore } from '../src/server/staticAssets.ts';
 import {
   isConversationListSettled,
@@ -29,7 +29,7 @@ import {
   buildInsightsSnapshot,
   flushInsightsDiskCacheForTests,
   resetInsightsStateForTests,
-} from '../src/server/insights.ts';
+} from '../src/server/insights/index.ts';
 import {
   flushUsageDiskCacheForTests,
   getUsageSnapshot,

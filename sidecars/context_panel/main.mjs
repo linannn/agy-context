@@ -372,7 +372,7 @@ function getAllCachedConvMeta() {
   return metaCache;
 }
 
-// src/server/fleet.ts
+// src/server/fleet/index.ts
 import { createHash as createHash2 } from "node:crypto";
 import { statSync as statSync7 } from "node:fs";
 import { join as join10 } from "node:path";
@@ -459,7 +459,7 @@ function memberHueOf(index, isRoot) {
   return `hsl(${deg} 58% 52%)`;
 }
 
-// src/server/insights.ts
+// src/server/insights/index.ts
 import { accessSync, constants, existsSync as existsSync4, mkdirSync, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
@@ -482,17 +482,83 @@ function toLocalDateKey(ts) {
   return `${y}-${m}-${day}`;
 }
 
-// src/server/transcript.ts
+// src/server/transcript/index.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 
-// src/server/transcriptIO.ts
+// src/server/transcript/io.ts
 import { closeSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync2 } from "node:fs";
 import { basename as basename2, join as join3 } from "node:path";
+
+// src/shared/modelUtils.ts
 var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 var MAX_DISPLAY_BYTES = 512 * 1024;
 function isUnsafeObjectKey(key) {
   return key === "__proto__" || key === "constructor" || key === "prototype";
 }
+function estimateTextTokens(text) {
+  if (!text || typeof text !== "string") return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 127) ascii++;
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii * 1.1);
+}
+function inferContextWindow(model) {
+  const m = String(model || "").toLowerCase();
+  if (!m) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+  if (m.includes("claude")) return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
+    return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
+  }
+  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
+  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
+    return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  }
+  return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+}
+function shortModelName(model) {
+  const raw = String(model || "").trim();
+  if (!raw) return "Unknown";
+  const low = raw.toLowerCase();
+  if (low === "gemini-flash-worker-agy") return "Flash Worker";
+  const orchMatch = low.match(/^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/);
+  if (orchMatch) {
+    return orchMatch[1] ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}` : "Pro Orchestrator";
+  }
+  const gemMatch = low.match(
+    /^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|minimal|lite))?(?:-1m)?$/
+  );
+  if (gemMatch) {
+    const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
+    return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
+  }
+  const claudeMatch = low.match(
+    /^claude-(opus|sonnet|haiku)(?:-(\d+)(?:[.-](\d+))?)?(-thinking)?(?:-(xhigh|high|medium|low|minimal))?(?:-1m)?$/
+  );
+  if (claudeMatch) {
+    const fam = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
+    const ver = claudeMatch[2] ? ` ${claudeMatch[2]}${claudeMatch[3] ? `.${claudeMatch[3]}` : ""}` : "";
+    const effort = claudeMatch[5] ? ` (${claudeMatch[5]})` : claudeMatch[4] ? " (thinking)" : "";
+    return `Claude ${fam}${ver}${effort}`;
+  }
+  const gptMatch = low.match(
+    /^gpt-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro))?(?:-(xhigh|high|medium|low|minimal))?$/
+  );
+  if (gptMatch) {
+    const sub = gptMatch[2] ? ` ${gptMatch[2].charAt(0).toUpperCase() + gptMatch[2].slice(1)}` : "";
+    const effort = gptMatch[3] ? ` (${gptMatch[3]})` : "";
+    return `GPT-${gptMatch[1]}${sub}${effort}`;
+  }
+  const genericEffort = raw.match(/^(.+?)-(xhigh|high|medium|low|minimal)$/i);
+  if (genericEffort) {
+    return `${genericEffort[1]} (${genericEffort[2].toLowerCase()})`;
+  }
+  return raw;
+}
+
+// src/server/transcript/io.ts
 var observedCompactionByModel = /* @__PURE__ */ new Map();
 function recordCompactionObservation(model, sampleKey, beforeTokens, contextWindow) {
   const m = String(model || "").trim().toLowerCase();
@@ -580,68 +646,6 @@ function oneLine(s, maxLen = 110) {
   const head = raw.length > cap ? raw.slice(0, cap) : raw;
   const out = head.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\s+/g, " ").trim();
   return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}\u2026` : out;
-}
-function estimateTextTokens(text) {
-  if (!text || typeof text !== "string") return 0;
-  let ascii = 0;
-  let nonAscii = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) <= 127) ascii++;
-    else nonAscii++;
-  }
-  return Math.ceil(ascii / 4 + nonAscii * 1.1);
-}
-function inferContextWindow(model) {
-  const m = String(model || "").toLowerCase();
-  if (!m) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
-  if (m.includes("claude")) return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
-  if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
-    return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
-  }
-  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
-  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
-    return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
-  }
-  return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
-}
-function shortModelName(model) {
-  const raw = String(model || "").trim();
-  if (!raw) return "Unknown";
-  const low = raw.toLowerCase();
-  if (low === "gemini-flash-worker-agy") return "Flash Worker";
-  const orchMatch = low.match(/^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/);
-  if (orchMatch) {
-    return orchMatch[1] ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}` : "Pro Orchestrator";
-  }
-  const gemMatch = low.match(
-    /^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|minimal|lite))?(?:-1m)?$/
-  );
-  if (gemMatch) {
-    const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
-    return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
-  }
-  const claudeMatch = low.match(
-    /^claude-(opus|sonnet|haiku)(?:-(\d+)(?:[.-](\d+))?)?(-thinking)?(?:-(xhigh|high|medium|low|minimal))?(?:-1m)?$/
-  );
-  if (claudeMatch) {
-    const fam = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
-    const ver = claudeMatch[2] ? ` ${claudeMatch[2]}${claudeMatch[3] ? `.${claudeMatch[3]}` : ""}` : "";
-    const effort = claudeMatch[5] ? ` (${claudeMatch[5]})` : claudeMatch[4] ? " (thinking)" : "";
-    return `Claude ${fam}${ver}${effort}`;
-  }
-  const gptMatch = low.match(
-    /^gpt-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro))?(?:-(xhigh|high|medium|low|minimal))?$/
-  );
-  if (gptMatch) {
-    const sub = gptMatch[2] ? ` ${gptMatch[2].charAt(0).toUpperCase() + gptMatch[2].slice(1)}` : "";
-    const effort = gptMatch[3] ? ` (${gptMatch[3]})` : "";
-    return `GPT-${gptMatch[1]}${sub}${effort}`;
-  }
-  const genericEffort = raw.match(/^(.+?)-(xhigh|high|medium|low|minimal)$/i);
-  if (genericEffort) {
-    return `${genericEffort[1]} (${genericEffort[2].toLowerCase()})`;
-  }
-  return raw;
 }
 function parseToolCalls(raw) {
   if (Array.isArray(raw)) return raw;
@@ -2232,7 +2236,7 @@ ${error}`) || /\bterminated\b/i.test(error));
   return [];
 }
 
-// src/server/transcriptSteps.ts
+// src/server/transcript/steps.ts
 var SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
 var TOOL_OUTPUT_TS_HEADER_RE = /^(?:\s*(?:Created|Completed)\s+At:\s*\d{4}-\d{2}-\d{2}[T\s][^\r\n]*(?:\r?\n|$))+/;
 var ERROR_STEP_STATUSES = /* @__PURE__ */ new Set(["ERROR", "FAILED"]);
@@ -2514,7 +2518,7 @@ function computeStepTimeBounds(steps) {
   return { firstTime, lastTime };
 }
 
-// src/server/transcriptTimeline.ts
+// src/server/transcript/timeline.ts
 var IDLE_GAP_MS = 12e4;
 function mergeBusyIntervals(intervals) {
   if (intervals.length === 0) return 0;
@@ -3248,7 +3252,7 @@ function extractFileOps(input) {
   return out;
 }
 
-// src/server/transcriptExtractors.ts
+// src/server/transcript/extractors.ts
 var SUBAGENT_CONV_ID_RE = /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
 function extractStepArtifacts(params) {
   const { steps, requests, stepToTurnStep, events, milestones } = params;
@@ -3506,7 +3510,7 @@ function extractStepArtifacts(params) {
   };
 }
 
-// src/server/transcript.ts
+// src/server/transcript/index.ts
 var CACHE_MAX_ENTRIES = 64;
 var parseCache = /* @__PURE__ */ new Map();
 function peekConversationWorkspaceRoot(appData, convId) {
@@ -4118,7 +4122,7 @@ function loadStepDetail(appData, convId, stepIndex) {
   };
 }
 
-// src/server/insightsSchema.ts
+// src/server/insights/schema.ts
 var DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 function emptyBilledSlices() {
   return {
@@ -4488,7 +4492,7 @@ function resolveRange(preset, customFrom, customTo, now = /* @__PURE__ */ new Da
   return { from: "2000-01-01", to: today, sliceByDay: false, isCustomValid: false };
 }
 
-// src/server/insightsSubagentUsage.ts
+// src/server/insights/subagentUsage.ts
 import { existsSync as existsSync3, readFileSync as readFileSync4 } from "node:fs";
 import { join as join6 } from "node:path";
 function readSwarmMembers(appData, convId) {
@@ -4730,7 +4734,7 @@ function summarizeSessionSubagentUsageFromLedger(appDataDirs, rootId, rootSnap, 
   };
 }
 
-// src/server/insightsSessionStats.ts
+// src/server/insights/sessionStats.ts
 function computeIndexedSessionStats(snap, mtime) {
   const daily = /* @__PURE__ */ Object.create(null);
   const hourly = /* @__PURE__ */ Object.create(null);
@@ -5208,7 +5212,7 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
   };
 }
 
-// src/server/insightsSeries.ts
+// src/server/insights/series.ts
 function resolveSubagentOwnership(params) {
   const { indexMap: indexMap2, allDiskIds, hasReadableBrain, convMetaMap, topReady, detectSubagent } = params;
   let cacheDirty = false;
@@ -5630,7 +5634,7 @@ function createCacheSurvivalAccumulator() {
   return { merge, finalize };
 }
 
-// src/server/insightsAggregate.ts
+// src/server/insights/aggregate.ts
 function aggregateInsightsRange(params) {
   const {
     indexMap: indexMap2,
@@ -6223,7 +6227,7 @@ function aggregateInsightsRange(params) {
   };
 }
 
-// src/server/insights.ts
+// src/server/insights/index.ts
 var MAX_CORPUS_SESSIONS = 250;
 var MAX_DELETED_SESSIONS = 500;
 var INDEX_MAP_MAX = MAX_CORPUS_SESSIONS + MAX_DELETED_SESSIONS;
@@ -6774,7 +6778,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   };
 }
 
-// src/server/fleetSwarmIndex.ts
+// src/server/fleet/swarmIndex.ts
 import { existsSync as existsSync5, readdirSync as readdirSync4, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join as join8 } from "node:path";
@@ -7056,7 +7060,7 @@ function getSwarmViewCandidatePaths(swarm) {
   return paths;
 }
 
-// src/server/fleetEvents.ts
+// src/server/fleet/events.ts
 import { existsSync as existsSync6, readFileSync as readFileSync7 } from "node:fs";
 import { join as join9 } from "node:path";
 var TERMINAL_STEP_STATUSES = /* @__PURE__ */ new Set(["CANCELLED", "CANCELED", "ABORTED", "ERROR", "FAILED"]);
@@ -7327,7 +7331,7 @@ function collectFleetEventsAndTasks(params) {
   return { events, tasks };
 }
 
-// src/server/fleet.ts
+// src/server/fleet/index.ts
 function locateAppData(appDataDirs, convId) {
   for (const d of appDataDirs) {
     if (resolveTranscriptPath(d, convId)) return d;

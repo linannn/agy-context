@@ -199,16 +199,7 @@ function defaultCompactionThreshold(window, maxOutputTokens) {
   return reserveGeometry(window, maxOutputTokens)?.threshold ?? Math.floor(window * COMPACT_THRESHOLD_RATIO);
 }
 
-// src/server/transcriptIO.ts
-import { closeSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync2 } from "node:fs";
-import { basename as basename3, join as join3 } from "node:path";
-
-// src/server/conversationService.ts
-import { existsSync as existsSync2, readdirSync } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { basename as basename2, dirname as dirname2, join as join2 } from "node:path";
-
-// src/server/transcriptIO.ts
+// src/shared/modelUtils.ts
 var MAX_DISPLAY_BYTES = 512 * 1024;
 function estimateTextTokens(text) {
   if (!text || typeof text !== "string") return 0;
@@ -235,32 +226,32 @@ function inferContextWindow(model) {
 }
 
 // src/hook/handoff.ts
-import { existsSync as existsSync4, readFileSync as readFileSync3 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { basename as basename4, join as join5 } from "node:path";
+import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename2, join as join3 } from "node:path";
 
 // src/hook/state.ts
 import {
   chmodSync,
-  existsSync as existsSync3,
+  existsSync as existsSync2,
   lstatSync,
   mkdirSync as mkdirSync2,
-  readdirSync as readdirSync3,
+  readdirSync,
   readFileSync as readFileSync2,
   renameSync,
-  statSync as statSync3,
+  statSync as statSync2,
   unlinkSync,
   writeFileSync
 } from "node:fs";
-import { join as join4 } from "node:path";
+import { join as join2 } from "node:path";
 var SAFE_CONV_ID_RE = /^[0-9a-zA-Z_-]{6,128}$/;
 var DEFAULT_HANDOFFS_DIR = "/tmp/agy-handoffs";
 function resolveGuardRootDir(env = process.env, explicitDir) {
-  if (explicitDir) return join4(explicitDir, "cache-guard");
-  return join4(resolveSharedPluginDataDir(env), "cache-guard");
+  if (explicitDir) return join2(explicitDir, "cache-guard");
+  return join2(resolveSharedPluginDataDir(env), "cache-guard");
 }
 function sessionStatePath(guardRootDir, convId) {
-  return join4(guardRootDir, "sessions", `${convId}.json`);
+  return join2(guardRootDir, "sessions", `${convId}.json`);
 }
 function shortConversationId(convId) {
   return convId.slice(0, 8);
@@ -277,7 +268,7 @@ function isOwnedPrivateDir(dirPath) {
 }
 function ensureSecureHandoffsDir(handoffsDir = DEFAULT_HANDOFFS_DIR) {
   try {
-    if (!existsSync3(handoffsDir)) {
+    if (!existsSync2(handoffsDir)) {
       mkdirSync2(handoffsDir, { recursive: true, mode: 448 });
     }
     if (!isOwnedPrivateDir(handoffsDir)) return null;
@@ -288,7 +279,7 @@ function ensureSecureHandoffsDir(handoffsDir = DEFAULT_HANDOFFS_DIR) {
   }
 }
 function handoffFilePath(handoffsDir, convId) {
-  return join4(handoffsDir, `${shortConversationId(convId)}.md`);
+  return join2(handoffsDir, `${shortConversationId(convId)}.md`);
 }
 function emptyState(now) {
   return { version: 1, updatedAt: now };
@@ -296,7 +287,7 @@ function emptyState(now) {
 function loadSessionState(guardRootDir, convId, now = Date.now()) {
   if (!SAFE_CONV_ID_RE.test(convId)) return emptyState(now);
   const p = sessionStatePath(guardRootDir, convId);
-  if (!existsSync3(p)) return emptyState(now);
+  if (!existsSync2(p)) return emptyState(now);
   try {
     const raw = JSON.parse(readFileSync2(p, "utf-8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) {
@@ -351,7 +342,7 @@ function loadSessionState(guardRootDir, convId, now = Date.now()) {
   }
 }
 function writeFileAtomicallySync(filePath, content, mode) {
-  const dir = join4(filePath, "..");
+  const dir = join2(filePath, "..");
   mkdirSync2(dir, { recursive: true, ...mode !== void 0 ? { mode: 448 } : {} });
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
@@ -366,16 +357,16 @@ function writeFileAtomicallySync(filePath, content, mode) {
   }
 }
 function pruneOldFilesInDir(dirPath, cutoffMs) {
-  if (!existsSync3(dirPath)) return;
+  if (!existsSync2(dirPath)) return;
   let names;
   try {
-    names = readdirSync3(dirPath);
+    names = readdirSync(dirPath);
   } catch {
     return;
   }
   for (const name of names) {
     if (name.startsWith(".")) continue;
-    const full = join4(dirPath, name);
+    const full = join2(dirPath, name);
     try {
       const st = lstatSync(full);
       if (!st.isSymbolicLink() && st.isFile() && st.mtimeMs < cutoffMs) {
@@ -386,17 +377,17 @@ function pruneOldFilesInDir(dirPath, cutoffMs) {
   }
 }
 function maybePruneGuardDir(guardRootDir, now, stateTtlMs, gcIntervalMs, handoffsDir = DEFAULT_HANDOFFS_DIR) {
-  const marker = join4(guardRootDir, ".last-gc");
+  const marker = join2(guardRootDir, ".last-gc");
   try {
-    if (existsSync3(marker)) {
-      const st = statSync3(marker);
+    if (existsSync2(marker)) {
+      const st = statSync2(marker);
       if (now - st.mtimeMs < gcIntervalMs) return;
     }
     mkdirSync2(guardRootDir, { recursive: true });
     writeFileSync(marker, String(now), "utf-8");
     const cutoff = now - stateTtlMs;
-    pruneOldFilesInDir(join4(guardRootDir, "sessions"), cutoff);
-    pruneOldFilesInDir(join4(guardRootDir, "handoffs"), cutoff);
+    pruneOldFilesInDir(join2(guardRootDir, "sessions"), cutoff);
+    pruneOldFilesInDir(join2(guardRootDir, "handoffs"), cutoff);
     if (isOwnedPrivateDir(handoffsDir)) {
       pruneOldFilesInDir(handoffsDir, cutoff);
     }
@@ -418,8 +409,8 @@ function saveSessionState(guardRootDir, convId, state, now = Date.now(), stateTt
 // src/hook/handoff.ts
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1"]);
 function readClaudeMemEndpoint(settingsPath) {
-  const p = settingsPath || join5(homedir3(), ".claude-mem", "settings.json");
-  if (!existsSync4(p)) return null;
+  const p = settingsPath || join3(homedir2(), ".claude-mem", "settings.json");
+  if (!existsSync3(p)) return null;
   const fallback = { host: "127.0.0.1", port: 37777 };
   try {
     const parsed = JSON.parse(readFileSync3(p, "utf-8"));
@@ -511,7 +502,7 @@ async function buildAndWriteHandoff(opts) {
     fetchImpl = fetch
   } = opts;
   const workspace = workspacePaths && workspacePaths[0] || cwd || "";
-  let projectName = workspace ? basename4(workspace) : "";
+  let projectName = workspace ? basename2(workspace) : "";
   if (!SAFE_CONV_ID_RE.test(conversationId)) {
     return { filePath: "", projectName, written: false };
   }
@@ -613,8 +604,8 @@ async function buildAndWriteHandoff(opts) {
 }
 
 // src/hook/tailReader.ts
-import { closeSync as closeSync2, existsSync as existsSync5, openSync as openSync2, readSync as readSync2, statSync as statSync4 } from "node:fs";
-import { dirname as dirname3, join as join6 } from "node:path";
+import { closeSync, existsSync as existsSync4, openSync, readSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname2, join as join4 } from "node:path";
 var POST_COMPACT_BASE_TOKENS = 25e3;
 var INITIAL_TAIL_BYTES = 262144;
 var MAX_TAIL_BYTES = 4 * 1024 * 1024;
@@ -666,10 +657,10 @@ function parseCheckpointAnchor(obj, fallbackIdx) {
 }
 function resolveFullTranscriptPath(transcriptPath) {
   if (!transcriptPath) return "";
-  const dir = dirname3(transcriptPath);
-  const fullPath = join6(dir, "transcript_full.jsonl");
-  if (existsSync5(fullPath)) return fullPath;
-  if (existsSync5(transcriptPath)) return transcriptPath;
+  const dir = dirname2(transcriptPath);
+  const fullPath = join4(dir, "transcript_full.jsonl");
+  if (existsSync4(fullPath)) return fullPath;
+  if (existsSync4(transcriptPath)) return transcriptPath;
   return "";
 }
 function readJsonLineAt(fd, fileSize, hitOffset) {
@@ -679,7 +670,7 @@ function readJsonLineAt(fd, fileSize, hitOffset) {
   const totalLen = backWindow + forwardWindow;
   if (totalLen <= 0) return null;
   const buf = Buffer.allocUnsafe(totalLen);
-  const n = readSync2(fd, buf, 0, totalLen, startRead);
+  const n = readSync(fd, buf, 0, totalLen, startRead);
   if (n <= 0) return null;
   const relHit = hitOffset - startRead;
   if (relHit >= n) return null;
@@ -714,7 +705,7 @@ function findLatestCheckpointBefore(fd, fileSize, beforeByteOffset) {
     const len = Math.min(fileSize, end + overlap) - start;
     if (len <= 0) break;
     const buf = Buffer.allocUnsafe(len);
-    const n = readSync2(fd, buf, 0, len, start);
+    const n = readSync(fd, buf, 0, len, start);
     if (n <= 0) break;
     const slice = buf.subarray(0, n);
     let searchFrom = Math.min(n - 1, end - start);
@@ -740,9 +731,9 @@ function readTranscriptTail(transcriptPath) {
   if (!sourcePath) return null;
   let fd;
   try {
-    const st = statSync4(sourcePath);
+    const st = statSync3(sourcePath);
     if (!st.isFile() || st.size <= 0) return null;
-    fd = openSync2(sourcePath, "r");
+    fd = openSync(sourcePath, "r");
     let windowBytes = Math.min(st.size, INITIAL_TAIL_BYTES);
     let isNewUserTurn = false;
     let isFinalReplyTurn = false;
@@ -761,7 +752,7 @@ function readTranscriptTail(transcriptPath) {
       tailStartOffset = Math.max(0, st.size - windowBytes);
       const readLen = st.size - tailStartOffset;
       const buf = Buffer.allocUnsafe(readLen);
-      const n = readSync2(fd, buf, 0, readLen, tailStartOffset);
+      const n = readSync(fd, buf, 0, readLen, tailStartOffset);
       if (n <= 0) break;
       const slice = buf.subarray(0, n);
       const rawText = slice.toString("utf-8");
@@ -929,7 +920,7 @@ function readTranscriptTail(transcriptPath) {
   } finally {
     if (fd !== void 0) {
       try {
-        closeSync2(fd);
+        closeSync(fd);
       } catch {
       }
     }

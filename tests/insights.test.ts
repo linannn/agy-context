@@ -20,18 +20,18 @@ import {
   listRecentConversations,
   projectNameFromWorkspaceRoot,
   shortModelName,
-} from '../src/server/transcript.ts';
+} from '../src/server/transcript/index.ts';
 import {
   extractSubagentDispatchSender,
   peekConversationIsSubagent,
   peekConversationSubagentInfo,
-} from '../src/server/transcriptIO.ts';
+} from '../src/server/transcript/io.ts';
 import { toLocalDateKey } from '../src/shared/format.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { canonicalProjectPathFromWorkspaceRoot } from '../src/server/workspaceConfig.ts';
 import { emptyBreakdown } from '../src/shared/categories.ts';
 import { fmtResetCountdown, shortGroupLabel } from '../src/shared/usageQuota.ts';
-import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet.ts';
+import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet/index.ts';
 import {
   ensureConversationMeta,
   refreshConversationList,
@@ -45,7 +45,7 @@ import {
   summarizeSessionSubagentUsage,
   syncSessionIntoInsights,
   triggerInsightsBackfill,
-} from '../src/server/insights.ts';
+} from '../src/server/insights/index.ts';
 
 test('buildInsightsSnapshot builds Monday-aligned dynamic heatmap clamped to [26, 52] weeks', () => {
   const root = mkdtempSync(join(tmpdir(), 'ctx-hm-'));

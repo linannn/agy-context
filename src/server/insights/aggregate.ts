@@ -6,25 +6,25 @@ import type {
   InsightsSessionCard,
   InsightsSnapshot,
   InsightsTallyRow,
-} from '../shared/types.ts';
-import { RING_ORDER } from '../shared/categories.ts';
-import type { getAllCachedConvMeta } from './conversationService.ts';
-import { type getLocalSkillCatalog, resolveProjectDisplay } from './transcript.ts';
-import { isUnsafeObjectKey, shortModelName } from './transcriptIO.ts';
+} from '../../shared/types.ts';
+import { RING_ORDER } from '../../shared/categories.ts';
+import type { getAllCachedConvMeta } from '../conversationService.ts';
+import { type getLocalSkillCatalog, resolveProjectDisplay } from '../transcript/index.ts';
+import { isUnsafeObjectKey, shortModelName } from '../transcript/index.ts';
 import {
   emptyBilledSlices,
   isPlainObj,
   ownNum,
   type IndexedModelStats,
   type IndexedSessionSummary,
-} from './insightsSchema.ts';
+} from './schema.ts';
 import {
   createCacheSurvivalAccumulator,
   disambiguateProjectNames,
   projectKeyOf,
   projectPathOf,
   type SubagentOwner,
-} from './insightsSeries.ts';
+} from './series.ts';
 
 export interface InsightsAggregationResult {
   kpis: InsightsSnapshot['kpis'];

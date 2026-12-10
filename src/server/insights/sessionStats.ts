@@ -1,26 +1,26 @@
-import type { BilledCategory } from '../shared/types.ts';
+import type { BilledCategory } from '../../shared/types.ts';
 import {
   CACHE_SURVIVAL_ALIVE_RATIO,
   CACHE_SURVIVAL_MIN_PREV_CTX,
   cacheSurvivalBucketForGapMs,
   inferCacheSurvivalFamily,
-} from '../shared/cacheSurvival.ts';
-import { distributeInteger, RING_ORDER } from '../shared/categories.ts';
-import { toLocalDateKey } from '../shared/format.ts';
-import { isKnownTopLevelConversation, peekCachedConvMeta } from './conversationService.ts';
+} from '../../shared/cacheSurvival.ts';
+import { distributeInteger, RING_ORDER } from '../../shared/categories.ts';
+import { toLocalDateKey } from '../../shared/format.ts';
+import { isKnownTopLevelConversation, peekCachedConvMeta } from '../conversationService.ts';
 import {
   peekConversationPromptSnippet,
   peekConversationWorkspaceRoot,
   registerProjectName,
   resolveProjectDisplay,
-} from './transcript.ts';
+} from '../transcript/index.ts';
 import {
   extractSubagentDispatchSender,
   isUnsafeObjectKey,
   peekConversationSubagentInfo,
   shortModelName,
   SUBAGENT_DISPATCH_MSG_RE,
-} from './transcriptIO.ts';
+} from '../transcript/index.ts';
 import {
   addSurvivalTuple,
   emptyBilledSlices,
@@ -34,8 +34,8 @@ import {
   type IndexedHourData,
   type IndexedModelStats,
   type IndexedSessionSummary,
-} from './insightsSchema.ts';
-import { readSwarmChildIds } from './insightsSubagentUsage.ts';
+} from './schema.ts';
+import { readSwarmChildIds } from './subagentUsage.ts';
 
 export interface IndexedSessionStats {
   daily: Record<string, IndexedDayData>;

@@ -6,15 +6,15 @@ import type {
   RequestRecord,
   SubagentRef,
   TallyItem,
-} from '../shared/types.ts';
-import { extractCommandRecords } from './commandParser.ts';
-import { extractFileOps } from './fileOpsParser.ts';
-import { UUID_RE } from './transcriptIO.ts';
+} from '../../shared/types.ts';
+import { extractCommandRecords } from '../commandParser.ts';
+import { extractFileOps } from '../fileOpsParser.ts';
+import { UUID_RE } from './io.ts';
 import {
   isCanceledStatus,
   stepDisplayTokens,
   type InternalStep,
-} from './transcriptSteps.ts';
+} from './steps.ts';
 
 const SUBAGENT_CONV_ID_RE =
   /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;

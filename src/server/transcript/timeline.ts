@@ -7,14 +7,14 @@ import type {
   RequestRecord,
   StepBrief,
   TimingSpan,
-} from '../shared/types.ts';
-import { CONTEXT_SPIKE_THRESHOLD, emptyBreakdown } from '../shared/categories.ts';
-import { distributeInteger, shortModelName } from './transcriptIO.ts';
+} from '../../shared/types.ts';
+import { CONTEXT_SPIKE_THRESHOLD, emptyBreakdown } from '../../shared/categories.ts';
+import { distributeInteger, shortModelName } from './io.ts';
 import {
   isCanceledStatus,
   stepDisplayTokens,
   type InternalStep,
-} from './transcriptSteps.ts';
+} from './steps.ts';
 
 const IDLE_GAP_MS = 120_000;
 

@@ -10,8 +10,8 @@ import {
   inferContextWindow,
   parseTranscriptBuffer,
   readStepDetail,
-} from '../src/server/transcript.ts';
-import { normalizeArgs, unquote } from '../src/server/transcriptIO.ts';
+} from '../src/server/transcript/index.ts';
+import { normalizeArgs, unquote } from '../src/server/transcript/io.ts';
 import {
   createHeatLevelScale,
   fmtCompact,
@@ -38,7 +38,7 @@ import {
   effectiveSelectedQuotaIds,
   pickUsageGroupForModel,
 } from '../src/shared/usageQuota.ts';
-import { buildFleetSnapshot } from '../src/server/fleet.ts';
+import { buildFleetSnapshot } from '../src/server/fleet/index.ts';
 import { parseAgyUsageJson } from '../src/server/usage.ts';
 
 test('extractProgram strips cd, env assignments, and wrappers', () => {

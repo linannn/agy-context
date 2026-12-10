@@ -11,8 +11,8 @@ import {
   invalidateConversationDirCache,
   parseTranscriptBuffer,
   readStepDetail,
-} from '../src/server/transcript.ts';
-import { extractUserPreview, normalizeArgs } from '../src/server/transcriptIO.ts';
+} from '../src/server/transcript/index.ts';
+import { extractUserPreview, normalizeArgs } from '../src/server/transcript/io.ts';
 import { extractCommandRecords } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
 import { assembleAt, computeStepDelta } from '../src/shared/assemble.ts';
@@ -23,7 +23,7 @@ import {
   reserveGeometry,
 } from '../src/shared/categories.ts';
 import { mapOf, squarify } from '../src/shared/treemap.ts';
-import { buildInsightsSnapshot, resetInsightsStateForTests } from '../src/server/insights.ts';
+import { buildInsightsSnapshot, resetInsightsStateForTests } from '../src/server/insights/index.ts';
 
 test('estimateTextTokens and distributeInteger invariants', () => {
   assert.equal(estimateTextTokens(''), 0);

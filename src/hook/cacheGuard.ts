@@ -12,7 +12,7 @@ import {
 } from './config.ts';
 import { inferCacheSurvivalFamily } from '../shared/cacheSurvival.ts';
 import { defaultCompactionThreshold } from '../shared/categories.ts';
-import { inferContextWindow } from '../server/transcriptIO.ts';
+import { inferContextWindow } from '../shared/modelUtils.ts';
 import { buildAndWriteHandoff, type HandoffBuildResult } from './handoff.ts';
 import {
   DEFAULT_HANDOFFS_DIR,

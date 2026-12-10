@@ -1,19 +1,19 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { SubagentUsageItem, SubagentUsageSummary } from '../shared/types.ts';
+import type { SubagentUsageItem, SubagentUsageSummary } from '../../shared/types.ts';
 import {
   getAllCachedConvMeta,
   ID_RE,
   isKnownTopLevelConversation,
-} from './conversationService.ts';
-import { analyzeConversation, resolveTranscriptPath } from './transcript.ts';
-import { isUnsafeObjectKey } from './transcriptIO.ts';
+} from '../conversationService.ts';
+import { analyzeConversation, resolveTranscriptPath } from '../transcript/index.ts';
+import { isUnsafeObjectKey } from '../transcript/index.ts';
 import {
   isPlainObj,
   sanitizeParentId,
   type IndexableSessionSnapshot,
   type IndexedSessionSummary,
-} from './insightsSchema.ts';
+} from './schema.ts';
 
 export function readSwarmMembers(appData: string, convId: string): Array<{ id: string; label: string }> {
   if (!appData || !convId || !ID_RE.test(convId)) return [];

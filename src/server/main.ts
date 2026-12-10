@@ -21,14 +21,14 @@ import {
   peekCachedConvMeta,
   refreshConversationList,
 } from './conversationService.ts';
-import { buildFleetSnapshot, hasSwarmForConversation, warmSwarmIndex } from './fleet.ts';
+import { buildFleetSnapshot, hasSwarmForConversation, warmSwarmIndex } from './fleet/index.ts';
 import {
   buildInsightsSnapshot,
   resolveParentIdFromLedger,
   summarizeSessionSubagentUsage,
   syncSessionIntoInsights,
   triggerInsightsBackfill,
-} from './insights.ts';
+} from './insights/index.ts';
 import { getCacheGuardSettings, updateCacheGuardSettings } from './cacheGuardConfig.ts';
 import { getUiPrefs, updateUiPrefs } from './prefs.ts';
 import { getUsageSnapshot, warmUsageCache } from './usage.ts';
@@ -39,13 +39,13 @@ import {
   loadRuleDetail,
   loadStepDetail,
   peekConversationPromptSnippet,
+  peekConversationSubagentInfo,
   peekConversationWorkspaceRoot,
   registerProjectName,
   resolveProjectDisplay,
   resolveTranscriptPath,
-} from './transcript.ts';
+} from './transcript/index.ts';
 import { canonicalProjectPathFromWorkspaceRoot, collectWorkspaceDirs } from './workspaceConfig.ts';
-import { peekConversationSubagentInfo } from './transcriptIO.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 

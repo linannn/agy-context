@@ -4,20 +4,20 @@ import type {
   FleetAgent,
   FleetEvent,
   FleetTask,
-} from '../shared/types.ts';
-import { ID_RE, peekCachedConvMeta } from './conversationService.ts';
+} from '../../shared/types.ts';
+import { ID_RE, peekCachedConvMeta } from '../conversationService.ts';
 import {
   type analyzeConversation,
   loadStepDetail,
   oneLine,
-} from './transcript.ts';
+} from '../transcript/index.ts';
 import {
   isPlainRecord,
   readJsonSafe,
   type DiscoveredSwarm,
   type SwarmBoardLine,
   type SwarmViewFile,
-} from './fleetSwarmIndex.ts';
+} from './swarmIndex.ts';
 
 export const TERMINAL_STEP_STATUSES = new Set(['CANCELLED', 'CANCELED', 'ABORTED', 'ERROR', 'FAILED']);
 

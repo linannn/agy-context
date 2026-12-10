@@ -5,7 +5,7 @@ import type {
   CacheSurvivalSummary,
   InsightsDailyPoint,
   InsightsPreset,
-} from '../shared/types.ts';
+} from '../../shared/types.ts';
 import {
   buildSurvivalBucketStats,
   CACHE_SURVIVAL_ALIVE_RATIO,
@@ -13,15 +13,15 @@ import {
   CACHE_SURVIVAL_FAMILIES,
   CACHE_SURVIVAL_FAMILY_LABEL,
   CACHE_SURVIVAL_MIN_PREV_CTX,
-} from '../shared/cacheSurvival.ts';
-import { toLocalDateKey } from '../shared/format.ts';
+} from '../../shared/cacheSurvival.ts';
+import { toLocalDateKey } from '../../shared/format.ts';
 import {
   type getAllCachedConvMeta,
   isKnownTopLevelConversation,
-} from './conversationService.ts';
-import { registerProjectName } from './transcript.ts';
-import { isUnsafeObjectKey } from './transcriptIO.ts';
-import { canonicalProjectPathFromWorkspaceRoot } from './workspaceConfig.ts';
+} from '../conversationService.ts';
+import { registerProjectName } from '../transcript/index.ts';
+import { isUnsafeObjectKey } from '../transcript/index.ts';
+import { canonicalProjectPathFromWorkspaceRoot } from '../workspaceConfig.ts';
 import {
   addSurvivalTuple,
   CACHE_SURVIVAL_FAMILY_SET,
@@ -32,7 +32,7 @@ import {
   weekStartOf,
   type IndexedCacheSurvivalMap,
   type IndexedSessionSummary,
-} from './insightsSchema.ts';
+} from './schema.ts';
 
 export type SubagentOwner =
   | { kind: 'live'; ownerId: string }

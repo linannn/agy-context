@@ -6,15 +6,15 @@ import type {
   InsightsPreset,
   InsightsSnapshot,
   SubagentUsageSummary,
-} from '../shared/types.ts';
-import { toLocalDateKey } from '../shared/format.ts';
+} from '../../shared/types.ts';
+import { toLocalDateKey } from '../../shared/format.ts';
 import {
   getAllCachedConvMeta,
   ID_RE,
   isKnownTopLevelConversation,
   isTopLevelListLoaded,
   peekCachedConvMeta,
-} from './conversationService.ts';
+} from '../conversationService.ts';
 import {
   analyzeConversation,
   getLocalSkillCatalog,
@@ -23,11 +23,11 @@ import {
   registerProjectName,
   resolveProjectDisplay,
   resolveTranscriptPath,
-} from './transcript.ts';
+} from '../transcript/index.ts';
 import {
   isUnsafeObjectKey,
   peekConversationSubagentInfo,
-} from './transcriptIO.ts';
+} from '../transcript/index.ts';
 import {
   isPlainObj,
   resolveRange,
@@ -36,14 +36,14 @@ import {
   type DiskCachePayload,
   type IndexableSessionSnapshot,
   type IndexedSessionSummary,
-} from './insightsSchema.ts';
-import { buildIndexedSummaryFromSnap } from './insightsSessionStats.ts';
+} from './schema.ts';
+import { buildIndexedSummaryFromSnap } from './sessionStats.ts';
 import {
   clearSubagentUsageCacheForTests,
   summarizeSessionSubagentUsageFromLedger,
-} from './insightsSubagentUsage.ts';
-import { buildInsightsTimeSeries, resolveSubagentOwnership } from './insightsSeries.ts';
-import { aggregateInsightsRange } from './insightsAggregate.ts';
+} from './subagentUsage.ts';
+import { buildInsightsTimeSeries, resolveSubagentOwnership } from './series.ts';
+import { aggregateInsightsRange } from './aggregate.ts';
 
 const MAX_CORPUS_SESSIONS = 250;
 const MAX_DELETED_SESSIONS = 500;

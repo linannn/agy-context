@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { estimateTextTokens } from '../server/transcriptIO.ts';
+import { estimateTextTokens } from '../shared/modelUtils.ts';
 
 export interface PlannerAnchor {
   stepIndex: number;

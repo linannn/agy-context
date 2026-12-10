@@ -5,8 +5,8 @@ import type {
   FleetAgent,
   FleetAgentStatus,
   FleetSnapshot,
-} from '../shared/types.ts';
-import { emptyBreakdown, memberHueOf } from '../shared/categories.ts';
+} from '../../shared/types.ts';
+import { emptyBreakdown, memberHueOf } from '../../shared/categories.ts';
 import {
   ensureConversationMeta,
   getAllCachedConvMeta,
@@ -15,8 +15,8 @@ import {
   isKnownTopLevelConversation,
   listChildConversationsDetailed,
   peekCachedConvMeta,
-} from './conversationService.ts';
-import { resolveParentIdFromLedger } from './insights.ts';
+} from '../conversationService.ts';
+import { resolveParentIdFromLedger } from '../insights/index.ts';
 import {
   analyzeConversation,
   loadStepDetail,
@@ -24,8 +24,8 @@ import {
   peekConversationPromptSnippet,
   resolveTranscriptPath,
   shortModelName,
-} from './transcript.ts';
-import { peekConversationSubagentInfo } from './transcriptIO.ts';
+} from '../transcript/index.ts';
+import { peekConversationSubagentInfo } from '../transcript/index.ts';
 import {
   findCoordinatorSwarmSync,
   findSwarmForConversationAsync,
@@ -34,12 +34,12 @@ import {
   isPlainRecord,
   peekSwarmScanBucket,
   warmSwarmIndex,
-} from './fleetSwarmIndex.ts';
+} from './swarmIndex.ts';
 import {
   clipText,
   collectFleetEventsAndTasks,
   TERMINAL_STEP_STATUSES,
-} from './fleetEvents.ts';
+} from './events.ts';
 
 export { hasSwarmForConversation, warmSwarmIndex };
 
