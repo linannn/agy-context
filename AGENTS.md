@@ -5,8 +5,9 @@
 ## 结构与产物
 
 - `src/shared/`：类型定义、守恒归因（`distributeInteger`）、时间点/增量装配与格式化；前后端共用，禁引 Node API。
-- `src/server/`：只读解析本地 transcript、Swarm、工作区规则与 `ConversationService` RPC，提供 `/api/*` 并维护磁盘缓存（`insights-cache.v*.json`）。
+- `src/server/`：只读解析本地 transcript、Swarm、工作区规则与 `ConversationService` RPC，提供 `/api/*` 并维护磁盘缓存（`insights-cache.v*.json`）；`insights/`、`transcript/`、`fleet/` 为领域目录，跨模块统一经各自 `index.ts` 导入。
 - `src/client/`：React + ECharts 窄侧栏 UI（约 360–480px，亮/暗双主题），样式按视图拆在 `src/client/styles/`。
+- `tests/`：按功能域分文件（`transcript`、`insights`、`fleet`、`workspace-rules`、`parsers-shared`、`server`、`cache-guard`），新增用例归入对应域文件。
 - `sidecars/context_panel/{main.mjs,app.js,styles.css}`：随仓库提交的打包产物，**改 `src/` 后必须重建并一起提交**。
 
 ## 关键约束
