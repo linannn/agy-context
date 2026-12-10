@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   ContextCategory,
   LocalConfigRule,
@@ -102,6 +102,7 @@ export function InspectorTab(props: {
   const [pendingScrollNonce, setPendingScrollNonce] = useState<number | null>(null);
   const [flashActive, setFlashActive] = useState(false);
   const focusedCardRef = useRef<HTMLDivElement | null>(null);
+  const pendingAnchorRef = useRef<{ el: HTMLElement; prevTop: number } | null>(null);
   const flashTimerRef = useRef<number>(0);
   const scrollRafRef = useRef<number>(0);
   const lastScrolledNonceRef = useRef<number>(0);
@@ -139,6 +140,7 @@ export function InspectorTab(props: {
     const emptyRules = new Map<string, LoadedRuleDetail>();
     expandedRef.current = emptySteps;
     expandedRulesRef.current = emptyRules;
+    pendingAnchorRef.current = null;
     stepReqSeqRef.current.clear();
     ruleReqSeqRef.current.clear();
     setExpandedState({ convId: snap.conversationId, map: emptySteps });
@@ -154,37 +156,47 @@ export function InspectorTab(props: {
     clearJumpFocus();
   }, [snap.conversationId, clearJumpFocus]);
 
+  const collapseAllRules = useCallback((convId: string) => {
+    ruleReqSeqRef.current.clear();
+    if (expandedRulesRef.current.size === 0) return;
+    const empty = new Map<string, LoadedRuleDetail>();
+    expandedRulesRef.current = empty;
+    setExpandedRulesState({ convId, map: empty });
+  }, []);
+
+  const collapseAllSteps = useCallback((convId: string) => {
+    stepReqSeqRef.current.clear();
+    if (expandedRef.current.size === 0) return;
+    const empty = new Map<number, LoadedDetail>();
+    expandedRef.current = empty;
+    setExpandedState({ convId, map: empty });
+  }, []);
+
   const loadStep = useCallback(
     async (stepIndex: number, forceOpen = false) => {
       const convId = snap.conversationId;
       const existing = expandedRef.current.get(stepIndex);
       if (!forceOpen && existing) {
-        stepReqSeqRef.current.delete(stepIndex);
-        const nextSnap = new Map(expandedRef.current);
-        nextSnap.delete(stepIndex);
-        expandedRef.current = nextSnap;
-        setExpandedState((prev) => {
-          if (prev.convId !== convId || !prev.map.has(stepIndex)) return prev;
-          const next = new Map(prev.map);
-          next.delete(stepIndex);
-          return { convId, map: next };
-        });
+        collapseAllSteps(convId);
         return;
       }
+      collapseAllRules(convId);
       if (existing?.data && !existing.loading) {
+        if (expandedRef.current.size > 1) {
+          stepReqSeqRef.current.clear();
+          const only = new Map<number, LoadedDetail>([[stepIndex, existing]]);
+          expandedRef.current = only;
+          setExpandedState({ convId, map: only });
+        }
         return;
       }
       const reqSeq = ++nextReqSeqRef.current;
+      stepReqSeqRef.current.clear();
       stepReqSeqRef.current.set(stepIndex, reqSeq);
       const loadingEntry: LoadedDetail = { loading: true, renderMode: 'raw' };
-      const nextSnap = new Map(expandedRef.current);
-      nextSnap.set(stepIndex, loadingEntry);
+      const nextSnap = new Map<number, LoadedDetail>([[stepIndex, loadingEntry]]);
       expandedRef.current = nextSnap;
-      setExpandedState((prev) => {
-        const next = new Map(prev.convId === convId ? prev.map : EMPTY_STEP_MAP);
-        next.set(stepIndex, loadingEntry);
-        return { convId, map: next };
-      });
+      setExpandedState({ convId, map: nextSnap });
       try {
         const data = await fetchStepDetail(convId, stepIndex);
         if (convIdRef.current !== convId || stepReqSeqRef.current.get(stepIndex) !== reqSeq) return;
@@ -220,7 +232,7 @@ export function InspectorTab(props: {
         });
       }
     },
-    [snap.conversationId],
+    [snap.conversationId, collapseAllRules, collapseAllSteps],
   );
 
   const loadRule = useCallback(
@@ -228,37 +240,31 @@ export function InspectorTab(props: {
       const convId = snap.conversationId;
       const existing = expandedRulesRef.current.get(rulePath);
       if (!forceOpen && !forceReload && existing) {
-        ruleReqSeqRef.current.delete(rulePath);
-        const nextSnap = new Map(expandedRulesRef.current);
-        nextSnap.delete(rulePath);
-        expandedRulesRef.current = nextSnap;
-        setExpandedRulesState((prev) => {
-          if (prev.convId !== convId || !prev.map.has(rulePath)) return prev;
-          const next = new Map(prev.map);
-          next.delete(rulePath);
-          return { convId, map: next };
-        });
+        collapseAllRules(convId);
         return;
       }
+      collapseAllSteps(convId);
       if (!forceReload && existing?.data && !existing.loading) {
+        if (expandedRulesRef.current.size > 1) {
+          ruleReqSeqRef.current.clear();
+          const only = new Map<string, LoadedRuleDetail>([[rulePath, existing]]);
+          expandedRulesRef.current = only;
+          setExpandedRulesState({ convId, map: only });
+        }
         return;
       }
       const keepMode = existing?.renderMode || 'md';
       const reqSeq = ++nextReqSeqRef.current;
+      ruleReqSeqRef.current.clear();
       ruleReqSeqRef.current.set(rulePath, reqSeq);
       const loadingEntry: LoadedRuleDetail = {
         loading: true,
         ...(existing?.data ? { data: existing.data } : {}),
         renderMode: keepMode,
       };
-      const nextSnap = new Map(expandedRulesRef.current);
-      nextSnap.set(rulePath, loadingEntry);
+      const nextSnap = new Map<string, LoadedRuleDetail>([[rulePath, loadingEntry]]);
       expandedRulesRef.current = nextSnap;
-      setExpandedRulesState((prev) => {
-        const next = new Map(prev.convId === convId ? prev.map : EMPTY_RULE_MAP);
-        next.set(rulePath, loadingEntry);
-        return { convId, map: next };
-      });
+      setExpandedRulesState({ convId, map: nextSnap });
       try {
         const data = await fetchRuleDetail(convId, rulePath);
         if (convIdRef.current !== convId || ruleReqSeqRef.current.get(rulePath) !== reqSeq) return;
@@ -294,7 +300,7 @@ export function InspectorTab(props: {
         });
       }
     },
-    [snap.conversationId],
+    [snap.conversationId, collapseAllRules, collapseAllSteps],
   );
 
   // Reload already-expanded rules whenever rule metadata changes on disk or the user triggers a manual refresh
@@ -553,6 +559,18 @@ export function InspectorTab(props: {
 
   const visible = useMemo(() => matchingNodes.slice(0, limit), [matchingNodes, limit]);
 
+  // Keep a clicked card anchored in viewport when accordion-closing an expanded card above it
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    pendingAnchorRef.current = null;
+    if (!anchor.el.isConnected) return;
+    const delta = anchor.el.getBoundingClientRect().top - anchor.prevTop;
+    if (Math.abs(delta) >= 1) {
+      window.scrollBy(0, delta);
+    }
+  }, [expandedState, expandedRulesState]);
+
   // Dock the jumped step/rule cleanly below the sticky header once its card node is mounted
   useEffect(() => {
     if (pendingScrollNonce === null || pendingScrollNonce === lastScrolledNonceRef.current) return;
@@ -770,8 +788,12 @@ export function InspectorTab(props: {
                   type="button"
                   className="ci-step-summary"
                   aria-expanded={Boolean(detail)}
-                  onClick={() => {
+                  onClick={(e) => {
                     clearJumpFocus();
+                    if (!detail && (activeExpanded.size > 0 || activeExpandedRules.size > 0)) {
+                      const cardEl = e.currentTarget.closest<HTMLElement>('.ci-step-card');
+                      if (cardEl) pendingAnchorRef.current = { el: cardEl, prevTop: cardEl.getBoundingClientRect().top };
+                    }
                     loadRule(rule.path);
                   }}
                 >
@@ -858,8 +880,12 @@ export function InspectorTab(props: {
                         type="button"
                         className="ci-step-summary"
                         aria-expanded={Boolean(detail)}
-                        onClick={() => {
+                        onClick={(e) => {
                           clearJumpFocus();
+                          if (!detail && (activeExpanded.size > 0 || activeExpandedRules.size > 0)) {
+                            const cardEl = e.currentTarget.closest<HTMLElement>('.ci-step-card');
+                            if (cardEl) pendingAnchorRef.current = { el: cardEl, prevTop: cardEl.getBoundingClientRect().top };
+                          }
                           loadStep(n.seq);
                         }}
                       >
