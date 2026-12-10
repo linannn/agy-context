@@ -396,6 +396,16 @@ function extractMessageSenderId(raw: string): string {
   return plain?.[1] || '';
 }
 
+function extractMessageTimestamp(raw: string): number {
+  const headerMatch = MESSAGE_HEADER_RE.exec(raw || '');
+  if (!headerMatch) return 0;
+  const headerPart = headerMatch[1].split(/\bcontent=/i, 1)[0];
+  const m = /\btimestamp=([^\s\]"'\\]+)/i.exec(headerPart);
+  if (!m?.[1]) return 0;
+  const ms = Date.parse(m[1]);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
 function stripMessageEnvelope(raw: string): string {
   const text = (raw || '').trim();
   if (!text) return '';
@@ -877,7 +887,7 @@ export async function buildFleetSnapshot(
   let evtSeq = 1;
   const seenMessages: Array<{ fp: string; time: number }> = [];
   const seenDelegations = new Map<string, number>();
-  const pendingReports: FleetEvent[] = [];
+  const pendingReports: Array<{ event: FleetEvent; matchTime: number }> = [];
 
   for (const agent of agents) {
     const snap = visitedSnaps.get(agent.id);
@@ -993,21 +1003,25 @@ export async function buildFleetSnapshot(
         const sender = senderId && senderId !== agent.id ? agentById.get(senderId) : undefined;
         if (sender) {
           const cleanBody = clipText(stripMessageEnvelope(rawContent), 4000);
+          const envelopeTime = extractMessageTimestamp(rawContent);
           // Direction semantics: child -> parent is report, parent -> child is message
           const kind: FleetEvent['kind'] = sender.parentId && sender.parentId === agent.id ? 'report' : 'message';
           pendingReports.push({
-            id: `rep-${agent.id}-${node.seq}`,
-            seq: evtSeq++,
-            time: node.time,
-            kind,
-            fromId: sender.id,
-            fromName: sender.name,
-            toId: agent.id,
-            toName: agent.name,
-            preview: oneLine(cleanBody, 180),
-            text: cleanBody,
-            convId: agent.id,
-            stepIndex: node.seq,
+            matchTime: envelopeTime || node.time,
+            event: {
+              id: `rep-${agent.id}-${node.seq}`,
+              seq: evtSeq++,
+              time: node.time,
+              kind,
+              fromId: sender.id,
+              fromName: sender.name,
+              toId: agent.id,
+              toName: agent.name,
+              preview: oneLine(cleanBody, 180),
+              text: cleanBody,
+              convId: agent.id,
+              stepIndex: node.seq,
+            },
           });
         }
       }
@@ -1016,10 +1030,10 @@ export async function buildFleetSnapshot(
 
   // Only keep receiver-side SYSTEM_MESSAGE events that were not already captured via
   // sender's send_message or initial invoke_subagent delegation
-  for (const rep of pendingReports) {
+  for (const { event: rep, matchTime } of pendingReports) {
     const fp = messageFingerprint(rep.fromId, rep.toId, rep.text);
     const dup = seenMessages.some(
-      (sm) => sm.fp === fp && (sm.time === 0 || rep.time === 0 || Math.abs(sm.time - rep.time) <= 15_000),
+      (sm) => sm.fp === fp && (sm.time === 0 || matchTime === 0 || Math.abs(sm.time - matchTime) <= 15_000),
     );
     if (dup) continue;
     if (rep.kind === 'message') {

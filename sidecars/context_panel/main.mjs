@@ -6820,6 +6820,15 @@ function extractMessageSenderId(raw) {
   const plain = /\bsender=([0-9a-f-]{8,})(?=[\s\]"'\\]|$)/i.exec(text);
   return plain?.[1] || "";
 }
+function extractMessageTimestamp(raw) {
+  const headerMatch = MESSAGE_HEADER_RE.exec(raw || "");
+  if (!headerMatch) return 0;
+  const headerPart = headerMatch[1].split(/\bcontent=/i, 1)[0];
+  const m = /\btimestamp=([^\s\]"'\\]+)/i.exec(headerPart);
+  if (!m?.[1]) return 0;
+  const ms = Date.parse(m[1]);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
 function stripMessageEnvelope(raw) {
   const text = (raw || "").trim();
   if (!text) return "";
@@ -7286,29 +7295,33 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         const sender = senderId && senderId !== agent.id ? agentById.get(senderId) : void 0;
         if (sender) {
           const cleanBody = clipText(stripMessageEnvelope(rawContent), 4e3);
+          const envelopeTime = extractMessageTimestamp(rawContent);
           const kind = sender.parentId && sender.parentId === agent.id ? "report" : "message";
           pendingReports.push({
-            id: `rep-${agent.id}-${node.seq}`,
-            seq: evtSeq++,
-            time: node.time,
-            kind,
-            fromId: sender.id,
-            fromName: sender.name,
-            toId: agent.id,
-            toName: agent.name,
-            preview: oneLine(cleanBody, 180),
-            text: cleanBody,
-            convId: agent.id,
-            stepIndex: node.seq
+            matchTime: envelopeTime || node.time,
+            event: {
+              id: `rep-${agent.id}-${node.seq}`,
+              seq: evtSeq++,
+              time: node.time,
+              kind,
+              fromId: sender.id,
+              fromName: sender.name,
+              toId: agent.id,
+              toName: agent.name,
+              preview: oneLine(cleanBody, 180),
+              text: cleanBody,
+              convId: agent.id,
+              stepIndex: node.seq
+            }
           });
         }
       }
     }
   }
-  for (const rep of pendingReports) {
+  for (const { event: rep, matchTime } of pendingReports) {
     const fp = messageFingerprint(rep.fromId, rep.toId, rep.text);
     const dup = seenMessages.some(
-      (sm) => sm.fp === fp && (sm.time === 0 || rep.time === 0 || Math.abs(sm.time - rep.time) <= 15e3)
+      (sm) => sm.fp === fp && (sm.time === 0 || matchTime === 0 || Math.abs(sm.time - matchTime) <= 15e3)
     );
     if (dup) continue;
     if (rep.kind === "message") {

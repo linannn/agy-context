@@ -7612,3 +7612,105 @@ test('Fleet deduplicates subagent initial delegation SYSTEM_MESSAGE while preser
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Fleet deduplicates delayed send_message receipts using envelope timestamp while keeping receiver-only reports', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ctx-fleet-delayed-msg-'));
+  const appData = join(root, 'antigravity');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'empty-exec');
+  resetConversationServiceForTests();
+  resetInsightsStateForTests();
+
+  const writeSession = (convId: string, steps: Record<string, unknown>[]) => {
+    const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript.jsonl'), `${steps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf-8');
+  };
+  const wrapHostMessage = (ts: string, sender: string, content: string) =>
+    [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=${ts} sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${content}`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+
+  try {
+    const baseMs = Date.now() - 240_000;
+    const iso = (offsetMs: number) => new Date(baseMs + offsetMs).toISOString();
+    const parentId = 'dddd9999-9999-4999-9999-000000000001';
+    const subId = 'dddd9999-9999-4999-9999-000000000002';
+
+    // Subagent calls send_message at +10s; parent is busy and records SYSTEM_MESSAGE 27s later (+37s),
+    // while host envelope timestamp is +11s (1s after send_message).
+    // Parent also sends a follow-up at +40s, received by subagent 22s later (+62s) with envelope timestamp +41s.
+    // Finally, subagent produces a receiver-only completion report at +90s (no send_message step).
+    writeSession(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'run full check' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: iso(1_000),
+        model: 'gemini-3-pro',
+        input_tokens: 1_000,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Auditor', Prompt: 'Audit fleet dedupe' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(2_000), content: `Subagent started. conversationId: "${subId}"` },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(37_000), content: wrapHostMessage(iso(11_000), subId, 'Review complete with findings') },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: iso(39_000),
+        model: 'gemini-3-pro',
+        input_tokens: 1_200,
+        output_tokens: 40,
+        tool_calls: [{ name: 'send_message', args: { Recipient: subId, Message: 'Double check edge cases' } }],
+      },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', created_at: iso(40_000), content: 'Message sent' },
+      { step_index: 6, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(90_000), content: wrapHostMessage(iso(89_000), subId, 'Final receiver-only summary') },
+      { step_index: 7, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(100_000), content: wrapHostMessage(iso(99_000), subId, 'Review complete with findings') },
+      { step_index: 8, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(101_000), model: 'gemini-3-pro', input_tokens: 1_400, output_tokens: 40, content: 'all done' },
+    ]);
+    writeSession(subId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(3_000), content: wrapHostMessage(iso(2_000), parentId, 'Audit fleet dedupe') },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: iso(9_000),
+        model: 'gemini-3-pro',
+        input_tokens: 500,
+        output_tokens: 30,
+        tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: 'Review complete with findings' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(10_000), content: 'Message sent' },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(62_000), content: wrapHostMessage(iso(41_000), parentId, 'Double check edge cases') },
+      { step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(88_000), model: 'gemini-3-pro', input_tokens: 600, output_tokens: 30, content: 'Final receiver-only summary' },
+    ]);
+
+    const snap = await buildFleetSnapshot([appData], parentId, { force: true });
+    assert.equal(snap.events.filter((e) => e.kind === 'delegation').length, 1);
+    const messages = snap.events.filter((e) => e.kind === 'message');
+    assert.equal(messages.length, 1, 'delayed parent-to-child send_message receipt must not duplicate');
+    assert.equal(messages[0].text, 'Double check edge cases');
+    const reports = snap.events.filter((e) => e.kind === 'report');
+    assert.equal(reports.length, 3, 'delayed send_message must dedupe while receiver-only reports (including later same-text) remain');
+    assert.deepEqual(
+      reports.map((r) => r.text),
+      ['Review complete with findings', 'Final receiver-only summary', 'Review complete with findings'],
+    );
+  } finally {
+    resetInsightsStateForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    resetConversationServiceForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
