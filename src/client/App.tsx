@@ -900,15 +900,22 @@ export function App() {
     }
     const sameProject: RecentConversationItem[] = [];
     const otherProjects: RecentConversationItem[] = [];
+    const normPath = (p: string) => p.replace(/\/+$/, '');
+    // Preserve worktree-to-parent grouping during frontend hot-reload before a resident main.mjs restarts
+    const canonPath = (p: string, projName: string) => {
+      const clean = normPath(p);
+      if (!projName) return clean;
+      const m = /^(.+)\/\.?worktrees\/[^/]+(?:\/.*)?$/.exec(clean);
+      return m && m[1].split('/').pop() === projName ? m[1] : clean;
+    };
+    const curIsPath = curProjId.startsWith('/');
+    const curCanonPath = curIsPath ? canonPath(curProjId, curProjName) : '';
     for (const item of list) {
       let isSame = false;
       const itemProjId = item.projectId || '';
-      const bothUuidIds =
-        Boolean(curProjId && itemProjId) && !curProjId.startsWith('/') && !itemProjId.startsWith('/');
-      if (bothUuidIds) {
-        isSame = itemProjId === curProjId;
-      } else if (curProjId && itemProjId && curProjId === itemProjId) {
-        isSame = true;
+      const itemIsPath = itemProjId.startsWith('/');
+      if (curProjId && itemProjId && curIsPath === itemIsPath) {
+        isSame = curIsPath ? canonPath(itemProjId, item.project || '') === curCanonPath : itemProjId === curProjId;
       } else if (curProjName && item.project) {
         isSame = item.project === curProjName;
       }

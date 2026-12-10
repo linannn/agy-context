@@ -643,9 +643,13 @@ function hasNonEmptyToolCalls(raw) {
   }
   return false;
 }
+var NON_SUCCESS_STATUSES = /* @__PURE__ */ new Set(["ERROR", "FAILED", "CANCELED", "CANCELLED", "ABORTED"]);
+function isNonSuccessStatus(status) {
+  return typeof status === "string" && NON_SUCCESS_STATUSES.has(status.toUpperCase());
+}
 function isSuccessfulCheckpoint(obj) {
   if (obj.type !== "CHECKPOINT") return false;
-  if (obj.status === "ERROR") return false;
+  if (isNonSuccessStatus(obj.status)) return false;
   if (typeof obj.error === "string" && obj.error.trim().length > 0) return false;
   if (obj.error && typeof obj.error === "object") return false;
   return true;
@@ -800,7 +804,7 @@ function readTranscriptTail(transcriptPath) {
         const stepIdx = typeof obj.step_index === "number" && Number.isFinite(obj.step_index) && obj.step_index >= 0 ? Math.floor(obj.step_index) : i;
         if (!trailingNonMetaType && type !== "SYSTEM_MESSAGE" && type !== "ERROR_MESSAGE" && type !== "EPHEMERAL_MESSAGE") {
           trailingNonMetaType = type;
-          if (type === "PLANNER_RESPONSE" && status !== "ERROR" && !hasNonEmptyToolCalls(obj.tool_calls)) {
+          if (type === "PLANNER_RESPONSE" && !isNonSuccessStatus(status) && !hasNonEmptyToolCalls(obj.tool_calls)) {
             trailingPlannerNoTools = true;
           }
         }
@@ -842,7 +846,7 @@ function readTranscriptTail(transcriptPath) {
           hitNonExplicitUser = true;
           break;
         }
-        if (trailingPlannerNoTools && currentUserStepIndex < 0 && !lastCheckpoint && type === "PLANNER_RESPONSE" && status !== "ERROR" && !hasNonEmptyToolCalls(obj.tool_calls)) {
+        if (trailingPlannerNoTools && currentUserStepIndex < 0 && !lastCheckpoint && type === "PLANNER_RESPONSE" && !isNonSuccessStatus(status) && !hasNonEmptyToolCalls(obj.tool_calls)) {
           crossedPriorFinalReply = true;
         }
         if (!lastPlanner && type === "PLANNER_RESPONSE") {

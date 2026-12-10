@@ -1544,3 +1544,57 @@ test('CR round-6 (#13): top-level directory paths like "/tmp ..." do not bypass 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('CR round-8 (#2): canceled or failed CHECKPOINT without error text does not reset Cache Guard context', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-cg-canceled-cp-'));
+  try {
+    const now = Date.parse('2026-12-10T10:00:00Z');
+    const oldAt = new Date(now - 60 * 60_000).toISOString();
+    const cancelAt = new Date(now - 59 * 60_000).toISOString();
+    const nowIso = new Date(now).toISOString();
+    const mockFetch: typeof fetch = async () => new Response(JSON.stringify({ items: [] }), { status: 200 });
+
+    for (const [idx, status] of ['CANCELED', 'CANCELLED', 'ABORTED', 'FAILED'].entries()) {
+      const convId = `99998888-8888-4888-8888-00000000000${idx + 1}`;
+      const pluginDataDir = join(root, `plugin-data-${idx}`);
+      const handoffsDir = join(root, `handoffs-${idx}`);
+      const transcriptPath = makeConversationFixture(root, convId, [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\nstart\n</USER_REQUEST>' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 150_000, output_tokens: 300, content: 'reply' },
+        { step_index: 2, type: 'CHECKPOINT', source: 'SYSTEM', status, created_at: cancelAt, content: '' },
+        { step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ncontinue work\n</USER_REQUEST>' },
+      ]);
+
+      const tail = readTranscriptTail(transcriptPath);
+      assert.ok(tail);
+      assert.equal(tail.lastCheckpoint, null, `${status} CHECKPOINT must not count as successful compaction`);
+      assert.equal(tail.postCompactPending, false);
+      assert.equal(tail.currentCtxTokens, 160_000, `${status} CHECKPOINT must preserve prior 160K context`);
+
+      const res = await evaluatePreInvocation(
+        { hookEventName: 'PreInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'continue work', invocationNum: 0 },
+        {
+          now,
+          pluginDataDir,
+          handoffsDir,
+          claudeMemSettingsPath: join(root, 'missing-claude-mem.json'),
+          configFilePath: join(pluginDataDir, 'cache-guard.json'),
+          configOverrides: { enabled: true, coldIdleMinutes: 30, softReminders: false },
+          fetchImpl: mockFetch,
+        },
+      );
+      assert.equal(res.terminationBehavior, 'terminate', `${status} CHECKPOINT must still trigger cold-cache interception`);
+    }
+
+    // Canceled trailing PLANNER_RESPONSE without tool_calls must not count as a completed final reply
+    const cancelReplyId = '99998888-8888-4888-8888-000000000009';
+    const cancelReplyPath = makeConversationFixture(root, cancelReplyId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nhello\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'CANCELED', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 260_000, output_tokens: 10, content: '' },
+    ]);
+    const cancelReplyTail = readTranscriptTail(cancelReplyPath);
+    assert.equal(cancelReplyTail?.isFinalReplyTurn, false, 'canceled PLANNER_RESPONSE must not trigger PostInvocation final reply');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

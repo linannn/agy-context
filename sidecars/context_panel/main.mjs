@@ -1980,17 +1980,30 @@ function isExcludedWorkspacePath(startDir, home, geminiDir) {
   }
   return false;
 }
+function isDirectorySafe(p) {
+  try {
+    return statSync4(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
 function canonicalProjectPathFromWorkspaceRoot(rootPath) {
   const clean = rootPath.replace(/\/+$/, "");
   if (!clean) return "";
+  if (isDirectorySafe(join5(clean, ".git"))) return clean;
   const home = homedir3().replace(/\/+$/, "");
   const segs = clean.split("/");
-  const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === ".worktrees" || s === "worktrees"));
-  if (wtIdx > 1) {
+  for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
+    const seg = segs[wtIdx];
+    if (seg !== ".worktrees" && seg !== "worktrees") continue;
     const repoPath = segs.slice(0, wtIdx).join("/");
-    if (repoPath && repoPath !== home && segs[wtIdx - 1]) {
-      return repoPath;
+    if (!repoPath || repoPath === home || !segs[wtIdx - 1]) continue;
+    if (existsSync2(repoPath)) {
+      if (!existsSync2(join5(repoPath, ".git"))) continue;
+    } else if (seg !== ".worktrees") {
+      continue;
     }
+    return repoPath;
   }
   return clean;
 }
@@ -6793,13 +6806,27 @@ function locateAppData(appDataDirs, convId) {
   }
   return null;
 }
+var MESSAGE_HEADER_RE = /(?:^\s*|<SYSTEM_MESSAGE>\s*)\[Message\]([^\r\n]*)/i;
+function extractMessageSenderId(raw) {
+  const text = raw || "";
+  const headerMatch = MESSAGE_HEADER_RE.exec(text);
+  if (headerMatch) {
+    const headerPart = headerMatch[1].split(/\bcontent=/i, 1)[0];
+    const m = /\bsender=([^\s\]"'\\]+)/i.exec(headerPart);
+    const s = m?.[1] || "";
+    return s && ID_RE.test(s) ? s : "";
+  }
+  if (/<SYSTEM_MESSAGE>/i.test(text)) return "";
+  const plain = /\bsender=([0-9a-f-]{8,})(?=[\s\]"'\\]|$)/i.exec(text);
+  return plain?.[1] || "";
+}
 function stripMessageEnvelope(raw) {
   const text = (raw || "").trim();
   if (!text) return "";
-  const m = /^\[Message\][^\n]*?\bcontent=([\s\S]*)$/i.exec(text);
-  if (m && m[1]) return m[1].trim();
-  const idx = text.indexOf("content=");
-  if (text.startsWith("[Message]") && idx > 0) return text.slice(idx + 8).trim();
+  const m = /(?:^|<SYSTEM_MESSAGE>\s*)\[Message\][^\r\n]*?\bcontent=([\s\S]*)$/i.exec(text);
+  if (m && m[1]) {
+    return m[1].replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, "").trim();
+  }
   return text;
 }
 function clipText(raw, maxLen = 4e3) {
@@ -7247,13 +7274,12 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
           convId: agent.id,
           stepIndex: node.seq
         });
-      } else if (node.type === "SYSTEM_MESSAGE" && /sender=([0-9a-f-]{8,})/i.test(node.preview)) {
-        const m = /sender=([0-9a-f-]{8,})/i.exec(node.preview);
-        const senderId = m?.[1] || "";
-        const sender = agentById.get(senderId);
+      } else if (node.type === "SYSTEM_MESSAGE" && agentById.size > 1 && /(?:<SYSTEM_MESSAGE>|\[Message\]|\bsender=)/i.test(node.preview)) {
+        const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
+        const rawContent = typeof detail?.step?.content === "string" && detail.step.content.trim() ? detail.step.content : node.preview;
+        const senderId = extractMessageSenderId(rawContent);
+        const sender = senderId && senderId !== agent.id ? agentById.get(senderId) : void 0;
         if (sender) {
-          const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
-          const rawContent = typeof detail?.step?.content === "string" && detail.step.content.trim() ? detail.step.content : node.preview;
           const cleanBody = clipText(stripMessageEnvelope(rawContent), 4e3);
           const kind = sender.parentId && sender.parentId === agent.id ? "report" : "message";
           pendingReports.push({
@@ -8157,7 +8183,7 @@ async function buildRecentList(appDataDirs, forceRefresh = false) {
       size: entry.size,
       running: entry.meta?.runState === "RUN_STATE_RUNNING",
       project: proj.id !== "__unlinked__" ? proj.name : void 0,
-      projectId: entry.meta?.projectId || entry.wsRoot || void 0
+      projectId: entry.meta?.projectId || (entry.wsRoot ? canonicalProjectPathFromWorkspaceRoot(entry.wsRoot) : void 0)
     };
   });
   recentListCache = { key, fetchedAt: now, ready: topReady || isConversationListSettled(), items };
@@ -8268,7 +8294,7 @@ app.api(
       wsRoot,
       Boolean(snap.summary.workspaceRoot)
     );
-    const projectId = meta?.projectId || wsRoot || void 0;
+    const projectId = meta?.projectId || (wsRoot ? canonicalProjectPathFromWorkspaceRoot(wsRoot) : void 0);
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ""}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
     const cfgTag = cfgRef ? `${cfgRef.ruleCount}:${cfgRef.rulesEstTokens}:${cfgRef.rules.map((r) => `${r.path}:${r.bytes}:${r.estTokens}:${r.mtimeMs || 0}`).join(",")}` : "";

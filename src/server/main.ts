@@ -44,7 +44,7 @@ import {
   resolveProjectDisplay,
   resolveTranscriptPath,
 } from './transcript.ts';
-import { collectWorkspaceDirs } from './workspaceConfig.ts';
+import { canonicalProjectPathFromWorkspaceRoot, collectWorkspaceDirs } from './workspaceConfig.ts';
 import { peekConversationSubagentInfo } from './transcriptIO.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -155,7 +155,7 @@ async function buildRecentList(
       size: entry.size,
       running: entry.meta?.runState === 'RUN_STATE_RUNNING',
       project: proj.id !== '__unlinked__' ? proj.name : undefined,
-      projectId: entry.meta?.projectId || entry.wsRoot || undefined,
+      projectId: entry.meta?.projectId || (entry.wsRoot ? canonicalProjectPathFromWorkspaceRoot(entry.wsRoot) : undefined),
     };
   });
   recentListCache = { key, fetchedAt: now, ready: topReady || isConversationListSettled(), items };
@@ -288,7 +288,7 @@ app.api(
       wsRoot,
       Boolean(snap.summary.workspaceRoot),
     );
-    const projectId = meta?.projectId || wsRoot || undefined;
+    const projectId = meta?.projectId || (wsRoot ? canonicalProjectPathFromWorkspaceRoot(wsRoot) : undefined);
     const compTag = `${snap.summary.compactionThreshold || 0}:${snap.summary.compactionThresholdSource || ''}:${snap.summary.compactionThresholdSamples || 0}`;
     const cfgRef = snap.localConfigRef;
     const cfgTag = cfgRef

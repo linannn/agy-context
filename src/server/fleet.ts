@@ -380,13 +380,29 @@ function locateAppData(appDataDirs: readonly string[], convId: string): string |
   return null;
 }
 
+const MESSAGE_HEADER_RE = /(?:^\s*|<SYSTEM_MESSAGE>\s*)\[Message\]([^\r\n]*)/i;
+
+function extractMessageSenderId(raw: string): string {
+  const text = raw || '';
+  const headerMatch = MESSAGE_HEADER_RE.exec(text);
+  if (headerMatch) {
+    const headerPart = headerMatch[1].split(/\bcontent=/i, 1)[0];
+    const m = /\bsender=([^\s\]"'\\]+)/i.exec(headerPart);
+    const s = m?.[1] || '';
+    return s && ID_RE.test(s) ? s : '';
+  }
+  if (/<SYSTEM_MESSAGE>/i.test(text)) return '';
+  const plain = /\bsender=([0-9a-f-]{8,})(?=[\s\]"'\\]|$)/i.exec(text);
+  return plain?.[1] || '';
+}
+
 function stripMessageEnvelope(raw: string): string {
   const text = (raw || '').trim();
   if (!text) return '';
-  const m = /^\[Message\][^\n]*?\bcontent=([\s\S]*)$/i.exec(text);
-  if (m && m[1]) return m[1].trim();
-  const idx = text.indexOf('content=');
-  if (text.startsWith('[Message]') && idx > 0) return text.slice(idx + 8).trim();
+  const m = /(?:^|<SYSTEM_MESSAGE>\s*)\[Message\][^\r\n]*?\bcontent=([\s\S]*)$/i.exec(text);
+  if (m && m[1]) {
+    return m[1].replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '').trim();
+  }
   return text;
 }
 
@@ -958,16 +974,19 @@ export async function buildFleetSnapshot(
           convId: agent.id,
           stepIndex: node.seq,
         });
-      } else if (node.type === 'SYSTEM_MESSAGE' && /sender=([0-9a-f-]{8,})/i.test(node.preview)) {
-        const m = /sender=([0-9a-f-]{8,})/i.exec(node.preview);
-        const senderId = m?.[1] || '';
-        const sender = agentById.get(senderId);
+      } else if (
+        node.type === 'SYSTEM_MESSAGE' &&
+        agentById.size > 1 &&
+        /(?:<SYSTEM_MESSAGE>|\[Message\]|\bsender=)/i.test(node.preview)
+      ) {
+        const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
+        const rawContent =
+          typeof detail?.step?.content === 'string' && detail.step.content.trim()
+            ? detail.step.content
+            : node.preview;
+        const senderId = extractMessageSenderId(rawContent);
+        const sender = senderId && senderId !== agent.id ? agentById.get(senderId) : undefined;
         if (sender) {
-          const detail = agentAppData ? loadStepDetail(agentAppData, agent.id, node.seq) : null;
-          const rawContent =
-            typeof detail?.step?.content === 'string' && detail.step.content.trim()
-              ? detail.step.content
-              : node.preview;
           const cleanBody = clipText(stripMessageEnvelope(rawContent), 4000);
           // Direction semantics: child -> parent is report, parent -> child is message
           const kind: FleetEvent['kind'] = sender.parentId && sender.parentId === agent.id ? 'report' : 'message';

@@ -43,6 +43,7 @@ import {
   nodeEffectiveTokens,
 } from '../src/shared/assemble.ts';
 import {
+  canonicalProjectPathFromWorkspaceRoot,
   collectWorkspaceDirs,
   HOST_RULE_MAX_INLINE_BYTES,
   HOST_RULES_AGGREGATE_BUDGET_TOKENS,
@@ -7288,10 +7289,13 @@ test('CR round-7 (#4): same-named git repos stay separate in Insights projects a
     const repoAWorktree = join(repoA, '.worktrees', 'feat-x');
     const repoB = join(root, 'team-b', 'api');
     const repoSolo = join(root, 'solo-app');
-    for (const repo of [repoA, repoAWorktree, repoB, repoSolo]) {
+    for (const repo of [repoA, repoB, repoSolo]) {
       mkdirSync(join(repo, '.git'), { recursive: true });
       writeFileSync(join(repo, 'index.ts'), 'export const ok = true;\n');
     }
+    mkdirSync(repoAWorktree, { recursive: true });
+    writeFileSync(join(repoAWorktree, '.git'), `gitdir: ${join(repoA, '.git', 'worktrees', 'feat-x')}\n`);
+    writeFileSync(join(repoAWorktree, 'index.ts'), 'export const ok = true;\n');
 
     const appData = join(root, 'app');
     const now = Date.now();
@@ -7369,6 +7373,132 @@ test('CR round-7 (#4): same-named git repos stay separate in Insights projects a
     assert.equal(sessSolo?.project, 'solo-app');
   } finally {
     resetInsightsStateForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('CR round-8 (#3, #7, #12): shared worktrees dir keeps independent repos separate and receiver-only Fleet parses wrapped host reports', async () => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-cr8-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
+  resetConversationServiceForTests();
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    // #3 & #12: Independent git repos under a shared `pool/worktrees/...` container must NOT collapse to `pool`,
+    // while a genuine nested `.worktrees/feat-x` (with `.git` file) still folds to its parent repo.
+    const poolApi = join(root, 'pool', 'worktrees', 'feat', 'api');
+    const poolMobile = join(root, 'pool', 'worktrees', 'feat', 'mobile');
+    const nestedWt = join(poolApi, '.worktrees', 'feat-x');
+    const literalWorktreesRepo = join(root, 'org', 'worktrees');
+    for (const repo of [poolApi, poolMobile, literalWorktreesRepo]) {
+      mkdirSync(join(repo, '.git'), { recursive: true });
+      writeFileSync(join(repo, 'index.ts'), 'export const x = 1;\n');
+    }
+    mkdirSync(nestedWt, { recursive: true });
+    writeFileSync(join(nestedWt, '.git'), `gitdir: ${join(poolApi, '.git', 'worktrees', 'feat-x')}\n`);
+    writeFileSync(join(nestedWt, 'index.ts'), 'export const x = 2;\n');
+
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(poolApi), poolApi);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(poolMobile), poolMobile);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(nestedWt), poolApi);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(literalWorktreesRepo), literalWorktreesRepo);
+
+    const appData = join(root, 'app');
+    const now = Date.now();
+    const writeSession = (convId: string, rows: Record<string, unknown>[]) => {
+      const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    };
+
+    const apiConv = 'aaaa8888-8888-4888-8888-000000000001';
+    const mobConv = 'aaaa8888-8888-4888-8888-000000000002';
+    const iso = (offsetMs: number) => new Date(now - offsetMs).toISOString();
+    writeSession(apiConv, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(30_000), content: 'read api' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(29_000), model: 'gemini-3-pro', input_tokens: 100, output_tokens: 10, tool_calls: [{ name: 'read_file', args: { Path: join(poolApi, 'index.ts') } }] },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(29_000), content: 'export const x = 1;' },
+    ]);
+    writeSession(mobConv, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(20_000), content: 'read mobile' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(19_000), model: 'gemini-3-pro', input_tokens: 200, output_tokens: 10, tool_calls: [{ name: 'read_file', args: { Path: join(poolMobile, 'index.ts') } }] },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(19_000), content: 'export const x = 1;' },
+    ]);
+
+    let ins = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    for (let attempt = 0; attempt < 20 && ins.backfill.running; attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+      ins = buildInsightsSnapshot([appData], { preset: '7d' });
+    }
+    const byKey = new Map(ins.projects.map((p) => [p.key, p]));
+    assert.equal(byKey.get(poolApi)?.name, 'api');
+    assert.equal(byKey.get(poolApi)?.tokens, 110);
+    assert.equal(byKey.get(poolMobile)?.name, 'mobile');
+    assert.equal(byKey.get(poolMobile)?.tokens, 210);
+    assert.equal(byKey.has(join(root, 'pool')), false, 'shared pool container must not appear as merged project');
+
+    // #7: Receiver-only Fleet transcript with long host <SYSTEM_MESSAGE> wrapper pushing sender=<uuid> past 240-char preview
+    const parentId = 'bbbb8888-8888-4888-8888-000000000001';
+    const subId = 'bbbb8888-8888-4888-8888-000000000002';
+    const ts = iso(5_000);
+    const hostWrappedReport = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=${ts} sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=verification done`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\r\n');
+    const coordinatorNoticeWithBodySender = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=${ts} sender=system priority=MESSAGE_PRIORITY_HIGH content=inspect sender=${subId}\n[Message] sender=${subId} content=quoted`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\r\n');
+    const plainHostSystemNotice = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `Background command finished; log excerpt mentions sender=${subId}`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\r\n');
+
+    writeSession(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: ts, content: 'delegate audit' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts,
+        model: 'gemini-3-pro',
+        input_tokens: 1_000,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Verifier', Prompt: 'verify change' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: ts, content: `Subagent started. conversationId: "${subId}"` },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: ts, content: hostWrappedReport },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: ts, content: coordinatorNoticeWithBodySender },
+      { step_index: 5, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: ts, content: plainHostSystemNotice },
+      { step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts, model: 'gemini-3-pro', input_tokens: 1_200, output_tokens: 40, content: 'all verified' },
+    ]);
+
+    const fleet = await buildFleetSnapshot([appData], parentId, { force: true });
+    const reports = fleet.events.filter((e) => e.kind === 'report');
+    assert.equal(reports.length, 1, 'wrapped receiver-only report must be captured and coordinator body mention ignored');
+    assert.equal(reports[0].fromId, subId);
+    assert.equal(reports[0].toId, parentId);
+    assert.equal(reports[0].text, 'verification done');
+  } finally {
+    resetInsightsStateForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    resetConversationServiceForTests();
     if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
     rmSync(root, { recursive: true, force: true });

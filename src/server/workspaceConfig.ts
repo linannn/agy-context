@@ -129,17 +129,32 @@ function isExcludedWorkspacePath(startDir: string, home: string, geminiDir: stri
   return false;
 }
 
+function isDirectorySafe(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export function canonicalProjectPathFromWorkspaceRoot(rootPath: string): string {
   const clean = rootPath.replace(/\/+$/, '');
   if (!clean) return '';
+  // An existing standalone git repo has a `.git` directory; real git worktrees use a `.git` file.
+  if (isDirectorySafe(join(clean, '.git'))) return clean;
   const home = homedir().replace(/\/+$/, '');
   const segs = clean.split('/');
-  const wtIdx = segs.findIndex((s, idx) => idx > 1 && (s === '.worktrees' || s === 'worktrees'));
-  if (wtIdx > 1) {
+  for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
+    const seg = segs[wtIdx];
+    if (seg !== '.worktrees' && seg !== 'worktrees') continue;
     const repoPath = segs.slice(0, wtIdx).join('/');
-    if (repoPath && repoPath !== home && segs[wtIdx - 1]) {
-      return repoPath;
+    if (!repoPath || repoPath === home || !segs[wtIdx - 1]) continue;
+    if (existsSync(repoPath)) {
+      if (!existsSync(join(repoPath, '.git'))) continue;
+    } else if (seg !== '.worktrees') {
+      continue;
     }
+    return repoPath;
   }
   return clean;
 }
