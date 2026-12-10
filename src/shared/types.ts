@@ -114,6 +114,24 @@ export interface StepBrief {
   response?: { seq: number; text: string; calls: string[]; tokens: number; err?: boolean };
 }
 
+export type CacheMissCause =
+  | 'compacted'
+  | 'model_switch'
+  | 'effort_switch'
+  | 'rewind'
+  | 'media'
+  | 'ephemeral'
+  | 'self_eviction'
+  | 'ttl_expired'
+  | 'evicted';
+
+export interface CacheMissInfo {
+  cause: CacheMissCause;
+  lostTokens: number;
+  retentionRate: number;
+  gapMs?: number;
+}
+
 export interface RequestRecord {
   seq: number;
   turn: number;
@@ -150,6 +168,7 @@ export interface RequestRecord {
   overheadMs: number;
   tps: number;
   hasError: boolean;
+  cacheMiss?: CacheMissInfo;
   brief: StepBrief;
 }
 

@@ -6,7 +6,13 @@ import type {
   GridComponentOption,
   TooltipComponentOption,
 } from 'echarts/components';
-import type { CheckpointRecord, ContextCategory, RequestRecord } from '../../shared/types.ts';
+import type {
+  CacheMissCause,
+  CacheMissInfo,
+  CheckpointRecord,
+  ContextCategory,
+  RequestRecord,
+} from '../../shared/types.ts';
 import { CATS, CONTEXT_SPIKE_THRESHOLD, CONTEXT_WARN_THRESHOLD } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtSigned } from '../../shared/format.ts';
 import { echarts, probeCssColor } from '../echarts.ts';
@@ -22,6 +28,42 @@ type ECOption = ComposeOption<
 export type ChartMetric = 'total' | 'delta';
 export type ChartColorMode = 'cache' | 'cats';
 export type ChartRangePreset = 'since-compact' | 'recent30' | 'all' | 'custom';
+
+export const CACHE_MISS_CAUSE_LABEL: Record<CacheMissCause, string> = {
+  compacted: '压缩重建',
+  effort_switch: '切换档位',
+  model_switch: '切换模型',
+  rewind: '上下文回退',
+  media: '引入图片',
+  ephemeral: '系统注入',
+  self_eviction: '轮内超时',
+  ttl_expired: '空闲过期',
+  evicted: '服务端淘汰',
+};
+
+export const CACHE_MISS_CAUSE_DESC: Record<CacheMissCause, string> = {
+  compacted: '压缩后新前缀冷启动',
+  effort_switch: '同模型切换思考或推理档位导致前缀失效',
+  model_switch: '切换不同模型或上下文窗口导致前缀失效',
+  rewind: '输入长度显著回缩（如回退或编辑历史），前缀变化',
+  media: 'Gemini 引入栅格图片或媒体触发前缀重建',
+  ephemeral: '中途插入临时系统消息打断前缀',
+  self_eviction: '无新用户输入但步间隔超过缓存保活期（如长工具或子代理耗时过长）',
+  ttl_expired: '距上次请求间隔超过缓存保活期',
+  evicted: '未超保活期且无明显前缀变化，疑似服务端提前淘汰',
+};
+
+export function formatCacheMissTitle(miss: CacheMissInfo): string {
+  const base = CACHE_MISS_CAUSE_LABEL[miss.cause];
+  if (
+    (miss.cause === 'ttl_expired' || miss.cause === 'self_eviction' || miss.cause === 'evicted') &&
+    miss.gapMs !== undefined &&
+    miss.gapMs > 0
+  ) {
+    return `${base} ${fmtDuration(miss.gapMs)}`;
+  }
+  return base;
+}
 
 const PLOT_LEFT = 44;
 const PLOT_RIGHT = 10;
@@ -646,11 +688,15 @@ export function TimelineChart(props: {
           const prevTot = prevTotalBySeq ? prevTotalBySeq.get(r.seq) : idx > 0 ? requests[idx - 1].total : undefined;
           const effDelta = r.isPostCheckpoint && prevTot !== undefined ? r.total - prevTot : r.deltaTokens;
           const deltaStr = fmtSigned(effDelta);
+          const missLine = r.cacheMiss
+            ? `<div style="font-variant-numeric:tabular-nums;margin-top:3px;padding-top:3px;border-top:1px solid ${colors.line}"><span style="color:${colors.warning}">●</span> 缓存失效: <b>${escHtml(formatCacheMissTitle(r.cacheMiss))}</b> · 重算 ${fmtCompact(r.cacheMiss.lostTokens)}</div>`
+            : '';
           return [
             `<div style="font-weight:600;margin-bottom:3px">#${r.globalStep} (Turn ${r.turn}) · ${escHtml(r.shortModel || r.model)}</div>`,
             `<div style="font-variant-numeric:tabular-nums">总计: <b>${fmtCompact(r.total)}</b> (${deltaStr})</div>`,
             `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.success}">●</span> 缓存命中: <b>${fmtCompact(r.cacheReadTokens)}</b> (${hitPct}%)</div>`,
             `<div style="font-variant-numeric:tabular-nums"><span style="color:${colors.blue}">●</span> 新输入: <b>${fmtCompact(Math.max(0, r.total - r.cacheReadTokens))}</b> · 输出 ${fmtCompact(r.outputTokens)}${dur}</div>`,
+            missLine,
           ].join('');
         },
       },

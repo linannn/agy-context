@@ -179,6 +179,9 @@
   position: relative;
   scroll-margin-top: calc(var(--ci-header-h, 112px) + 12px);
 }
+.lc-cg-wrap.flash > .lc-card {
+  animation: ci-card-pulse 1.5s ease-out;
+}
 .lc-cg-head-right {
   margin-left: auto;
   display: inline-flex;

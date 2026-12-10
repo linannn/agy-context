@@ -182,6 +182,33 @@ button { cursor: pointer; }
   outline-offset: 1px;
 }
 
+@keyframes ci-jump-ring {
+  0% {
+    box-shadow: 0 0 0 2px var(--lc-brand), 0 0 0 6px color-mix(in srgb, var(--lc-brand) 26%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--lc-brand) 72%, transparent), 0 0 0 3px color-mix(in srgb, var(--lc-brand) 12%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--lc-brand) 42%, transparent);
+  }
+}
+
+@keyframes ci-card-pulse {
+  0% {
+    border-color: var(--lc-brand);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--lc-brand) 28%, transparent);
+  }
+  75% {
+    border-color: color-mix(in srgb, var(--lc-brand) 65%, var(--lc-border-2));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--lc-brand) 14%, transparent);
+  }
+  100% {
+    border-color: var(--lc-border-2);
+    box-shadow: var(--lc-shadow-card);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.001ms !important;

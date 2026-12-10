@@ -83,6 +83,29 @@
   gap: 6px 10px;
   font-variant-numeric: tabular-nums;
 }
+.ci-tl-miss-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  font-variant-numeric: tabular-nums;
+}
+.ci-tl-miss-meta {
+  font-size: var(--text-2xs);
+  color: var(--ci-fg-2);
+}
+.ci-miss-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: color-mix(in srgb, var(--ci-warning) 16%, transparent);
+  color: var(--ci-warning-fg);
+  white-space: nowrap;
+}
 .ci-mini-bar {
   display: flex;
   height: 6px;
@@ -121,6 +144,12 @@
 .ci-tl-list { display: flex; flex-direction: column; gap: 8px; }
 
 /* Session Key Events List inside Timeline */
+.ci-events-card {
+  scroll-margin-top: calc(var(--ci-header-h, 112px) + 12px);
+}
+.ci-events-card.flash {
+  animation: ci-card-pulse 1.5s ease-out;
+}
 .ci-ev-list {
   display: flex;
   flex-direction: column;

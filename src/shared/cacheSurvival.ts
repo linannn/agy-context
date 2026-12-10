@@ -51,6 +51,26 @@ export function sanitizeCacheGuardSettings(
 export const CACHE_SURVIVAL_MIN_PREV_CTX = 50_000;
 export const CACHE_SURVIVAL_ALIVE_RATIO = 0.2;
 
+export const CACHE_MISS_MIN_BASE_TOKENS = 10_000;
+export const CACHE_MISS_MIN_LOST_TOKENS = 10_000;
+export const CACHE_MISS_MAX_RETENTION = 0.6;
+export const CACHE_MISS_TTL_MS_GEMINI = 15 * 60_000;
+export const CACHE_MISS_TTL_MS_DEFAULT = 5 * 60_000;
+export const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|tiff?)$/i;
+
+export function cacheTtlMsForFamily(family: CacheSurvivalModelFamily): number {
+  return family === 'gemini' ? CACHE_MISS_TTL_MS_GEMINI : CACHE_MISS_TTL_MS_DEFAULT;
+}
+
+export function isPromptRewind(prevTokens: number, currTokens: number): boolean {
+  return prevTokens > 0 && currTokens > 0 && currTokens < prevTokens - Math.max(5_000, prevTokens * 0.1);
+}
+
+/** Matches binary/raster image paths while excluding text-based `.svg`. */
+export function isRasterImagePath(filePath: unknown): boolean {
+  return typeof filePath === 'string' && RASTER_IMAGE_EXT_RE.test(filePath.trim());
+}
+
 export interface CacheSurvivalBucketDef {
   key: CacheSurvivalBucketKey;
   label: string;

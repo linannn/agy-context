@@ -114,50 +114,22 @@ function buildColdBlockMessage(opts: {
   const passMin = Math.max(1, Math.round(passWindowMs / 60_000));
   const isVeryHigh = ctxTokens > coldHighTokens;
   const copyPrompt = `请先阅读 ${handoff.filePath} 了解此前进展，然后继续处理当前任务。`;
+  const head = `${CACHE_GUARD_PREFIX} 已拦截（上下文 ${ctxUsage}，空闲 ${idleText}，缓存可能已冷）`;
 
+  // Antigravity host flattens newlines in errorMessage banners to single spaces,
+  // so format each cold-block notice as a compact single-line sequence separated by ` | `.
   if (handoff.written) {
     if (isVeryHigh) {
-      return [
-        `${CACHE_GUARD_PREFIX} 建议用交接稿开新会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-        '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
-        '',
-        '[推荐] 开新会话直接复制：',
-        copyPrompt,
-        '',
-        '其他操作：',
-        `- 继续当前会话：${passMin} 分钟内重发本消息即可`,
-        '- 任务已结束：直接新开空白会话',
-      ].join('\n');
+      return `${head} | 推荐开新会话复制：「${copyPrompt}」 | 继续当前会话：${passMin} 分钟内重发即可`;
     }
-    return [
-      `${CACHE_GUARD_PREFIX} 空闲已久，请确认继续或用交接稿开新会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-      '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
-      '',
-      `- [推荐] 继续当前会话：${passMin} 分钟内重发本消息即可`,
-      '- 任务已结束：直接新开空白会话',
-      '- 开新会话交接，直接复制：',
-      copyPrompt,
-    ].join('\n');
+    return `${head} | 推荐：${passMin} 分钟内重发继续当前会话 | 或开新会话复制：「${copyPrompt}」`;
   }
 
   if (isVeryHigh) {
-    return [
-      `${CACHE_GUARD_PREFIX} 建议新开会话或先 /compact（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-      '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
-      '',
-      '- [推荐] 任务已结束直接新开空白会话；仍需保留背景继续，可先执行 /compact',
-      `- 继续当前会话：${passMin} 分钟内重发本消息即可`,
-    ].join('\n');
+    return `${head} | 推荐新开会话或先 /compact | 继续当前会话：${passMin} 分钟内重发即可`;
   }
 
-  return [
-    `${CACHE_GUARD_PREFIX} 空闲已久，请确认继续或新开会话（上下文 ${ctxUsage}，空闲 ${idleText}）`,
-    '已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。',
-    '',
-    `- [推荐] 继续当前会话：${passMin} 分钟内重发本消息即可`,
-    '- 任务已结束：直接新开空白会话',
-    '- 先压缩再继续：执行 /compact',
-  ].join('\n');
+  return `${head} | 推荐：${passMin} 分钟内重发继续当前会话 | 或新开会话 / 先执行 /compact`;
 }
 
 type HotReminderLevel = 'none' | 'warn' | 'urgent';

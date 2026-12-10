@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CheckpointRecord, ContextEventRecord, RequestRecord, SessionSnapshot } from '../../shared/types.ts';
 import { CATS, CONTEXT_SPIKE_THRESHOLD, CONTEXT_WARN_THRESHOLD } from '../../shared/categories.ts';
 import { fmtCompact, fmtDuration, fmtNum, fmtSigned, fmtTime } from '../../shared/format.ts';
+import { isSameModelEffortSwitch } from '../../shared/modelUtils.ts';
 import { CAT_ZH_LABEL } from './OverviewTab.tsx';
 import {
+  CACHE_MISS_CAUSE_DESC,
   defaultChartRangePreset,
+  formatCacheMissTitle,
   TimelineChart,
   type ChartColorMode,
   type ChartMetric,
@@ -98,10 +101,18 @@ export function TimelineTab(props: {
   const [eventsOpen, setEventsOpen] = useState(true);
   const [eventsScope, setEventsScope] = useState<'notable' | 'all'>('notable');
   const [eventsShowAll, setEventsShowAll] = useState(false);
+  const [eventsFlash, setEventsFlash] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const chartCardRef = useRef<HTMLElement | null>(null);
   const eventsCardRef = useRef<HTMLElement | null>(null);
+  const eventsFlashTimerRef = useRef<number>(0);
   const lastJumpNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(eventsFlashTimerRef.current);
+    };
+  }, []);
 
   const filteredRequests = useMemo(
     () => (modelFilter === 'all' ? snap.requests : snap.requests.filter((r) => r.model === modelFilter)),
@@ -141,6 +152,9 @@ export function TimelineTab(props: {
     if (jump.target === 'events') {
       setEventsOpen(true);
       setEventsScope('notable');
+      setEventsFlash(true);
+      window.clearTimeout(eventsFlashTimerRef.current);
+      eventsFlashTimerRef.current = window.setTimeout(() => setEventsFlash(false), 1550);
       requestAnimationFrame(() => {
         eventsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
@@ -417,6 +431,16 @@ export function TimelineTab(props: {
               </button>
             </div>
 
+            {focusedReq.cacheMiss ? (
+              <div className="ci-tl-miss-row" title={CACHE_MISS_CAUSE_DESC[focusedReq.cacheMiss.cause]}>
+                <span className="ci-miss-pill">{formatCacheMissTitle(focusedReq.cacheMiss)}</span>
+                <span className="ci-tl-miss-meta">
+                  前缀保留 {(focusedReq.cacheMiss.retentionRate * 100).toFixed(0)}% · 重算{' '}
+                  {fmtCompact(focusedReq.cacheMiss.lostTokens)}
+                </span>
+              </div>
+            ) : null}
+
             <div className="ci-mini-bar">
               {CATS.map((cat) => {
                 const v = focusedReq[cat.key] || 0;
@@ -479,7 +503,7 @@ export function TimelineTab(props: {
 
       {/* 2. Session Key Events (expanded by default, natural flow with load-more) */}
       {eventSummary.all.length > 0 ? (
-        <section ref={eventsCardRef} className="ci-card">
+        <section ref={eventsCardRef} className={`ci-card ci-events-card ${eventsFlash ? 'flash' : ''}`}>
           <button
             type="button"
             className="ci-fold-head"
@@ -715,24 +739,44 @@ export function TimelineTab(props: {
                         {r.modelSwitched ? (
                           <>
                             <span className="ci-switch-pill">
-                              切换 {r.prevShortModel} → {r.shortModel}
+                              {isSameModelEffortSwitch(r.prevModel, r.model) ? '切档位' : '切换'} {r.prevShortModel} →{' '}
+                              {r.shortModel}
                             </span>
                             {r.sameModelDeltaTokens !== null ? (
                               <span className="ci-delta-pill" title="对比上一次调用同一模型的上下文增量">
                                 同模型 {fmtSigned(r.sameModelDeltaTokens)}
                               </span>
                             ) : null}
-                            {r.switchColdPrefillTokens >= 10000 ? (
+                            {r.cacheMiss ? (
+                              <span
+                                className="ci-miss-pill"
+                                title={`${CACHE_MISS_CAUSE_DESC[r.cacheMiss.cause]} · 前缀保留 ${(r.cacheMiss.retentionRate * 100).toFixed(0)}%`}
+                              >
+                                冷启动 {fmtCompact(r.cacheMiss.lostTokens)}
+                              </span>
+                            ) : r.switchColdPrefillTokens >= 10000 ? (
                               <span className="ci-delta-pill warn" title="跨模型切换导致的缓存冷启动重算估算">
                                 冷启动 ~{fmtCompact(r.switchColdPrefillTokens)}
                               </span>
                             ) : null}
                           </>
                         ) : (
-                          <span className={`ci-delta-pill ${deltaCls}`}>
-                            {r.isPostCheckpoint ? '压缩后首步 ' : ''}
-                            {deltaSign}
-                          </span>
+                          <>
+                            <span className={`ci-delta-pill ${deltaCls}`}>
+                              {r.isPostCheckpoint ? '压缩后首步 ' : ''}
+                              {deltaSign}
+                            </span>
+                            {r.cacheMiss ? (
+                              <span
+                                className="ci-miss-pill"
+                                title={`${CACHE_MISS_CAUSE_DESC[r.cacheMiss.cause]} · 前缀保留 ${(r.cacheMiss.retentionRate * 100).toFixed(0)}%`}
+                              >
+                                {r.isPostCheckpoint && r.cacheMiss.cause === 'compacted'
+                                  ? `冷启动 ${fmtCompact(r.cacheMiss.lostTokens)}`
+                                  : `${formatCacheMissTitle(r.cacheMiss)} · 重算 ${fmtCompact(r.cacheMiss.lostTokens)}`}
+                              </span>
+                            ) : null}
+                          </>
                         )}
 
                         <span className="spacer" />

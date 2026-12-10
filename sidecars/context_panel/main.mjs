@@ -495,6 +495,37 @@ function isUnsafeObjectKey(key) {
 }
 var COMPACTION_WINDOW_SUFFIX_RE = /-(1m|2m|128k|200k|256k|512k)$/;
 var COMPACTION_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low|minimal)$/;
+var EFFORT_OR_THINKING_SUFFIX_RE = /-(?:xhigh|high|medium|low|minimal|thinking)$/;
+function stripEffortAndWindowKey(model) {
+  const raw = String(model || "").trim().toLowerCase();
+  if (!raw) return "";
+  let base = raw;
+  let windowSuffix = "";
+  while (EFFORT_OR_THINKING_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(EFFORT_OR_THINKING_SUFFIX_RE, "");
+    if (!stripped || stripped === base) break;
+    base = stripped;
+  }
+  const winMatch = COMPACTION_WINDOW_SUFFIX_RE.exec(base);
+  if (winMatch && base.length > winMatch[0].length) {
+    windowSuffix = winMatch[0];
+    base = base.slice(0, -windowSuffix.length);
+  }
+  while (EFFORT_OR_THINKING_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(EFFORT_OR_THINKING_SUFFIX_RE, "");
+    if (!stripped || stripped === base) break;
+    base = stripped;
+  }
+  return `${base}${windowSuffix}`;
+}
+function isSameModelEffortSwitch(prevModel, currModel) {
+  const a = String(prevModel || "").trim().toLowerCase();
+  const b = String(currModel || "").trim().toLowerCase();
+  if (!a || !b || a === b) return false;
+  const ka = stripEffortAndWindowKey(a);
+  const kb = stripEffortAndWindowKey(b);
+  return Boolean(ka) && ka === kb;
+}
 function normalizeCompactionModelKey(model) {
   const raw = String(model || "").trim().toLowerCase();
   if (!raw) return "";
@@ -630,6 +661,21 @@ function sanitizeCacheGuardSettings(raw, base = DEFAULT_CACHE_GUARD_SETTINGS) {
 }
 var CACHE_SURVIVAL_MIN_PREV_CTX = 5e4;
 var CACHE_SURVIVAL_ALIVE_RATIO = 0.2;
+var CACHE_MISS_MIN_BASE_TOKENS = 1e4;
+var CACHE_MISS_MIN_LOST_TOKENS = 1e4;
+var CACHE_MISS_MAX_RETENTION = 0.6;
+var CACHE_MISS_TTL_MS_GEMINI = 15 * 6e4;
+var CACHE_MISS_TTL_MS_DEFAULT = 5 * 6e4;
+var RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|tiff?)$/i;
+function cacheTtlMsForFamily(family) {
+  return family === "gemini" ? CACHE_MISS_TTL_MS_GEMINI : CACHE_MISS_TTL_MS_DEFAULT;
+}
+function isPromptRewind(prevTokens, currTokens) {
+  return prevTokens > 0 && currTokens > 0 && currTokens < prevTokens - Math.max(5e3, prevTokens * 0.1);
+}
+function isRasterImagePath(filePath) {
+  return typeof filePath === "string" && RASTER_IMAGE_EXT_RE.test(filePath.trim());
+}
 var CACHE_SURVIVAL_BUCKETS = [
   { key: "0-3m", label: "0\u20133m", minMin: 0, maxMin: 3 },
   { key: "3-10m", label: "3\u201310m", minMin: 3, maxMin: 10 },
@@ -3073,6 +3119,16 @@ function computeStepTimeBounds(steps) {
 
 // src/server/transcript/timeline.ts
 var IDLE_GAP_MS = 12e4;
+function isStepRasterMedia(st) {
+  if (st.excludeFromPrompt) return false;
+  if (st.mediaCount > 0) return true;
+  if (st.type === "GENERIC" && !st.hasError && !isCanceledStatus(st.status) && (st.toolName === "read_file" || st.toolName === "view_file") && st.matchedTool) {
+    const args = st.matchedTool.args;
+    const fPath = args.Path || args.AbsolutePath || args.TargetFile || args.path;
+    return isRasterImagePath(fPath);
+  }
+  return false;
+}
 function mergeBusyIntervals(intervals) {
   if (intervals.length === 0) return 0;
   const sorted = intervals.filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a).sort((x, y) => x[0] - y[0]);
@@ -3122,7 +3178,9 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
   let totalOverheadMs = 0;
   let totalIdleCarvedMs = 0;
   const stepToTurnStep = /* @__PURE__ */ new Map();
+  const pendingCacheMisses = [];
   let lastPlannerIdx = -1;
+  let prevPlannerTime = 0;
   let prevActiveEnd = 0;
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
@@ -3194,6 +3252,7 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
       }
       prevPromptAny = 0;
       prevTurnModel = "";
+      prevPlannerTime = 0;
       lastPromptByModel.clear();
       postCheckpointPending = true;
       continue;
@@ -3238,6 +3297,8 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
     postCheckpointPending = false;
     const mKey = s.model || "unknown";
     const shortM = shortModelName(s.model);
+    const prevPromptBeforeUpdate = prevPromptAny;
+    const prevModelBeforeUpdate = prevTurnModel;
     const deltaTokens = prevPromptAny > 0 ? s.promptTokens - prevPromptAny : s.promptTokens;
     const modelSwitched = Boolean(prevTurnModel && mKey !== prevTurnModel);
     const prevModel = modelSwitched ? prevTurnModel : "";
@@ -3248,6 +3309,59 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
     const coldPrefillTokens = expectedCacheBase > 0 ? Math.min(s.inputTokens, Math.max(0, expectedCacheBase - s.cacheReadTokens)) : 0;
     const switchColdPrefillTokens = modelSwitched ? coldPrefillTokens : 0;
     const turnCacheHitRate = s.promptTokens > 0 ? s.cacheReadTokens / s.promptTokens : 0;
+    if (isPostCheckpoint) {
+      if (s.promptTokens >= CACHE_MISS_MIN_BASE_TOKENS && s.inputTokens >= CACHE_MISS_MIN_LOST_TOKENS && turnCacheHitRate < CACHE_MISS_MAX_RETENTION) {
+        pendingCacheMisses.push({
+          reqIdx: requests.length,
+          info: {
+            cause: "compacted",
+            lostTokens: s.inputTokens,
+            retentionRate: turnCacheHitRate
+          }
+        });
+      }
+    } else if (prevPromptBeforeUpdate > 0 && lastPlannerIdx >= 0) {
+      const expectedBase = Math.min(prevPromptBeforeUpdate, s.promptTokens);
+      const lostTokens = Math.min(s.inputTokens, Math.max(0, expectedBase - s.cacheReadTokens));
+      const retentionRate = expectedBase > 0 ? Math.min(1, s.cacheReadTokens / expectedBase) : 0;
+      if (expectedBase >= CACHE_MISS_MIN_BASE_TOKENS && lostTokens >= CACHE_MISS_MIN_LOST_TOKENS && retentionRate < CACHE_MISS_MAX_RETENTION) {
+        let hasUserInput = false;
+        let hasEphemeral = false;
+        let hasRasterMedia = false;
+        for (let j = lastPlannerIdx + 1; j < i; j++) {
+          const st = steps[j];
+          if (st.type === "USER_INPUT") hasUserInput = true;
+          if (st.type === "EPHEMERAL_MESSAGE" && !st.excludeFromPrompt) hasEphemeral = true;
+          if (isStepRasterMedia(st)) hasRasterMedia = true;
+        }
+        const gapMs = prevPlannerTime > 0 && s.time > 0 && s.time >= prevPlannerTime ? s.time - prevPlannerTime : void 0;
+        const fam = inferCacheSurvivalFamily(mKey);
+        const familyTtlMs = cacheTtlMsForFamily(fam);
+        let cause;
+        if (modelSwitched) {
+          cause = isSameModelEffortSwitch(prevModelBeforeUpdate, mKey) ? "effort_switch" : "model_switch";
+        } else if (isPromptRewind(prevPromptBeforeUpdate, s.promptTokens)) {
+          cause = "rewind";
+        } else if (fam === "gemini" && hasRasterMedia) {
+          cause = "media";
+        } else if (hasEphemeral) {
+          cause = "ephemeral";
+        } else if (gapMs !== void 0 && gapMs >= familyTtlMs) {
+          cause = hasUserInput ? "ttl_expired" : "self_eviction";
+        } else {
+          cause = "evicted";
+        }
+        pendingCacheMisses.push({
+          reqIdx: requests.length,
+          info: {
+            cause,
+            lostTokens,
+            retentionRate,
+            ...gapMs !== void 0 ? { gapMs } : {}
+          }
+        });
+      }
+    }
     prevTurnModel = mKey;
     prevPromptAny = s.promptTokens;
     lastPromptByModel.set(mKey, s.promptTokens);
@@ -3513,6 +3627,12 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
       brief: { opener, inputs, response }
     });
     lastPlannerIdx = i;
+    prevPlannerTime = s.time;
+  }
+  if (sessionCacheReadTokens > 0) {
+    for (const { reqIdx, info } of pendingCacheMisses) {
+      requests[reqIdx].cacheMiss = info;
+    }
   }
   const models = [...modelAgg.values()].map((m) => {
     const activeTotal = m.activeInputTokens + m.activeCacheReadTokens;
@@ -5391,21 +5511,30 @@ function computeIndexedSessionStats(snap, mtime) {
       if (ts > prev.max) prev.max = ts;
     }
   };
+  const rasterMediaFileSeqs = /* @__PURE__ */ new Set();
+  for (const op of snap.fileOps) {
+    if (!op.err && (op.tool === "read_file" || op.tool === "view_file") && isRasterImagePath(op.path)) {
+      rasterMediaFileSeqs.add(op.seq);
+    }
+  }
   let cpCursor = 0;
   let sessionTimedOutput = 0;
   let survPrevTime = 0;
   let survPrevCtx = 0;
   let survPrevModel = "";
+  let survPrevSeq = -1;
   const resetSurvPrev = () => {
     survPrevTime = 0;
     survPrevCtx = 0;
     survPrevModel = "";
+    survPrevSeq = -1;
   };
   for (const r of snap.requests) {
     while (cpCursor < snap.checkpoints.length && snap.checkpoints[cpCursor].stepIndex < r.seq) {
       survPrevTime = snap.checkpoints[cpCursor].time || 0;
       survPrevCtx = 0;
       survPrevModel = "";
+      survPrevSeq = -1;
       cpCursor++;
     }
     if (r.isPostCheckpoint) {
@@ -5419,39 +5548,9 @@ function computeIndexedSessionStats(snap, mtime) {
     }
     trackDayTs(day, ts);
     const cur = getDay(day);
-    if (r.total > 0 && r.time > 0 && survPrevTime > 0 && survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX && r.model && r.model === survPrevModel && r.time >= survPrevTime) {
-      const bKey = cacheSurvivalBucketForGapMs(r.time - survPrevTime);
-      if (bKey) {
-        const fam = inferCacheSurvivalFamily(r.model);
-        const alive = r.cacheReadTokens / r.total >= CACHE_SURVIVAL_ALIVE_RATIO ? 1 : 0;
-        const zero = r.cacheReadTokens === 0 ? 1 : 0;
-        if (!cur.cacheSurvival) cur.cacheSurvival = /* @__PURE__ */ Object.create(null);
-        addSurvivalTuple(cur.cacheSurvival, fam, bKey, 1, alive, zero);
-        addSurvivalTuple(sessionSurvival, fam, bKey, 1, alive, zero);
-      }
-    }
-    if (r.total > 0 && r.time > 0) {
-      survPrevTime = r.time;
-      survPrevCtx = r.total;
-      survPrevModel = r.model || "";
-    } else {
-      resetSurvPrev();
-    }
-    const reqBilled = r.total + r.outputTokens;
-    const reqTimedOut = r.llmMs > 0 ? r.outputTokens : 0;
-    sessionTimedOutput += reqTimedOut;
-    cur.billedTokens += reqBilled;
-    cur.inputTokens += r.inputTokens;
-    cur.cacheReadTokens += r.cacheReadTokens;
-    cur.outputTokens += r.outputTokens;
-    cur.timedOutputTokens = (cur.timedOutputTokens || 0) + reqTimedOut;
-    cur.turns += 1;
-    cur.llmCalls += 1;
-    cur.activeMs += r.activeMs;
-    cur.llmMs += r.llmMs;
-    cur.toolBusyMs += r.toolBusyMs;
-    cur.overheadMs += r.overheadMs;
     const rNodeIdx = nodeIdxBySeq.get(r.seq);
+    let intervalHasEphemeral = false;
+    let intervalHasRasterMedia = false;
     if (rNodeIdx !== void 0) {
       if (rNodeIdx < nodeCursor) {
         nodeCursor = 0;
@@ -5478,8 +5577,51 @@ function computeIndexedSessionStats(snap, mtime) {
             epochAnsW += weight;
           }
         }
+        if (survPrevSeq >= 0 && n.seq > survPrevSeq && !n.excludeFromPrompt) {
+          if (n.type === "EPHEMERAL_MESSAGE") intervalHasEphemeral = true;
+          if ((n.mediaCount || 0) > 0 || rasterMediaFileSeqs.has(n.seq)) {
+            intervalHasRasterMedia = true;
+          }
+        }
       }
     }
+    if (r.total > 0 && r.time > 0 && survPrevTime > 0 && survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX && r.model && r.model === survPrevModel && r.time >= survPrevTime) {
+      const fam = inferCacheSurvivalFamily(r.model);
+      const excludedNonIdle = isPromptRewind(survPrevCtx, r.total) || intervalHasEphemeral || fam === "gemini" && intervalHasRasterMedia;
+      if (!excludedNonIdle) {
+        const bKey = cacheSurvivalBucketForGapMs(r.time - survPrevTime);
+        if (bKey) {
+          const expectedBase = Math.min(survPrevCtx, r.total);
+          const alive = expectedBase > 0 && r.cacheReadTokens / expectedBase >= CACHE_SURVIVAL_ALIVE_RATIO ? 1 : 0;
+          const zero = r.cacheReadTokens === 0 ? 1 : 0;
+          if (!cur.cacheSurvival) cur.cacheSurvival = /* @__PURE__ */ Object.create(null);
+          addSurvivalTuple(cur.cacheSurvival, fam, bKey, 1, alive, zero);
+          addSurvivalTuple(sessionSurvival, fam, bKey, 1, alive, zero);
+        }
+      }
+    }
+    if (r.total > 0 && r.time > 0) {
+      survPrevTime = r.time;
+      survPrevCtx = r.total;
+      survPrevModel = r.model || "";
+      survPrevSeq = r.seq;
+    } else {
+      resetSurvPrev();
+    }
+    const reqBilled = r.total + r.outputTokens;
+    const reqTimedOut = r.llmMs > 0 ? r.outputTokens : 0;
+    sessionTimedOutput += reqTimedOut;
+    cur.billedTokens += reqBilled;
+    cur.inputTokens += r.inputTokens;
+    cur.cacheReadTokens += r.cacheReadTokens;
+    cur.outputTokens += r.outputTokens;
+    cur.timedOutputTokens = (cur.timedOutputTokens || 0) + reqTimedOut;
+    cur.turns += 1;
+    cur.llmCalls += 1;
+    cur.activeMs += r.activeMs;
+    cur.llmMs += r.llmMs;
+    cur.toolBusyMs += r.toolBusyMs;
+    cur.overheadMs += r.overheadMs;
     let pAns = r.assistant;
     let pCall = 0;
     if (r.assistant > 0) {

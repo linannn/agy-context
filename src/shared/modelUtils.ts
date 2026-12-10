@@ -7,6 +7,43 @@ export function isUnsafeObjectKey(key: string): boolean {
 
 const COMPACTION_WINDOW_SUFFIX_RE = /-(1m|2m|128k|200k|256k|512k)$/;
 const COMPACTION_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low|minimal)$/;
+const EFFORT_OR_THINKING_SUFFIX_RE = /-(?:xhigh|high|medium|low|minimal|thinking)$/;
+
+function stripEffortAndWindowKey(model: string): string {
+  const raw = String(model || '').trim().toLowerCase();
+  if (!raw) return '';
+  let base = raw;
+  let windowSuffix = '';
+  while (EFFORT_OR_THINKING_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(EFFORT_OR_THINKING_SUFFIX_RE, '');
+    if (!stripped || stripped === base) break;
+    base = stripped;
+  }
+  const winMatch = COMPACTION_WINDOW_SUFFIX_RE.exec(base);
+  if (winMatch && base.length > winMatch[0].length) {
+    windowSuffix = winMatch[0];
+    base = base.slice(0, -windowSuffix.length);
+  }
+  while (EFFORT_OR_THINKING_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(EFFORT_OR_THINKING_SUFFIX_RE, '');
+    if (!stripped || stripped === base) break;
+    base = stripped;
+  }
+  return `${base}${windowSuffix}`;
+}
+
+/**
+ * Returns true when two distinct model IDs represent the same underlying model and context window,
+ * differing only by reasoning-effort or `-thinking` tier suffixes (e.g. `opus-4-6-thinking-high` vs `opus-4-6-thinking-low`).
+ */
+export function isSameModelEffortSwitch(prevModel: string, currModel: string): boolean {
+  const a = String(prevModel || '').trim().toLowerCase();
+  const b = String(currModel || '').trim().toLowerCase();
+  if (!a || !b || a === b) return false;
+  const ka = stripEffortAndWindowKey(a);
+  const kb = stripEffortAndWindowKey(b);
+  return Boolean(ka) && ka === kb;
+}
 
 /**
  * Normalize a model identifier for compaction-threshold bucketing:

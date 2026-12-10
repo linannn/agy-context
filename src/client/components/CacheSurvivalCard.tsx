@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CacheGuardSettings,
   CacheSurvivalBucketStat,
@@ -54,12 +54,23 @@ export function CacheSurvivalCard(props: {
 }) {
   const { survival, settings, onUpdateSettings, autoExpand = false } = props;
   const [collapsed, setCollapsed] = useState<boolean>(() => (autoExpand ? false : loadCollapsed()));
+  const [cardFlash, setCardFlash] = useState(false);
+  const flashTimerRef = useRef<number>(0);
   const [selectedFamily, setSelectedFamily] = useState<'all' | CacheSurvivalModelFamily>('all');
   const [minutesDraft, setMinutesDraft] = useState<string>(() => String(settings.coldIdleMinutes));
 
   useEffect(() => {
+    return () => {
+      window.clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (autoExpand) {
       setCollapsed(false);
+      setCardFlash(true);
+      window.clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = window.setTimeout(() => setCardFlash(false), 1550);
     }
   }, [autoExpand]);
 
@@ -147,7 +158,7 @@ export function CacheSurvivalCard(props: {
   const headerStatusTip = `冷拦截：${settings.enabled ? `>${threshold}m 且 ≥${coldMinLabel}` : '关'} · 压缩提醒：${settings.softReminders ? '开' : '关'}`;
 
   return (
-    <div id="ci-cache-guard-card" className="lc-cg-wrap">
+    <div id="ci-cache-guard-card" className={`lc-cg-wrap ${cardFlash ? 'flash' : ''}`}>
       <Card
         title="缓存存活与提醒"
         right={
@@ -382,7 +393,7 @@ export function CacheSurvivalCard(props: {
 
             <div className="lc-cg-foot">
               {totalSamples > 0
-                ? `统计上下文 ≥${fmtCompact(survival?.minPrevCtxTokens || 50_000)} 的同模型续聊，缓存命中 ≥${survival?.aliveThresholdPct || 20}% 计有效`
+                ? `统计上下文 ≥${fmtCompact(survival?.minPrevCtxTokens || 50_000)} 的同模型续聊（已排除压缩、回退、注入与 Gemini 图片），前缀保留 ≥${survival?.aliveThresholdPct || 20}% 计有效`
                 : `当前范围内暂无上下文 ≥${fmtCompact(survival?.minPrevCtxTokens || 50_000)} 的样本，可切换上方时间范围查看`}
             </div>
           </div>

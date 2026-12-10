@@ -1,4 +1,6 @@
 import type {
+  CacheMissCause,
+  CacheMissInfo,
   CategoryBreakdownMap,
   CheckpointRecord,
   ContextEventRecord,
@@ -8,7 +10,17 @@ import type {
   StepBrief,
   TimingSpan,
 } from '../../shared/types.ts';
+import {
+  CACHE_MISS_MAX_RETENTION,
+  CACHE_MISS_MIN_BASE_TOKENS,
+  CACHE_MISS_MIN_LOST_TOKENS,
+  cacheTtlMsForFamily,
+  inferCacheSurvivalFamily,
+  isPromptRewind,
+  isRasterImagePath,
+} from '../../shared/cacheSurvival.ts';
 import { CONTEXT_SPIKE_THRESHOLD, emptyBreakdown } from '../../shared/categories.ts';
+import { isSameModelEffortSwitch } from '../../shared/modelUtils.ts';
 import { distributeInteger, shortModelName } from './io.ts';
 import {
   isCanceledStatus,
@@ -17,6 +29,23 @@ import {
 } from './steps.ts';
 
 const IDLE_GAP_MS = 120_000;
+
+function isStepRasterMedia(st: InternalStep): boolean {
+  if (st.excludeFromPrompt) return false;
+  if (st.mediaCount > 0) return true;
+  if (
+    st.type === 'GENERIC' &&
+    !st.hasError &&
+    !isCanceledStatus(st.status) &&
+    (st.toolName === 'read_file' || st.toolName === 'view_file') &&
+    st.matchedTool
+  ) {
+    const args = st.matchedTool.args;
+    const fPath = args.Path || args.AbsolutePath || args.TargetFile || args.path;
+    return isRasterImagePath(fPath);
+  }
+  return false;
+}
 
 function mergeBusyIntervals(intervals: Array<[number, number]>): number {
   if (intervals.length === 0) return 0;
@@ -108,8 +137,10 @@ export function buildTimelineAndModels(
 
   // Map each step index to the turn/step number of its owning request
   const stepToTurnStep = new Map<number, { turn: number; step: number }>();
+  const pendingCacheMisses: Array<{ reqIdx: number; info: CacheMissInfo }> = [];
 
   let lastPlannerIdx = -1;
+  let prevPlannerTime = 0;
   let prevActiveEnd = 0;
 
   for (let i = 0; i < steps.length; i++) {
@@ -193,6 +224,7 @@ export function buildTimelineAndModels(
       }
       prevPromptAny = 0;
       prevTurnModel = '';
+      prevPlannerTime = 0;
       lastPromptByModel.clear();
       postCheckpointPending = true;
       continue;
@@ -243,6 +275,8 @@ export function buildTimelineAndModels(
 
     const mKey = s.model || 'unknown';
     const shortM = shortModelName(s.model);
+    const prevPromptBeforeUpdate = prevPromptAny;
+    const prevModelBeforeUpdate = prevTurnModel;
     const deltaTokens = prevPromptAny > 0 ? s.promptTokens - prevPromptAny : s.promptTokens;
     const modelSwitched = Boolean(prevTurnModel && mKey !== prevTurnModel);
     const prevModel = modelSwitched ? prevTurnModel : '';
@@ -254,6 +288,72 @@ export function buildTimelineAndModels(
       expectedCacheBase > 0 ? Math.min(s.inputTokens, Math.max(0, expectedCacheBase - s.cacheReadTokens)) : 0;
     const switchColdPrefillTokens = modelSwitched ? coldPrefillTokens : 0;
     const turnCacheHitRate = s.promptTokens > 0 ? s.cacheReadTokens / s.promptTokens : 0;
+
+    // Cache-miss causal attribution (attached post-loop only when sessionCacheReadTokens > 0)
+    if (isPostCheckpoint) {
+      if (
+        s.promptTokens >= CACHE_MISS_MIN_BASE_TOKENS &&
+        s.inputTokens >= CACHE_MISS_MIN_LOST_TOKENS &&
+        turnCacheHitRate < CACHE_MISS_MAX_RETENTION
+      ) {
+        pendingCacheMisses.push({
+          reqIdx: requests.length,
+          info: {
+            cause: 'compacted',
+            lostTokens: s.inputTokens,
+            retentionRate: turnCacheHitRate,
+          },
+        });
+      }
+    } else if (prevPromptBeforeUpdate > 0 && lastPlannerIdx >= 0) {
+      const expectedBase = Math.min(prevPromptBeforeUpdate, s.promptTokens);
+      const lostTokens = Math.min(s.inputTokens, Math.max(0, expectedBase - s.cacheReadTokens));
+      const retentionRate = expectedBase > 0 ? Math.min(1, s.cacheReadTokens / expectedBase) : 0;
+      if (
+        expectedBase >= CACHE_MISS_MIN_BASE_TOKENS &&
+        lostTokens >= CACHE_MISS_MIN_LOST_TOKENS &&
+        retentionRate < CACHE_MISS_MAX_RETENTION
+      ) {
+        let hasUserInput = false;
+        let hasEphemeral = false;
+        let hasRasterMedia = false;
+        for (let j = lastPlannerIdx + 1; j < i; j++) {
+          const st = steps[j];
+          if (st.type === 'USER_INPUT') hasUserInput = true;
+          if (st.type === 'EPHEMERAL_MESSAGE' && !st.excludeFromPrompt) hasEphemeral = true;
+          if (isStepRasterMedia(st)) hasRasterMedia = true;
+        }
+        const gapMs =
+          prevPlannerTime > 0 && s.time > 0 && s.time >= prevPlannerTime ? s.time - prevPlannerTime : undefined;
+        const fam = inferCacheSurvivalFamily(mKey);
+        const familyTtlMs = cacheTtlMsForFamily(fam);
+
+        let cause: CacheMissCause;
+        if (modelSwitched) {
+          cause = isSameModelEffortSwitch(prevModelBeforeUpdate, mKey) ? 'effort_switch' : 'model_switch';
+        } else if (isPromptRewind(prevPromptBeforeUpdate, s.promptTokens)) {
+          cause = 'rewind';
+        } else if (fam === 'gemini' && hasRasterMedia) {
+          cause = 'media';
+        } else if (hasEphemeral) {
+          cause = 'ephemeral';
+        } else if (gapMs !== undefined && gapMs >= familyTtlMs) {
+          cause = hasUserInput ? 'ttl_expired' : 'self_eviction';
+        } else {
+          cause = 'evicted';
+        }
+
+        pendingCacheMisses.push({
+          reqIdx: requests.length,
+          info: {
+            cause,
+            lostTokens,
+            retentionRate,
+            ...(gapMs !== undefined ? { gapMs } : {}),
+          },
+        });
+      }
+    }
 
     prevTurnModel = mKey;
     prevPromptAny = s.promptTokens;
@@ -543,6 +643,13 @@ export function buildTimelineAndModels(
     });
 
     lastPlannerIdx = i;
+    prevPlannerTime = s.time;
+  }
+
+  if (sessionCacheReadTokens > 0) {
+    for (const { reqIdx, info } of pendingCacheMisses) {
+      requests[reqIdx].cacheMiss = info;
+    }
   }
 
   const models: ModelAggregate[] = [...modelAgg.values()].map((m) => {

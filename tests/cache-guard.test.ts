@@ -308,10 +308,12 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
     );
     assert.equal(first.terminationBehavior, 'terminate');
     const msg = first.injectSteps?.[0]?.errorMessage?.userMessage || '';
-    assert.ok(msg.startsWith('[Cache Guard] 建议用交接稿开新会话（上下文 280K/500K · 56%，空闲 45 分钟）'), `got: ${msg}`);
+    assert.ok(msg.startsWith('[Cache Guard] 已拦截（上下文 280K/500K · 56%，空闲 45 分钟，缓存可能已冷）'), `got: ${msg}`);
+    assert.ok(!msg.includes('\n'), 'cold block banner must stay single-line');
     assert.ok(!msg.includes('0 token') && !msg.includes('已暂缓'));
-    assert.ok(msg.includes('[推荐] 开新会话直接复制：'));
-    assert.ok(msg.includes(`请先阅读 ${join(handoffsDir, '44444444.md')} 了解此前进展，然后继续处理当前任务。`));
+    assert.ok(msg.includes('推荐开新会话复制：'));
+    assert.ok(msg.includes(`「请先阅读 ${join(handoffsDir, '44444444.md')} 了解此前进展，然后继续处理当前任务。」`));
+    assert.ok(msg.includes('10 分钟内重发即可'));
     assert.ok(seenUrls.some((u) => u.includes(`/api/summaries?contentSessionId=${convId}`)));
 
     const handoffPath = join(handoffsDir, '44444444.md');
@@ -381,9 +383,10 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
     assert.equal(fetchCalled, 0, 'must not probe localhost when claude-mem settings.json does not exist');
     assert.equal(midRes.terminationBehavior, 'terminate');
     const midMsg = midRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
-    assert.ok(midMsg.startsWith('[Cache Guard] 空闲已久，请确认继续或新开会话（上下文 180K/500K · 36%，空闲 45 分钟）'), `got: ${midMsg}`);
-    assert.ok(midMsg.includes('已拦截未发送：缓存可能已失效，直接继续会全量重读上下文。'));
-    assert.ok(midMsg.includes('- [推荐] 继续当前会话：10 分钟内重发本消息即可'));
+    assert.ok(midMsg.startsWith('[Cache Guard] 已拦截（上下文 180K/500K · 36%，空闲 45 分钟，缓存可能已冷）'), `got: ${midMsg}`);
+    assert.ok(!midMsg.includes('\n'), 'cold block banner must stay single-line');
+    assert.ok(midMsg.includes('推荐：10 分钟内重发继续当前会话'));
+    assert.ok(midMsg.includes('/compact'));
     assert.ok(!midMsg.includes('claude-mem'), 'must not mention claude-mem when not installed');
     assert.equal(existsSync(join(handoffsDir, '55555555.md')), false, 'must not write fallback handoff file');
 
@@ -416,9 +419,51 @@ test('Scenario 1: Cold cache hard block uses claude-mem handoff in /tmp-style di
       },
     );
     const highNoMemMsg = highNoMemRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
-    assert.ok(highNoMemMsg.startsWith('[Cache Guard] 建议新开会话或先 /compact（上下文 280K/500K · 56%，空闲 45 分钟）'), `got: ${highNoMemMsg}`);
-    assert.ok(highNoMemMsg.includes('[推荐]'));
+    assert.ok(highNoMemMsg.startsWith('[Cache Guard] 已拦截（上下文 280K/500K · 56%，空闲 45 分钟，缓存可能已冷）'), `got: ${highNoMemMsg}`);
+    assert.ok(!highNoMemMsg.includes('\n'));
+    assert.ok(highNoMemMsg.includes('推荐新开会话或先 /compact'));
+    assert.ok(highNoMemMsg.includes('10 分钟内重发即可'));
     assert.equal(existsSync(join(handoffsDir, '55555556.md')), false);
+
+    // Mid-context (150K..250K) WITH claude-mem handoff -> compact single-line resend-first + copyable handoff
+    const convMidMem = '55555557-5555-4555-8555-555555555557';
+    const midMemTranscript = makeConversationFixture(root, convMidMem, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: oldAt, content: '<USER_REQUEST>\nmid\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: oldAt, model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 170_000, output_tokens: 200, content: 'done' },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ncontinue\n</USER_REQUEST>' },
+    ]);
+    const midMemRes = await evaluatePreInvocation(
+      {
+        conversationId: convMidMem,
+        rootConversationId: convMidMem,
+        transcriptPath: midMemTranscript,
+        lastUserInput: 'continue',
+        invocationNum: 0,
+      },
+      {
+        now,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
+        claudeMemSettingsPath: memSettings,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes('/api/summaries')) {
+            return new Response(
+              JSON.stringify({ items: [{ id: 3, session_id: convMidMem, request: '中档交接测试', completed: '进展 A' }] }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ items: [] }), { status: 200 });
+        },
+      },
+    );
+    const midMemMsg = midMemRes.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(midMemMsg.startsWith('[Cache Guard] 已拦截（上下文 180K/500K · 36%，空闲 45 分钟，缓存可能已冷）'), `got: ${midMemMsg}`);
+    assert.ok(!midMemMsg.includes('\n'));
+    assert.ok(midMemMsg.includes('推荐：10 分钟内重发继续当前会话'));
+    assert.ok(midMemMsg.includes(`或开新会话复制：「请先阅读 ${join(handoffsDir, '55555557.md')} 了解此前进展，然后继续处理当前任务。」`));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

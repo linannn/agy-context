@@ -18,7 +18,8 @@ import {
   resetCompactionThresholdsForTests,
   resolveCompactionThreshold,
 } from '../src/server/transcript/index.ts';
-import { inferContextWindow, normalizeCompactionModelKey } from '../src/shared/modelUtils.ts';
+import { inferContextWindow, isSameModelEffortSwitch, normalizeCompactionModelKey } from '../src/shared/modelUtils.ts';
+import { cacheTtlMsForFamily, isPromptRewind, isRasterImagePath } from '../src/shared/cacheSurvival.ts';
 import { extractUserPreview, normalizeArgs } from '../src/server/transcript/io.ts';
 import { extractCommandRecords } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
@@ -1532,4 +1533,221 @@ test('Phase 2.2: incremental transcript reader appends by byte offset, handles p
     else process.env.PLUGIN_DATA = prevPluginData;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('isSameModelEffortSwitch, isPromptRewind, isRasterImagePath, and cacheTtlMsForFamily handle edge cases', () => {
+  assert.equal(isSameModelEffortSwitch('claude-opus-4-6-thinking-high', 'claude-opus-4-6-thinking-low'), true);
+  assert.equal(isSameModelEffortSwitch('claude-opus-4-6-thinking-1m', 'claude-opus-4-6-1m'), true);
+  assert.equal(isSameModelEffortSwitch('claude-opus-4-6-thinking-1m', 'claude-opus-4-6-thinking'), false);
+  assert.equal(isSameModelEffortSwitch('gemini-3-pro-high', 'gemini-3-pro-low'), true);
+  assert.equal(isSameModelEffortSwitch('gemini-3-pro-high', 'gemini-3-flash-high'), false);
+  assert.equal(isSameModelEffortSwitch('gpt-5.4-xhigh', 'gpt-5.4-medium'), true);
+  assert.equal(isSameModelEffortSwitch('gemini-3-pro-high', 'gemini-3-pro-high'), false);
+
+  assert.equal(isPromptRewind(100_000, 89_000), true);
+  assert.equal(isPromptRewind(100_000, 92_000), false);
+  assert.equal(isPromptRewind(20_000, 14_000), true);
+  assert.equal(isPromptRewind(20_000, 16_000), false);
+
+  assert.equal(isRasterImagePath('/tmp/shot.png'), true);
+  assert.equal(isRasterImagePath('/tmp/photo.JPEG'), true);
+  assert.equal(isRasterImagePath('/tmp/img.webp'), true);
+  assert.equal(isRasterImagePath('/tmp/scan.tiff'), true);
+  assert.equal(isRasterImagePath('/tmp/icon.svg'), false);
+  assert.equal(isRasterImagePath('/tmp/app.ts'), false);
+
+  assert.equal(cacheTtlMsForFamily('gemini'), 15 * 60_000);
+  assert.equal(cacheTtlMsForFamily('claude'), 5 * 60_000);
+  assert.equal(cacheTtlMsForFamily('gpt'), 5 * 60_000);
+  assert.equal(cacheTtlMsForFamily('other'), 5 * 60_000);
+});
+
+test('cacheMiss attributes all 9 causes and avoids false positives on large reads, svg, warm compaction, and non-caching sessions', () => {
+  const baseMs = Date.parse('2026-12-10T10:00:00Z');
+  const atMin = (m: number) => new Date(baseMs + m * 60_000).toISOString();
+
+  const rawSteps = [
+    // #1: baseline 40k
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: atMin(0), content: 'start' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(0),
+      model: 'claude-opus-4-6-thinking-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 200,
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/huge.ts' } }],
+    },
+    { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: atMin(1), content: 'huge file' },
+    // #2: large file read (+100k new input), raw hit rate 28.6% but prefix retention 100% -> NOT a cache miss
+    {
+      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(1),
+      model: 'claude-opus-4-6-thinking-high', input_tokens: 100_000, cache_read_tokens: 40_000, output_tokens: 200,
+      content: 'read complete',
+    },
+    // #3: effort_switch (same base+window, high -> low)
+    { step_index: 4, type: 'USER_INPUT', status: 'DONE', created_at: atMin(2), content: 'lower effort' },
+    {
+      step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(2),
+      model: 'claude-opus-4-6-thinking-low', input_tokens: 142_000, cache_read_tokens: 0, output_tokens: 150,
+      content: 'effort switched',
+    },
+    // #4: model_switch (claude -> gemini)
+    { step_index: 6, type: 'USER_INPUT', status: 'DONE', created_at: atMin(3), content: 'use gemini' },
+    {
+      step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(3),
+      model: 'gemini-3-pro-high', input_tokens: 145_000, cache_read_tokens: 0, output_tokens: 150,
+      content: 'gemini switched',
+    },
+    // #5: rewind (145k -> 80k without checkpoint)
+    { step_index: 8, type: 'USER_INPUT', status: 'DONE', created_at: atMin(4), content: 'edited earlier turn' },
+    {
+      step_index: 9, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(4),
+      model: 'gemini-3-pro-high', input_tokens: 60_000, cache_read_tokens: 20_000, output_tokens: 150,
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/shot.png' } }],
+    },
+    // #6: Gemini raster media via read_file (.png)
+    { step_index: 10, type: 'GENERIC', status: 'DONE', created_at: atMin(5), content: '[image]' },
+    {
+      step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(5),
+      model: 'gemini-3-pro-high', input_tokens: 82_000, cache_read_tokens: 0, output_tokens: 150,
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/logo.svg' } }],
+    },
+    // #7: Gemini .svg (text, NOT raster) + 2m gap (<15m) -> evicted (not media)
+    { step_index: 12, type: 'GENERIC', status: 'DONE', created_at: atMin(7), content: '<svg></svg>' },
+    {
+      step_index: 13, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(7),
+      model: 'gemini-3-pro-high', input_tokens: 84_000, cache_read_tokens: 0, output_tokens: 150,
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/missing.png' } }],
+    },
+    // #8: failed raster read_file + failed CHECKPOINT + 1m gap -> neither media nor compacted (falls through to evicted)
+    { step_index: 14, type: 'GENERIC', status: 'ERROR', created_at: atMin(8), error: 'ENOENT' },
+    { step_index: 15, type: 'CHECKPOINT', status: 'FAILED', created_at: atMin(8), error: 'checkpoint failed' },
+    {
+      step_index: 16, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(8),
+      model: 'gemini-3-pro-high', input_tokens: 85_000, cache_read_tokens: 0, output_tokens: 150,
+      content: 'recovered',
+    },
+    // #9: ephemeral injection
+    { step_index: 17, type: 'EPHEMERAL_MESSAGE', status: 'DONE', source: 'SYSTEM_SDK', created_at: atMin(9), content: 'injected' },
+    {
+      step_index: 18, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(9),
+      model: 'gemini-3-pro-high', input_tokens: 86_000, cache_read_tokens: 0, output_tokens: 150,
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'long-build' } }],
+    },
+    // #10: self_eviction (no USER_INPUT, 16m >= 15m Gemini TTL)
+    { step_index: 19, type: 'GENERIC', status: 'DONE', created_at: atMin(25), content: 'build done' },
+    {
+      step_index: 20, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(25),
+      model: 'gemini-3-pro-high', input_tokens: 88_000, cache_read_tokens: 0, output_tokens: 150,
+      content: 'tool finished',
+    },
+    // #11: ttl_expired (has USER_INPUT, 16m >= 15m Gemini TTL)
+    { step_index: 21, type: 'USER_INPUT', status: 'DONE', created_at: atMin(41), content: 'back after break' },
+    {
+      step_index: 22, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(41),
+      model: 'gemini-3-pro-high', input_tokens: 90_000, cache_read_tokens: 0, output_tokens: 150,
+      content: 'resumed',
+    },
+    // #12: compacted cold start
+    {
+      step_index: 23, type: 'CHECKPOINT', status: 'DONE', created_at: atMin(42),
+      input_tokens: 90_000, cache_read_tokens: 0, output_tokens: 3_000, content: 'summary 1',
+    },
+    { step_index: 24, type: 'USER_INPUT', status: 'DONE', created_at: atMin(43), content: 'after compact 1' },
+    {
+      step_index: 25, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(43),
+      model: 'gemini-3-pro-high', input_tokens: 35_000, cache_read_tokens: 0, output_tokens: 150,
+      content: 'cold post-compact',
+    },
+    // #13: compacted warm hit -> NOT a cache miss
+    {
+      step_index: 26, type: 'CHECKPOINT', status: 'DONE', created_at: atMin(44),
+      input_tokens: 35_000, cache_read_tokens: 0, output_tokens: 2_000, content: 'summary 2',
+    },
+    { step_index: 27, type: 'USER_INPUT', status: 'DONE', created_at: atMin(45), content: 'after compact 2' },
+    {
+      step_index: 28, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(45),
+      model: 'gemini-3-pro-high', input_tokens: 8_000, cache_read_tokens: 27_000, output_tokens: 150,
+      content: 'warm post-compact',
+    },
+  ];
+
+  const snap = buildContextSnapshot(rawSteps, { conversationId: 'conv-miss-9', includeLocalConfig: false });
+  assert.equal(snap.requests.length, 13);
+  assert.equal(snap.requests[0].cacheMiss, undefined);
+  assert.equal(snap.requests[1].cacheMiss, undefined, 'large file read with 100% prefix retention must not trigger cacheMiss');
+  assert.deepEqual(snap.requests[2].cacheMiss, {
+    cause: 'effort_switch',
+    lostTokens: 140_000,
+    retentionRate: 0,
+    gapMs: 60_000,
+  });
+  assert.deepEqual(snap.requests[3].cacheMiss, {
+    cause: 'model_switch',
+    lostTokens: 142_000,
+    retentionRate: 0,
+    gapMs: 60_000,
+  });
+  assert.equal(snap.requests[4].cacheMiss?.cause, 'rewind');
+  assert.equal(snap.requests[4].cacheMiss?.lostTokens, 60_000);
+  assert.equal(snap.requests[4].cacheMiss?.retentionRate, 0.25);
+  assert.equal(snap.requests[5].cacheMiss?.cause, 'media');
+  assert.equal(snap.requests[5].cacheMiss?.lostTokens, 80_000);
+  assert.equal(snap.requests[6].cacheMiss?.cause, 'evicted', 'svg must not be treated as raster media');
+  assert.equal(snap.requests[6].cacheMiss?.gapMs, 2 * 60_000);
+  assert.equal(
+    snap.requests[7].cacheMiss?.cause,
+    'evicted',
+    'failed raster read_file and failed CHECKPOINT must fall through to evicted',
+  );
+  assert.equal(snap.requests[8].cacheMiss?.cause, 'ephemeral');
+  assert.equal(snap.requests[9].cacheMiss?.cause, 'self_eviction');
+  assert.equal(snap.requests[9].cacheMiss?.gapMs, 16 * 60_000);
+  assert.equal(snap.requests[10].cacheMiss?.cause, 'ttl_expired');
+  assert.equal(snap.requests[10].cacheMiss?.gapMs, 16 * 60_000);
+  assert.deepEqual(snap.requests[11].cacheMiss, {
+    cause: 'compacted',
+    lostTokens: 35_000,
+    retentionRate: 0,
+  });
+  assert.equal(snap.requests[12].cacheMiss, undefined, 'warm post-compaction request must not trigger cacheMiss');
+
+  // Claude 5m TTL + non-Gemini raster image falls through to evicted
+  const claudeSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: atMin(0), content: 'hi' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(0),
+      model: 'claude-opus-4-6', input_tokens: 10_000, cache_read_tokens: 50_000, output_tokens: 100,
+      tool_calls: [{ name: 'read_file', args: { Path: '/tmp/shot.png' } }],
+    },
+    { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: atMin(2), content: '[image]' },
+    {
+      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(2),
+      model: 'claude-opus-4-6', input_tokens: 62_000, cache_read_tokens: 0, output_tokens: 100,
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'test' } }],
+    },
+    { step_index: 4, type: 'GENERIC', status: 'DONE', created_at: atMin(8), content: 'done' },
+    {
+      step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(8),
+      model: 'claude-opus-4-6', input_tokens: 64_000, cache_read_tokens: 0, output_tokens: 100,
+      content: 'ok',
+    },
+  ];
+  const claudeSnap = buildContextSnapshot(claudeSteps, { conversationId: 'conv-claude-ttl', includeLocalConfig: false });
+  assert.equal(claudeSnap.requests[1].cacheMiss?.cause, 'evicted', 'raster image on Claude must not map to Gemini media');
+  assert.equal(claudeSnap.requests[2].cacheMiss?.cause, 'self_eviction', 'Claude 6m tool wait exceeds 5m family TTL');
+
+  // Non-caching session (sessionCacheReadTokens === 0) must never attach cacheMiss
+  const noCacheSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: atMin(0), content: 'a' },
+    {
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(0),
+      model: 'gemini-3-pro', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 100, content: 'r1',
+    },
+    { step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: atMin(30), content: 'b' },
+    {
+      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(30),
+      model: 'gemini-3-flash', input_tokens: 55_000, cache_read_tokens: 0, output_tokens: 100, content: 'r2',
+    },
+  ];
+  const noCacheSnap = buildContextSnapshot(noCacheSteps, { conversationId: 'conv-no-cache', includeLocalConfig: false });
+  assert.equal(noCacheSnap.summary.sessionCacheReadTokens, 0);
+  assert.ok(noCacheSnap.requests.every((r) => r.cacheMiss === undefined));
 });

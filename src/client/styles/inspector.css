@@ -199,6 +199,21 @@
 }
 .ci-step-card.delta-add { border-left: 3px solid var(--ci-success); }
 .ci-step-card.delta-del { border-left: 3px solid var(--ci-error); }
+.ci-step-card.focused {
+  border-color: var(--ci-primary);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ci-primary) 42%, transparent);
+}
+.ci-step-card.delta-add.focused { border-left-color: var(--ci-success); }
+.ci-step-card.delta-del.focused { border-left-color: var(--ci-error); }
+.ci-step-card.focused > .ci-step-summary {
+  background: color-mix(in srgb, var(--ci-primary) 9%, transparent);
+}
+.ci-step-card.focused > .ci-step-summary:hover {
+  background: color-mix(in srgb, var(--ci-primary) 13%, transparent);
+}
+.ci-step-card.focused.flash {
+  animation: ci-jump-ring 1.5s ease-out;
+}
 .ci-delta-badge {
   font-size: 10px;
   font-weight: 600;

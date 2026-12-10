@@ -5,6 +5,8 @@ import {
   CACHE_SURVIVAL_MIN_PREV_CTX,
   cacheSurvivalBucketForGapMs,
   inferCacheSurvivalFamily,
+  isPromptRewind,
+  isRasterImagePath,
 } from '../../shared/cacheSurvival.ts';
 import { distributeInteger, RING_ORDER } from '../../shared/categories.ts';
 import { toLocalDateKey } from '../../shared/format.ts';
@@ -99,15 +101,24 @@ export function computeIndexedSessionStats(
     }
   };
 
+  const rasterMediaFileSeqs = new Set<number>();
+  for (const op of snap.fileOps) {
+    if (!op.err && (op.tool === 'read_file' || op.tool === 'view_file') && isRasterImagePath(op.path)) {
+      rasterMediaFileSeqs.add(op.seq);
+    }
+  }
+
   let cpCursor = 0;
   let sessionTimedOutput = 0;
   let survPrevTime = 0;
   let survPrevCtx = 0;
   let survPrevModel = '';
+  let survPrevSeq = -1;
   const resetSurvPrev = (): void => {
     survPrevTime = 0;
     survPrevCtx = 0;
     survPrevModel = '';
+    survPrevSeq = -1;
   };
 
   for (const r of snap.requests) {
@@ -115,6 +126,7 @@ export function computeIndexedSessionStats(
       survPrevTime = snap.checkpoints[cpCursor].time || 0;
       survPrevCtx = 0;
       survPrevModel = '';
+      survPrevSeq = -1;
       cpCursor++;
     }
     if (r.isPostCheckpoint) {
@@ -130,49 +142,10 @@ export function computeIndexedSessionStats(
     trackDayTs(day, ts);
     const cur = getDay(day);
 
-    if (
-      r.total > 0 &&
-      r.time > 0 &&
-      survPrevTime > 0 &&
-      survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX &&
-      r.model &&
-      r.model === survPrevModel &&
-      r.time >= survPrevTime
-    ) {
-      const bKey = cacheSurvivalBucketForGapMs(r.time - survPrevTime);
-      if (bKey) {
-        const fam = inferCacheSurvivalFamily(r.model);
-        const alive = r.cacheReadTokens / r.total >= CACHE_SURVIVAL_ALIVE_RATIO ? 1 : 0;
-        const zero = r.cacheReadTokens === 0 ? 1 : 0;
-        if (!cur.cacheSurvival) cur.cacheSurvival = Object.create(null) as IndexedCacheSurvivalMap;
-        addSurvivalTuple(cur.cacheSurvival, fam, bKey, 1, alive, zero);
-        addSurvivalTuple(sessionSurvival, fam, bKey, 1, alive, zero);
-      }
-    }
-    if (r.total > 0 && r.time > 0) {
-      survPrevTime = r.time;
-      survPrevCtx = r.total;
-      survPrevModel = r.model || '';
-    } else {
-      resetSurvPrev();
-    }
-    const reqBilled = r.total + r.outputTokens;
-    const reqTimedOut = r.llmMs > 0 ? r.outputTokens : 0;
-    sessionTimedOutput += reqTimedOut;
-    cur.billedTokens += reqBilled;
-    cur.inputTokens += r.inputTokens;
-    cur.cacheReadTokens += r.cacheReadTokens;
-    cur.outputTokens += r.outputTokens;
-    cur.timedOutputTokens = (cur.timedOutputTokens || 0) + reqTimedOut;
-    cur.turns += 1;
-    cur.llmCalls += 1;
-    cur.activeMs += r.activeMs;
-    cur.llmMs += r.llmMs;
-    cur.toolBusyMs += r.toolBusyMs;
-    cur.overheadMs += r.overheadMs;
-
-    // Exact per-request 8-slice attribution using epoch-local assistant weights up to this request
+    // Advance nodeCursor once per request for both epoch-local assistant weights and pre-outcome cache-survival filters
     const rNodeIdx = nodeIdxBySeq.get(r.seq);
+    let intervalHasEphemeral = false;
+    let intervalHasRasterMedia = false;
     if (rNodeIdx !== undefined) {
       if (rNodeIdx < nodeCursor) {
         nodeCursor = 0;
@@ -199,8 +172,64 @@ export function computeIndexedSessionStats(
             epochAnsW += weight;
           }
         }
+        if (survPrevSeq >= 0 && n.seq > survPrevSeq && !n.excludeFromPrompt) {
+          if (n.type === 'EPHEMERAL_MESSAGE') intervalHasEphemeral = true;
+          if ((n.mediaCount || 0) > 0 || rasterMediaFileSeqs.has(n.seq)) {
+            intervalHasRasterMedia = true;
+          }
+        }
       }
     }
+
+    if (
+      r.total > 0 &&
+      r.time > 0 &&
+      survPrevTime > 0 &&
+      survPrevCtx >= CACHE_SURVIVAL_MIN_PREV_CTX &&
+      r.model &&
+      r.model === survPrevModel &&
+      r.time >= survPrevTime
+    ) {
+      const fam = inferCacheSurvivalFamily(r.model);
+      const excludedNonIdle =
+        isPromptRewind(survPrevCtx, r.total) ||
+        intervalHasEphemeral ||
+        (fam === 'gemini' && intervalHasRasterMedia);
+      if (!excludedNonIdle) {
+        const bKey = cacheSurvivalBucketForGapMs(r.time - survPrevTime);
+        if (bKey) {
+          const expectedBase = Math.min(survPrevCtx, r.total);
+          const alive = expectedBase > 0 && r.cacheReadTokens / expectedBase >= CACHE_SURVIVAL_ALIVE_RATIO ? 1 : 0;
+          const zero = r.cacheReadTokens === 0 ? 1 : 0;
+          if (!cur.cacheSurvival) cur.cacheSurvival = Object.create(null) as IndexedCacheSurvivalMap;
+          addSurvivalTuple(cur.cacheSurvival, fam, bKey, 1, alive, zero);
+          addSurvivalTuple(sessionSurvival, fam, bKey, 1, alive, zero);
+        }
+      }
+    }
+    if (r.total > 0 && r.time > 0) {
+      survPrevTime = r.time;
+      survPrevCtx = r.total;
+      survPrevModel = r.model || '';
+      survPrevSeq = r.seq;
+    } else {
+      resetSurvPrev();
+    }
+    const reqBilled = r.total + r.outputTokens;
+    const reqTimedOut = r.llmMs > 0 ? r.outputTokens : 0;
+    sessionTimedOutput += reqTimedOut;
+    cur.billedTokens += reqBilled;
+    cur.inputTokens += r.inputTokens;
+    cur.cacheReadTokens += r.cacheReadTokens;
+    cur.outputTokens += r.outputTokens;
+    cur.timedOutputTokens = (cur.timedOutputTokens || 0) + reqTimedOut;
+    cur.turns += 1;
+    cur.llmCalls += 1;
+    cur.activeMs += r.activeMs;
+    cur.llmMs += r.llmMs;
+    cur.toolBusyMs += r.toolBusyMs;
+    cur.overheadMs += r.overheadMs;
+
     let pAns = r.assistant;
     let pCall = 0;
     if (r.assistant > 0) {

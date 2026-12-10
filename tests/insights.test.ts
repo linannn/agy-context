@@ -3301,3 +3301,139 @@ test('upgrading with existing v12 index seeds historical auto-compaction thresho
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('cacheSurvival uses min(prev, curr) prefix retention and excludes pre-outcome rewind, ephemeral, and Gemini raster media', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-surv-clean-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  try {
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const baseMs = Date.now() - 240 * 60_000;
+    const atMin = (m: number) => new Date(baseMs + m * 60_000).toISOString();
+
+    const geminiId = 'dddddddd-1111-4111-8111-111111111111';
+    const geminiDir = join(root, 'brain', geminiId, '.system_generated', 'logs');
+    mkdirSync(geminiDir, { recursive: true });
+    const geminiLines = [
+      // #1: baseline 60k
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: atMin(0), content: 'start' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(0),
+        model: 'gemini-3-pro', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/giant.log' } }],
+      },
+      // #2 (+1m, 0-3m): huge file read -> total 358k, cache 58k (58/358=16% < 20%, but 58/min(60,358)=96.7% >= 20% => ALIVE)
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: atMin(1), content: 'giant file' },
+      {
+        step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(1),
+        model: 'gemini-3-pro', input_tokens: 300_000, cache_read_tokens: 58_000, output_tokens: 100,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }],
+      },
+      // #3 (+1m, 0-3m): normal mid-turn tool step with cache=0 -> MUST stay counted as dead+zero (unbiased)
+      { step_index: 4, type: 'GENERIC', status: 'DONE', created_at: atMin(2), content: 'ok' },
+      {
+        step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(2),
+        model: 'gemini-3-pro', input_tokens: 360_000, cache_read_tokens: 0, output_tokens: 100,
+        content: 'evicted mid-turn',
+      },
+      // #4 (+4m, 3-10m): rewind 360k -> 100k -> EXCLUDED
+      { step_index: 6, type: 'USER_INPUT', status: 'DONE', created_at: atMin(6), content: 'rewound' },
+      {
+        step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(6),
+        model: 'gemini-3-pro', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 100,
+        content: 'after rewind',
+      },
+      // #5 (+12m, 10-20m): ephemeral injection with WARM cache hit -> STILL EXCLUDED (proves pre-outcome symmetry)
+      { step_index: 8, type: 'EPHEMERAL_MESSAGE', status: 'DONE', source: 'SYSTEM_SDK', created_at: atMin(18), content: 'sys' },
+      {
+        step_index: 9, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(18),
+        model: 'gemini-3-pro', input_tokens: 5_000, cache_read_tokens: 100_000, output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/screen.png' } }],
+      },
+      // #6 (+25m, 20-30m): Gemini raster image via read_file -> EXCLUDED
+      { step_index: 10, type: 'GENERIC', status: 'DONE', created_at: atMin(43), content: '[image]' },
+      {
+        step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(43),
+        model: 'gemini-3-pro', input_tokens: 110_000, cache_read_tokens: 0, output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/icon.svg' } }],
+      },
+      // #7 (+35m, 30-45m): Gemini .svg (text, not raster) -> RETAINED (alive=1)
+      { step_index: 12, type: 'GENERIC', status: 'DONE', created_at: atMin(78), content: '<svg/>' },
+      {
+        step_index: 13, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(78),
+        model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 105_000, output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/missing.png' } }],
+      },
+      // #8 (+65m, >60m): failed Gemini raster read_file -> NOT excluded (retained as alive=0, zero=1)
+      { step_index: 14, type: 'GENERIC', status: 'ERROR', created_at: atMin(143), error: 'ENOENT' },
+      {
+        step_index: 15, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(143),
+        model: 'gemini-3-pro', input_tokens: 118_000, cache_read_tokens: 0, output_tokens: 100,
+        content: 'read error handled',
+      },
+      // #9 (+50m, 45-60m): Gemini USER_INPUT with media attachment -> EXCLUDED
+      {
+        step_index: 16, type: 'USER_INPUT', status: 'DONE', created_at: atMin(193),
+        content: 'see image', media: [{ mime_type: 'image/png', name: 'a.png' }],
+      },
+      {
+        step_index: 17, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(193),
+        model: 'gemini-3-pro', input_tokens: 120_000, cache_read_tokens: 0, output_tokens: 100,
+        content: 'saw image',
+      },
+    ];
+    writeFileSync(join(geminiDir, 'transcript_full.jsonl'), geminiLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    // Non-Gemini session reading raster image must NOT be excluded
+    const claudeId = 'eeeeeeee-2222-4222-8222-222222222222';
+    const claudeDir = join(root, 'brain', claudeId, '.system_generated', 'logs');
+    mkdirSync(claudeDir, { recursive: true });
+    const claudeLines = [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: atMin(0), content: 'start' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(0),
+        model: 'claude-opus-4-6', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 100,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/screen.png' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: atMin(2), content: '[image]' },
+      {
+        step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: atMin(2),
+        model: 'claude-opus-4-6', input_tokens: 5_000, cache_read_tokens: 60_000, output_tokens: 100,
+        content: 'claude ok',
+      },
+    ];
+    writeFileSync(join(claudeDir, 'transcript_full.jsonl'), claudeLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+
+    const ins = buildInsightsSnapshot([root], { preset: 'all', forceRefresh: true });
+    assert.ok(ins.cacheSurvival);
+    assert.equal(ins.cacheSurvival.total, 5);
+
+    const gemGroup = ins.cacheSurvival.byModel.find((g) => g.family === 'gemini');
+    assert.ok(gemGroup);
+    assert.equal(gemGroup.total, 4);
+    const gemB = (key: string) => gemGroup.buckets.find((b) => b.key === key);
+    assert.equal(gemB('0-3m')?.total, 2, 'large file read + mid-turn miss must both be retained');
+    assert.equal(gemB('0-3m')?.alive, 1, 'large file read must count as alive via min(prev, curr)');
+    assert.equal(gemB('0-3m')?.zero, 1, 'mid-turn cache=0 must remain unbiased in survival curve');
+    assert.equal(gemB('3-10m')?.total, 0, 'rewind must be excluded');
+    assert.equal(gemB('10-20m')?.total, 0, 'ephemeral must be excluded even on a warm cache hit');
+    assert.equal(gemB('20-30m')?.total, 0, 'Gemini raster read_file must be excluded');
+    assert.equal(gemB('30-45m')?.total, 1, 'Gemini svg read_file must be retained');
+    assert.equal(gemB('30-45m')?.alive, 1);
+    assert.equal(gemB('45-60m')?.total, 0, 'Gemini user media attachment must be excluded');
+    assert.equal(gemB('>60m')?.total, 1, 'failed Gemini raster read_file must NOT be excluded');
+    assert.equal(gemB('>60m')?.zero, 1);
+
+    const claudeGroup = ins.cacheSurvival.byModel.find((g) => g.family === 'claude');
+    assert.ok(claudeGroup);
+    assert.equal(claudeGroup.total, 1);
+    assert.equal(claudeGroup.buckets.find((b) => b.key === '0-3m')?.alive, 1);
+  } finally {
+    resetInsightsStateForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
