@@ -1,5 +1,5 @@
 // src/hook/cacheGuard.ts
-import { readFileSync as readFileSync4, realpathSync } from "node:fs";
+import { readFileSync as readFileSync5, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -178,6 +178,77 @@ function formatIdleDuration(idleMs) {
   return mins > 0 ? `${hours} \u5C0F\u65F6 ${mins} \u5206\u949F` : `${hours} \u5C0F\u65F6`;
 }
 
+// src/shared/modelUtils.ts
+var MAX_DISPLAY_BYTES = 512 * 1024;
+function isUnsafeObjectKey(key) {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+var COMPACTION_WINDOW_SUFFIX_RE = /-(1m|2m|128k|200k|256k|512k)$/;
+var COMPACTION_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low|minimal)$/;
+function normalizeCompactionModelKey(model) {
+  const raw = String(model || "").trim().toLowerCase();
+  if (!raw) return "";
+  let base = raw;
+  let windowSuffix = "";
+  if (COMPACTION_EFFORT_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(COMPACTION_EFFORT_SUFFIX_RE, "");
+    if (stripped) base = stripped;
+  }
+  const winMatch = COMPACTION_WINDOW_SUFFIX_RE.exec(base);
+  if (winMatch && base.length > winMatch[0].length) {
+    windowSuffix = winMatch[0];
+    base = base.slice(0, -windowSuffix.length);
+  }
+  if (COMPACTION_EFFORT_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(COMPACTION_EFFORT_SUFFIX_RE, "");
+    if (stripped) base = stripped;
+  }
+  return `${base}${windowSuffix}`;
+}
+function estimateTextTokens(text) {
+  if (!text || typeof text !== "string") return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 127) ascii++;
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii * 1.1);
+}
+var EXPLICIT_WINDOW_TOKENS = {
+  "1m": 1e6,
+  "2m": 2e6,
+  "512k": 512e3,
+  "256k": 256e3,
+  "200k": 2e5,
+  "128k": 128e3
+};
+function inferContextWindow(model) {
+  const m = String(model || "").trim().toLowerCase();
+  if (!m) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+  const normalized = normalizeCompactionModelKey(m);
+  const explicitWinMatch = COMPACTION_WINDOW_SUFFIX_RE.exec(normalized);
+  const explicitWindow = explicitWinMatch ? EXPLICIT_WINDOW_TOKENS[explicitWinMatch[1]] : void 0;
+  const maxOutputTokens = m.includes("claude") || m.includes("gpt-4") || m.includes("gpt-5") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m) ? 32768 : 65536;
+  if (explicitWindow !== void 0) {
+    return { contextWindow: explicitWindow, maxOutputTokens, windowSource: "mapped" };
+  }
+  if (m.includes("claude")) return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
+    return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
+  }
+  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
+  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
+    return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  }
+  return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+}
+
+// src/server/compactionThresholds.ts
+import { existsSync as existsSync2, mkdirSync as mkdirSync2, readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
+import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import { dirname as dirname2, join as join2 } from "node:path";
+
 // src/shared/categories.ts
 var COMPACT_THRESHOLD_RATIO = 0.8;
 var COMPACT_HEADROOM_TOKENS = 65536;
@@ -199,59 +270,193 @@ function defaultCompactionThreshold(window, maxOutputTokens) {
   return reserveGeometry(window, maxOutputTokens)?.threshold ?? Math.floor(window * COMPACT_THRESHOLD_RATIO);
 }
 
-// src/shared/modelUtils.ts
-var MAX_DISPLAY_BYTES = 512 * 1024;
-function estimateTextTokens(text) {
-  if (!text || typeof text !== "string") return 0;
-  let ascii = 0;
-  let nonAscii = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) <= 127) ascii++;
-    else nonAscii++;
-  }
-  return Math.ceil(ascii / 4 + nonAscii * 1.1);
+// src/server/compactionThresholds.ts
+var STORE_FILENAME = "compaction-thresholds.v1.json";
+var MAX_MODELS = 64;
+var MAX_CONVS_PER_MODEL = 40;
+var MAX_STEPS_PER_CONV = 20;
+var STEP_KEY_RE = /^\d+$/;
+var ANON_CONV_KEY = "__anon__";
+var diskReadCache = null;
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
-function inferContextWindow(model) {
-  const m = String(model || "").toLowerCase();
-  if (!m) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
-  if (m.includes("claude")) return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
-  if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
-    return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
+function medianOf(nums) {
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+function isValidAutoTokens(beforeTokens, contextWindow) {
+  if (!Number.isFinite(beforeTokens) || beforeTokens <= 0) return false;
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return false;
+  const minAuto = Math.floor(contextWindow * 0.4);
+  return beforeTokens >= minAuto && beforeTokens <= contextWindow;
+}
+function addObservationToStore(store, modelKey, convKey, stepKey, beforeTokens) {
+  let convMap = store.get(modelKey);
+  let changed = false;
+  if (!convMap) {
+    convMap = /* @__PURE__ */ new Map();
+    store.set(modelKey, convMap);
+    changed = true;
+    if (store.size > MAX_MODELS) {
+      const oldestModel = store.keys().next().value;
+      if (oldestModel !== void 0) store.delete(oldestModel);
+    }
+  } else {
+    store.delete(modelKey);
+    store.set(modelKey, convMap);
   }
-  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
-  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
-    return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  let stepMap = convMap.get(convKey);
+  if (!stepMap) {
+    stepMap = /* @__PURE__ */ new Map();
+    convMap.set(convKey, stepMap);
+    changed = true;
+    if (convMap.size > MAX_CONVS_PER_MODEL) {
+      const oldestConv = convMap.keys().next().value;
+      if (oldestConv !== void 0) convMap.delete(oldestConv);
+    }
+  } else {
+    convMap.delete(convKey);
+    convMap.set(convKey, stepMap);
   }
-  return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+  const rounded = Math.round(beforeTokens);
+  const prev = stepMap.get(stepKey);
+  if (prev !== rounded) {
+    stepMap.delete(stepKey);
+    stepMap.set(stepKey, rounded);
+    changed = true;
+    if (stepMap.size > MAX_STEPS_PER_CONV) {
+      const oldestStep = stepMap.keys().next().value;
+      if (oldestStep !== void 0) stepMap.delete(oldestStep);
+    }
+  }
+  return changed;
+}
+function resolveFromStore(store, model, contextWindow, maxOutputTokens) {
+  const key = normalizeCompactionModelKey(model);
+  const convMap = key ? store.get(key) : void 0;
+  if (convMap && convMap.size > 0) {
+    const convMedians = [];
+    for (const stepMap of convMap.values()) {
+      if (stepMap.size === 0) continue;
+      const validVals = [];
+      for (const tok of stepMap.values()) {
+        if (isValidAutoTokens(tok, contextWindow)) validVals.push(tok);
+      }
+      if (validVals.length > 0) {
+        convMedians.push(medianOf(validVals));
+      }
+    }
+    if (convMedians.length > 0) {
+      const globalMedian = medianOf(convMedians);
+      return {
+        threshold: Math.max(1e4, Math.round(globalMedian / 1e3) * 1e3),
+        source: "observed",
+        samples: convMedians.length
+      };
+    }
+  }
+  return {
+    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
+    source: "estimated",
+    samples: 0
+  };
+}
+function parseDiskStoreStrict(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  if (parsed.version !== 1) return null;
+  if (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt) || parsed.updatedAt < 0) {
+    return null;
+  }
+  if (!isPlainObject(parsed.models)) return null;
+  const store = /* @__PURE__ */ new Map();
+  for (const [rawModel, rawConvs] of Object.entries(parsed.models)) {
+    if (isUnsafeObjectKey(rawModel)) continue;
+    if (!isPlainObject(rawConvs)) return null;
+    const modelKey = normalizeCompactionModelKey(rawModel);
+    if (!modelKey || isUnsafeObjectKey(modelKey)) continue;
+    const { contextWindow } = inferContextWindow(modelKey);
+    for (const [convId, rawSteps] of Object.entries(rawConvs)) {
+      if (isUnsafeObjectKey(convId)) continue;
+      if (!isPlainObject(rawSteps)) return null;
+      const trimmedConv = convId.trim();
+      if (!trimmedConv || trimmedConv === ANON_CONV_KEY || trimmedConv.length > 128 || isUnsafeObjectKey(trimmedConv)) {
+        continue;
+      }
+      for (const [stepKey, rawTok] of Object.entries(rawSteps)) {
+        if (isUnsafeObjectKey(stepKey)) continue;
+        if (!STEP_KEY_RE.test(stepKey)) return null;
+        if (typeof rawTok !== "number" || !Number.isFinite(rawTok) || rawTok <= 0) return null;
+        if (!isValidAutoTokens(rawTok, contextWindow)) continue;
+        addObservationToStore(store, modelKey, trimmedConv, stepKey, rawTok);
+      }
+    }
+  }
+  return store;
+}
+function statSignature(p) {
+  try {
+    const st = statSync2(p, { bigint: true });
+    return `${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+function compactionThresholdsPath(env = process.env, explicitPluginDataDir) {
+  const baseDir = explicitPluginDataDir || resolveSharedPluginDataDir(env);
+  return join2(baseDir, STORE_FILENAME);
+}
+function readCompactionThresholdFromDiskSync(model, contextWindow, maxOutputTokens, options = {}) {
+  const p = compactionThresholdsPath(options.env, options.pluginDataDir);
+  const sig = statSignature(p);
+  if (!diskReadCache || diskReadCache.path !== p || diskReadCache.statKey !== sig) {
+    let store = /* @__PURE__ */ new Map();
+    if (sig !== "missing") {
+      try {
+        const parsed = parseDiskStoreStrict(readFileSync2(p, "utf-8"));
+        if (parsed) store = parsed;
+      } catch {
+      }
+    }
+    diskReadCache = { path: p, statKey: sig, store };
+  }
+  return resolveFromStore(diskReadCache.store, model, contextWindow, maxOutputTokens);
 }
 
 // src/hook/handoff.ts
-import { existsSync as existsSync3, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename2, join as join3 } from "node:path";
+import { basename as basename2, join as join4 } from "node:path";
 
 // src/hook/state.ts
 import {
   chmodSync,
-  existsSync as existsSync2,
+  existsSync as existsSync3,
   lstatSync,
-  mkdirSync as mkdirSync2,
+  mkdirSync as mkdirSync3,
   readdirSync,
-  readFileSync as readFileSync2,
+  readFileSync as readFileSync3,
   renameSync,
-  statSync as statSync2,
+  statSync as statSync3,
   unlinkSync,
   writeFileSync
 } from "node:fs";
-import { join as join2 } from "node:path";
+import { join as join3 } from "node:path";
 var SAFE_CONV_ID_RE = /^[0-9a-zA-Z_-]{6,128}$/;
 var DEFAULT_HANDOFFS_DIR = "/tmp/agy-handoffs";
 function resolveGuardRootDir(env = process.env, explicitDir) {
-  if (explicitDir) return join2(explicitDir, "cache-guard");
-  return join2(resolveSharedPluginDataDir(env), "cache-guard");
+  if (explicitDir) return join3(explicitDir, "cache-guard");
+  return join3(resolveSharedPluginDataDir(env), "cache-guard");
 }
 function sessionStatePath(guardRootDir, convId) {
-  return join2(guardRootDir, "sessions", `${convId}.json`);
+  return join3(guardRootDir, "sessions", `${convId}.json`);
 }
 function shortConversationId(convId) {
   return convId.slice(0, 8);
@@ -268,8 +473,8 @@ function isOwnedPrivateDir(dirPath) {
 }
 function ensureSecureHandoffsDir(handoffsDir = DEFAULT_HANDOFFS_DIR) {
   try {
-    if (!existsSync2(handoffsDir)) {
-      mkdirSync2(handoffsDir, { recursive: true, mode: 448 });
+    if (!existsSync3(handoffsDir)) {
+      mkdirSync3(handoffsDir, { recursive: true, mode: 448 });
     }
     if (!isOwnedPrivateDir(handoffsDir)) return null;
     chmodSync(handoffsDir, 448);
@@ -279,7 +484,7 @@ function ensureSecureHandoffsDir(handoffsDir = DEFAULT_HANDOFFS_DIR) {
   }
 }
 function handoffFilePath(handoffsDir, convId) {
-  return join2(handoffsDir, `${shortConversationId(convId)}.md`);
+  return join3(handoffsDir, `${shortConversationId(convId)}.md`);
 }
 function emptyState(now) {
   return { version: 1, updatedAt: now };
@@ -287,9 +492,9 @@ function emptyState(now) {
 function loadSessionState(guardRootDir, convId, now = Date.now()) {
   if (!SAFE_CONV_ID_RE.test(convId)) return emptyState(now);
   const p = sessionStatePath(guardRootDir, convId);
-  if (!existsSync2(p)) return emptyState(now);
+  if (!existsSync3(p)) return emptyState(now);
   try {
-    const raw = JSON.parse(readFileSync2(p, "utf-8"));
+    const raw = JSON.parse(readFileSync3(p, "utf-8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) {
       return emptyState(now);
     }
@@ -336,14 +541,48 @@ function loadSessionState(guardRootDir, convId, now = Date.now()) {
     if (typeof raw.imageNotifiedUserStep === "number" && Number.isFinite(raw.imageNotifiedUserStep) && raw.imageNotifiedUserStep >= 0) {
       state.imageNotifiedUserStep = Math.floor(raw.imageNotifiedUserStep);
     }
+    if (raw.checkpointScan && typeof raw.checkpointScan === "object" && !Array.isArray(raw.checkpointScan)) {
+      const cs = raw.checkpointScan;
+      const scannedUpTo = typeof cs.scannedUpTo === "number" && Number.isFinite(cs.scannedUpTo) ? Math.floor(cs.scannedUpTo) : 0;
+      const validMeta = typeof cs.sourcePath === "string" && cs.sourcePath.length > 0 && cs.sourcePath.length <= 2048 && typeof cs.ino === "number" && Number.isFinite(cs.ino) && cs.ino >= 0 && typeof cs.headSig === "string" && cs.headSig.length > 0 && cs.headSig.length <= 256 && typeof cs.tailSig === "string" && cs.tailSig.length > 0 && cs.tailSig.length <= 256 && scannedUpTo > 0;
+      if (validMeta) {
+        if (cs.checkpoint === null) {
+          state.checkpointScan = {
+            sourcePath: cs.sourcePath,
+            ino: cs.ino,
+            headSig: cs.headSig,
+            tailSig: cs.tailSig,
+            scannedUpTo,
+            checkpoint: null
+          };
+        } else if (cs.checkpoint && typeof cs.checkpoint === "object" && !Array.isArray(cs.checkpoint)) {
+          const cp = cs.checkpoint;
+          if (typeof cp.stepIndex === "number" && Number.isFinite(cp.stepIndex) && cp.stepIndex >= 0 && typeof cp.createdAtMs === "number" && Number.isFinite(cp.createdAtMs) && cp.createdAtMs >= 0 && typeof cp.summaryTokens === "number" && Number.isFinite(cp.summaryTokens) && cp.summaryTokens >= 0 && typeof cp.byteOffset === "number" && Number.isFinite(cp.byteOffset) && cp.byteOffset >= 0 && cp.byteOffset < scannedUpTo) {
+            state.checkpointScan = {
+              sourcePath: cs.sourcePath,
+              ino: cs.ino,
+              headSig: cs.headSig,
+              tailSig: cs.tailSig,
+              scannedUpTo,
+              checkpoint: {
+                stepIndex: Math.floor(cp.stepIndex),
+                createdAtMs: cp.createdAtMs,
+                summaryTokens: Math.floor(cp.summaryTokens),
+                byteOffset: Math.floor(cp.byteOffset)
+              }
+            };
+          }
+        }
+      }
+    }
     return state;
   } catch {
     return emptyState(now);
   }
 }
 function writeFileAtomicallySync(filePath, content, mode) {
-  const dir = join2(filePath, "..");
-  mkdirSync2(dir, { recursive: true, ...mode !== void 0 ? { mode: 448 } : {} });
+  const dir = join3(filePath, "..");
+  mkdirSync3(dir, { recursive: true, ...mode !== void 0 ? { mode: 448 } : {} });
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
     writeFileSync(tmp, content, mode !== void 0 ? { encoding: "utf-8", mode } : "utf-8");
@@ -357,7 +596,7 @@ function writeFileAtomicallySync(filePath, content, mode) {
   }
 }
 function pruneOldFilesInDir(dirPath, cutoffMs) {
-  if (!existsSync2(dirPath)) return;
+  if (!existsSync3(dirPath)) return;
   let names;
   try {
     names = readdirSync(dirPath);
@@ -366,7 +605,7 @@ function pruneOldFilesInDir(dirPath, cutoffMs) {
   }
   for (const name of names) {
     if (name.startsWith(".")) continue;
-    const full = join2(dirPath, name);
+    const full = join3(dirPath, name);
     try {
       const st = lstatSync(full);
       if (!st.isSymbolicLink() && st.isFile() && st.mtimeMs < cutoffMs) {
@@ -377,17 +616,17 @@ function pruneOldFilesInDir(dirPath, cutoffMs) {
   }
 }
 function maybePruneGuardDir(guardRootDir, now, stateTtlMs, gcIntervalMs, handoffsDir = DEFAULT_HANDOFFS_DIR) {
-  const marker = join2(guardRootDir, ".last-gc");
+  const marker = join3(guardRootDir, ".last-gc");
   try {
-    if (existsSync2(marker)) {
-      const st = statSync2(marker);
+    if (existsSync3(marker)) {
+      const st = statSync3(marker);
       if (now - st.mtimeMs < gcIntervalMs) return;
     }
-    mkdirSync2(guardRootDir, { recursive: true });
+    mkdirSync3(guardRootDir, { recursive: true });
     writeFileSync(marker, String(now), "utf-8");
     const cutoff = now - stateTtlMs;
-    pruneOldFilesInDir(join2(guardRootDir, "sessions"), cutoff);
-    pruneOldFilesInDir(join2(guardRootDir, "handoffs"), cutoff);
+    pruneOldFilesInDir(join3(guardRootDir, "sessions"), cutoff);
+    pruneOldFilesInDir(join3(guardRootDir, "handoffs"), cutoff);
     if (isOwnedPrivateDir(handoffsDir)) {
       pruneOldFilesInDir(handoffsDir, cutoff);
     }
@@ -409,11 +648,11 @@ function saveSessionState(guardRootDir, convId, state, now = Date.now(), stateTt
 // src/hook/handoff.ts
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1"]);
 function readClaudeMemEndpoint(settingsPath) {
-  const p = settingsPath || join3(homedir2(), ".claude-mem", "settings.json");
-  if (!existsSync3(p)) return null;
+  const p = settingsPath || join4(homedir2(), ".claude-mem", "settings.json");
+  if (!existsSync4(p)) return null;
   const fallback = { host: "127.0.0.1", port: 37777 };
   try {
-    const parsed = JSON.parse(readFileSync3(p, "utf-8"));
+    const parsed = JSON.parse(readFileSync4(p, "utf-8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const rawHost = typeof parsed.CLAUDE_MEM_WORKER_HOST === "string" ? parsed.CLAUDE_MEM_WORKER_HOST.trim() : "";
     const host = LOOPBACK_HOSTS.has(rawHost) ? rawHost : fallback.host;
@@ -604,12 +843,14 @@ async function buildAndWriteHandoff(opts) {
 }
 
 // src/hook/tailReader.ts
-import { closeSync, existsSync as existsSync4, openSync, readSync, statSync as statSync3 } from "node:fs";
-import { dirname as dirname2, join as join4 } from "node:path";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync as existsSync5, fstatSync, openSync, readSync } from "node:fs";
+import { dirname as dirname3, join as join5 } from "node:path";
 var POST_COMPACT_BASE_TOKENS = 25e3;
 var INITIAL_TAIL_BYTES = 262144;
 var MAX_TAIL_BYTES = 4 * 1024 * 1024;
 var CHECKPOINT_SCAN_CHUNK = 1024 * 1024;
+var CHECKPOINT_SIG_BYTES = 256;
 var CHECKPOINT_NEEDLE = Buffer.from('"CHECKPOINT"', "utf-8");
 function safeNonNegInt(v) {
   const n = Number(v);
@@ -657,10 +898,10 @@ function parseCheckpointAnchor(obj, fallbackIdx) {
 }
 function resolveFullTranscriptPath(transcriptPath) {
   if (!transcriptPath) return "";
-  const dir = dirname2(transcriptPath);
-  const fullPath = join4(dir, "transcript_full.jsonl");
-  if (existsSync4(fullPath)) return fullPath;
-  if (existsSync4(transcriptPath)) return transcriptPath;
+  const dir = dirname3(transcriptPath);
+  const fullPath = join5(dir, "transcript_full.jsonl");
+  if (existsSync5(fullPath)) return fullPath;
+  if (existsSync5(transcriptPath)) return transcriptPath;
   return "";
 }
 function readJsonLineAt(fd, fileSize, hitOffset) {
@@ -692,21 +933,37 @@ function readJsonLineAt(fd, fileSize, hitOffset) {
   if (!line || !line.startsWith("{") || !line.endsWith("}")) return null;
   try {
     const parsed = JSON.parse(line);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return { obj: parsed, lineStart: startRead + lineStart };
   } catch {
     return null;
   }
 }
-function findLatestCheckpointBefore(fd, fileSize, beforeByteOffset) {
+function hashSliceAt(fd, offset, length) {
+  if (length <= 0 || offset < 0) return "";
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  if (total !== length) return "";
+  return createHash("sha256").update(buf).digest("hex").slice(0, 32);
+}
+function findLatestCheckpointBefore(fd, fileSize, beforeByteOffset, minByteOffset = 0) {
   const overlap = CHECKPOINT_NEEDLE.length;
+  const floorOffset = minByteOffset > 0 ? Math.max(0, minByteOffset - overlap) : 0;
   let end = Math.min(fileSize, beforeByteOffset);
-  while (end > 0) {
-    const start = Math.max(0, end - CHECKPOINT_SCAN_CHUNK);
+  let bytesScanned = 0;
+  while (end > floorOffset) {
+    const start = Math.max(floorOffset, end - CHECKPOINT_SCAN_CHUNK);
     const len = Math.min(fileSize, end + overlap) - start;
     if (len <= 0) break;
     const buf = Buffer.allocUnsafe(len);
     const n = readSync(fd, buf, 0, len, start);
     if (n <= 0) break;
+    bytesScanned += n;
     const slice = buf.subarray(0, n);
     let searchFrom = Math.min(n - 1, end - start);
     while (searchFrom >= 0) {
@@ -714,26 +971,30 @@ function findLatestCheckpointBefore(fd, fileSize, beforeByteOffset) {
       if (idx === -1) break;
       const absPos = start + idx;
       if (absPos < beforeByteOffset) {
-        const obj = readJsonLineAt(fd, fileSize, absPos);
-        if (obj && isSuccessfulCheckpoint(obj)) {
-          return parseCheckpointAnchor(obj, 0);
+        const found = readJsonLineAt(fd, fileSize, absPos);
+        if (found && isSuccessfulCheckpoint(found.obj)) {
+          const parsed = parseCheckpointAnchor(found.obj, 0);
+          return {
+            hit: { ...parsed, byteOffset: found.lineStart },
+            bytesScanned
+          };
         }
       }
       searchFrom = idx - 1;
     }
-    if (start === 0) break;
+    if (start <= floorOffset) break;
     end = start;
   }
-  return null;
+  return { hit: null, bytesScanned };
 }
-function readTranscriptTail(transcriptPath) {
+function readTranscriptTail(transcriptPath, options = {}) {
   const sourcePath = resolveFullTranscriptPath(transcriptPath);
   if (!sourcePath) return null;
   let fd;
   try {
-    const st = statSync3(sourcePath);
-    if (!st.isFile() || st.size <= 0) return null;
     fd = openSync(sourcePath, "r");
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return null;
     let windowBytes = Math.min(st.size, INITIAL_TAIL_BYTES);
     let isNewUserTurn = false;
     let isFinalReplyTurn = false;
@@ -888,8 +1149,72 @@ function readTranscriptTail(transcriptPath) {
       if (windowBytes >= MAX_TAIL_BYTES) break;
       windowBytes = Math.min(st.size, Math.min(MAX_TAIL_BYTES, windowBytes * 4));
     }
+    let nextCheckpointScan = checkpointScanEndOffset === 0 ? null : void 0;
+    let checkpointScanBytes;
     if ((isNewUserTurn || isFinalReplyTurn || trailingPlannerNoTools && !hitNonExplicitUser && lastPlanner !== null) && !lastCheckpoint && checkpointScanEndOffset > 0) {
-      lastCheckpoint = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset);
+      const prevScan = options.checkpointScan;
+      let prevValid = false;
+      let verifiedHeadSig = "";
+      let verifiedHeadLen = 0;
+      if (prevScan && prevScan.sourcePath === sourcePath && prevScan.ino === st.ino && prevScan.headSig.length > 0 && prevScan.tailSig.length > 0 && prevScan.scannedUpTo > 0 && prevScan.scannedUpTo <= st.size && (prevScan.checkpoint === null || prevScan.checkpoint.byteOffset < checkpointScanEndOffset)) {
+        const prevSigLen = Math.min(prevScan.scannedUpTo, CHECKPOINT_SIG_BYTES);
+        const curHead = hashSliceAt(fd, 0, prevSigLen);
+        if (curHead && curHead === prevScan.headSig) {
+          verifiedHeadSig = curHead;
+          verifiedHeadLen = prevSigLen;
+          const curTail = hashSliceAt(fd, prevScan.scannedUpTo - prevSigLen, prevSigLen);
+          if (curTail && curTail === prevScan.tailSig) {
+            prevValid = true;
+          }
+        }
+      }
+      let resolvedHit = null;
+      if (prevValid && prevScan && checkpointScanEndOffset <= prevScan.scannedUpTo) {
+        resolvedHit = prevScan.checkpoint;
+        nextCheckpointScan = prevScan;
+        checkpointScanBytes = 0;
+      } else if (prevValid && prevScan) {
+        const gapScan = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset, prevScan.scannedUpTo);
+        checkpointScanBytes = gapScan.bytesScanned;
+        resolvedHit = gapScan.hit ?? prevScan.checkpoint;
+        const newSigLen = Math.min(checkpointScanEndOffset, CHECKPOINT_SIG_BYTES);
+        const newHeadSig = newSigLen === verifiedHeadLen ? verifiedHeadSig : hashSliceAt(fd, 0, newSigLen);
+        const newTailSig = hashSliceAt(fd, checkpointScanEndOffset - newSigLen, newSigLen);
+        if (newHeadSig && newTailSig) {
+          nextCheckpointScan = {
+            sourcePath,
+            ino: st.ino,
+            headSig: newHeadSig,
+            tailSig: newTailSig,
+            scannedUpTo: checkpointScanEndOffset,
+            checkpoint: resolvedHit
+          };
+        }
+      } else {
+        const fullScan = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset, 0);
+        checkpointScanBytes = fullScan.bytesScanned;
+        resolvedHit = fullScan.hit;
+        const newSigLen = Math.min(checkpointScanEndOffset, CHECKPOINT_SIG_BYTES);
+        const newHeadSig = hashSliceAt(fd, 0, newSigLen);
+        const newTailSig = hashSliceAt(fd, checkpointScanEndOffset - newSigLen, newSigLen);
+        if (newHeadSig && newTailSig) {
+          nextCheckpointScan = {
+            sourcePath,
+            ino: st.ino,
+            headSig: newHeadSig,
+            tailSig: newTailSig,
+            scannedUpTo: checkpointScanEndOffset,
+            checkpoint: resolvedHit
+          };
+        }
+      }
+      if (resolvedHit) {
+        lastCheckpoint = {
+          stepIndex: resolvedHit.stepIndex,
+          createdAtMs: resolvedHit.createdAtMs,
+          summaryTokens: resolvedHit.summaryTokens
+        };
+      }
       if (!isFinalReplyTurn && trailingNonMetaType === "PLANNER_RESPONSE" && trailingPlannerNoTools && !hitNonExplicitUser && lastPlanner !== null && lastCheckpoint !== null && lastPlanner.stepIndex > lastCheckpoint.stepIndex) {
         isFinalReplyTurn = true;
       }
@@ -913,7 +1238,9 @@ function readTranscriptTail(transcriptPath) {
       postCompactPending,
       currentCtxTokens,
       referenceActivityMs,
-      priorMediaInWindow
+      priorMediaInWindow,
+      ...nextCheckpointScan !== void 0 ? { checkpointScan: nextCheckpointScan } : {},
+      ...checkpointScanBytes !== void 0 ? { checkpointScanBytes } : {}
     };
   } catch {
     return null;
@@ -928,9 +1255,22 @@ function readTranscriptTail(transcriptPath) {
 }
 
 // src/hook/cacheGuard.ts
-function resolveCompactionBudget(model) {
+function checkpointScanEquals(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.sourcePath !== b.sourcePath || a.ino !== b.ino || a.headSig !== b.headSig || a.tailSig !== b.tailSig || a.scannedUpTo !== b.scannedUpTo) {
+    return false;
+  }
+  if (a.checkpoint === null || b.checkpoint === null) return a.checkpoint === b.checkpoint;
+  return a.checkpoint.stepIndex === b.checkpoint.stepIndex && a.checkpoint.createdAtMs === b.checkpoint.createdAtMs && a.checkpoint.summaryTokens === b.checkpoint.summaryTokens && a.checkpoint.byteOffset === b.checkpoint.byteOffset;
+}
+function resolveCompactionBudget(model, env, pluginDataDir) {
   const { contextWindow, maxOutputTokens } = inferContextWindow(model);
-  return Math.max(1, defaultCompactionThreshold(contextWindow, maxOutputTokens));
+  const resolved = readCompactionThresholdFromDiskSync(model, contextWindow, maxOutputTokens, {
+    env,
+    pluginDataDir
+  });
+  return Math.max(1, resolved.threshold);
 }
 function formatCtxUsage(ctxTokens, budgetTokens) {
   const ctxText = formatTokensCompact(ctxTokens);
@@ -1032,16 +1372,25 @@ async function evaluatePostInvocation(payload, deps = {}) {
   if (isSlashCommand(lastUserInput)) return {};
   const config = loadCacheGuardConfig(env, deps.configFilePath, deps.configOverrides);
   if (!config.softReminders) return {};
-  const tail = readTranscriptTail(transcriptPath);
+  const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
+  const state = loadSessionState(guardRootDir, convId, now);
+  const tail = readTranscriptTail(transcriptPath, { checkpointScan: state.checkpointScan });
   if (!tail || !tail.isFinalReplyTurn || tail.postCompactPending || !tail.lastPlanner) {
     return {};
   }
   const model = tail.lastPlanner.model || (typeof payload.modelName === "string" ? payload.modelName : "");
-  const budgetTokens = resolveCompactionBudget(model);
+  const budgetTokens = resolveCompactionBudget(model, env, deps.pluginDataDir);
   const effectiveMediaThreshold = Math.min(config.mediaCtxThreshold, Math.round(budgetTokens * 0.4));
-  const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
-  const state = loadSessionState(guardRootDir, convId, now);
   let stateDirty = false;
+  if (tail.checkpointScan === null) {
+    if (state.checkpointScan !== void 0) {
+      delete state.checkpointScan;
+      stateDirty = true;
+    }
+  } else if (tail.checkpointScan && !checkpointScanEquals(state.checkpointScan, tail.checkpointScan)) {
+    state.checkpointScan = tail.checkpointScan;
+    stateDirty = true;
+  }
   let hotLevel = "none";
   let currentMediaCount = 0;
   let triggeredPriorMedia = false;
@@ -1194,13 +1543,23 @@ async function evaluatePreInvocation(payload, deps = {}) {
   if (!config.enabled && !config.softReminders) {
     return {};
   }
-  const tail = readTranscriptTail(transcriptPath);
-  if (!tail || !tail.isNewUserTurn) {
-    return {};
-  }
   const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
   const handoffsDir = deps.handoffsDir || DEFAULT_HANDOFFS_DIR;
   const state = loadSessionState(guardRootDir, convId, now);
+  const tail = readTranscriptTail(transcriptPath, { checkpointScan: state.checkpointScan });
+  if (!tail || !tail.isNewUserTurn) {
+    return {};
+  }
+  let stateDirty = false;
+  if (tail.checkpointScan === null) {
+    if (state.checkpointScan !== void 0) {
+      delete state.checkpointScan;
+      stateDirty = true;
+    }
+  } else if (tail.checkpointScan && !checkpointScanEquals(state.checkpointScan, tail.checkpointScan)) {
+    state.checkpointScan = tail.checkpointScan;
+    stateDirty = true;
+  }
   const hasRefActivity = !tail.postCompactPending && tail.lastPlanner !== null && tail.referenceActivityMs > 0;
   const idleMs = hasRefActivity ? Math.max(0, now - tail.referenceActivityMs) : 0;
   if (config.enabled && hasRefActivity && tail.lastPlanner !== null && idleMs > config.coldIdleMs && tail.currentCtxTokens >= config.coldMinTokens) {
@@ -1243,7 +1602,7 @@ async function evaluatePreInvocation(payload, deps = {}) {
       fetchImpl: deps.fetchImpl
     });
     const model = tail.lastPlanner.model || (typeof payload.modelName === "string" ? payload.modelName : "");
-    const budgetTokens = resolveCompactionBudget(model);
+    const budgetTokens = resolveCompactionBudget(model, env, deps.pluginDataDir);
     const userMessage = buildColdBlockMessage({
       idleMs,
       ctxTokens: tail.currentCtxTokens,
@@ -1259,6 +1618,9 @@ async function evaluatePreInvocation(payload, deps = {}) {
   }
   if (config.softReminders && tail.currentUserMediaCount > 0 && state.mediaEpoch !== tail.epochId) {
     state.mediaEpoch = tail.epochId;
+    stateDirty = true;
+  }
+  if (stateDirty) {
     saveSessionState(guardRootDir, convId, state, now, config.stateTtlMs, config.gcIntervalMs, handoffsDir);
   }
   return {};
@@ -1271,7 +1633,7 @@ async function evaluateHookEvent(payload, deps = {}) {
 }
 function readStdinSync() {
   try {
-    return readFileSync4(0, "utf-8");
+    return readFileSync5(0, "utf-8");
   } catch {
     return "";
   }

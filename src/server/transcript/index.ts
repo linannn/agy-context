@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import type {
   CategoryBreakdownMap,
   CheckpointRecord,
@@ -12,16 +11,23 @@ import {
   distributeInteger,
   estimateTextTokens,
   inferContextWindow,
+  type IncrementalTranscriptState,
   type OffsetEntry,
   oneLine,
-  parseTranscriptBuffer,
   type RawStepRecord,
   readStepDetail,
-  recordCompactionObservation,
-  resolveCompactionThreshold,
+  readTranscriptIncremental,
   resolveTranscriptPath,
   shortModelName,
 } from './io.ts';
+import {
+  compactionThresholdsPath,
+  flushCompactionThresholdsForTests,
+  recordCompactionObservation,
+  resetCompactionThresholdsForTests,
+  resolveCompactionThreshold,
+} from '../compactionThresholds.ts';
+import { peekCachedConvMeta } from '../conversationService.ts';
 import {
   collectWorkspaceDirs,
   getLocalConfigRef,
@@ -52,14 +58,26 @@ export {
   listRecentConversations,
   oneLine,
   parseTranscriptBuffer,
+  parseTranscriptChunk,
   peekConversationPromptSnippet,
   peekConversationSubagentInfo,
   readStepDetail,
+  readTranscriptIncremental,
   resolveTranscriptPath,
   shortModelName,
   SUBAGENT_DISPATCH_MSG_RE,
+  type IncrementalReadResult,
+  type IncrementalTranscriptState,
   type ResolvedTranscriptPath,
 } from './io.ts';
+
+export {
+  compactionThresholdsPath,
+  flushCompactionThresholdsForTests,
+  recordCompactionObservation,
+  resetCompactionThresholdsForTests,
+  resolveCompactionThreshold,
+};
 
 export {
   getLocalConfigRef,
@@ -71,6 +89,38 @@ export {
 } from '../workspaceConfig.ts';
 
 const CACHE_MAX_ENTRIES = 64;
+const INCREMENTAL_MAX_ENTRIES = 8;
+const INCREMENTAL_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+const MANUAL_COMPACT_RE = /^\/compact(?:\s|$)/i;
+
+function isManualCompactCheckpoint(steps: readonly InternalStep[], cpIdx: number): boolean {
+  for (let j = cpIdx - 1; j >= 0; j--) {
+    const st = steps[j];
+    if (st.type === 'EPHEMERAL_MESSAGE' || st.type === 'SYSTEM_MESSAGE' || st.type === 'ERROR_MESSAGE') {
+      continue;
+    }
+    if (st.type === 'CHECKPOINT' && st.cat !== 'checkpoint') {
+      // Skip failed/canceled checkpoint retry attempts right after the same manual /compact command
+      continue;
+    }
+    if (st.type === 'USER_INPUT') {
+      return MANUAL_COMPACT_RE.test(st.preview.trim());
+    }
+    return false;
+  }
+  return false;
+}
+
+function isSubagentTranscriptSteps(steps: readonly InternalStep[]): boolean {
+  let hasSubagentDispatch = false;
+  for (const st of steps) {
+    if (st.type === 'USER_INPUT') return false;
+    if (st.isSubagentDispatch) {
+      hasSubagentDispatch = true;
+    }
+  }
+  return hasSubagentDispatch;
+}
 
 interface CacheEntry {
   key: string;
@@ -81,6 +131,7 @@ interface CacheEntry {
   matchedToolByStep: Map<number, CachedMatchedTool>;
   localConfigBuiltAt: number;
   snapshot: SessionSnapshot;
+  incremental?: IncrementalTranscriptState;
 }
 
 const parseCache = new Map<string, CacheEntry>();
@@ -105,6 +156,8 @@ export function buildContextSnapshot(
     project?: string;
     includeLocalConfig?: boolean;
     forceLocalConfig?: boolean;
+    isSubagent?: boolean;
+    persistCompaction?: boolean;
     matchedToolOut?: Map<number, CachedMatchedTool>;
   } = {},
 ): SessionSnapshot {
@@ -117,6 +170,8 @@ export function buildContextSnapshot(
     project,
     includeLocalConfig = true,
     forceLocalConfig = false,
+    isSubagent = false,
+    persistCompaction = false,
     matchedToolOut,
   } = meta;
 
@@ -559,19 +614,28 @@ export function buildContextSnapshot(
   const primaryWorkspaceRoot = workspaceRoots[0];
   if (project && primaryWorkspaceRoot) registerProjectName(project, primaryWorkspaceRoot, true);
 
-  for (const cp of checkpoints) {
-    if (cp.beforeTokens <= 0) continue;
-    let cpModel = '';
-    for (let i = requests.length - 1; i >= 0; i--) {
-      if (requests[i].seq < cp.stepIndex && requests[i].model) {
-        cpModel = requests[i].model;
-        break;
+  const isSubagentSession = isSubagent || isSubagentTranscriptSteps(steps);
+  if (!isSubagentSession) {
+    for (let idx = 0; idx < checkpoints.length; idx++) {
+      const cp = checkpoints[idx];
+      const cpStepIdx = cpIndices[idx];
+      if (cp.beforeTokens <= 0) continue;
+      if (cpStepIdx !== undefined && isManualCompactCheckpoint(steps, cpStepIdx)) continue;
+      let cpModel = '';
+      for (let i = requests.length - 1; i >= 0; i--) {
+        if (requests[i].seq < cp.stepIndex && requests[i].model) {
+          cpModel = requests[i].model;
+          break;
+        }
       }
+      if (!cpModel && cp.model) cpModel = cp.model;
+      if (!cpModel && models.length <= 1) cpModel = latestModel;
+      if (!cpModel) continue;
+      const cpWin = inferContextWindow(cpModel).contextWindow;
+      recordCompactionObservation(cpModel, conversationId, cp.stepIndex, cp.beforeTokens, cpWin, {
+        persist: persistCompaction,
+      });
     }
-    if (!cpModel && models.length <= 1) cpModel = latestModel;
-    if (!cpModel) continue;
-    const cpWin = inferContextWindow(cpModel).contextWindow;
-    recordCompactionObservation(cpModel, `${conversationId}#${cp.stepIndex}`, cp.beforeTokens, cpWin);
   }
   const compactionInfo = resolveCompactionThreshold(latestModel, contextWindow, maxOutputTokens);
 
@@ -657,6 +721,25 @@ function setParseCache(path: string, entry: CacheEntry): void {
   }
 }
 
+function pruneIncrementalStates(keepPath?: string): void {
+  let count = 0;
+  let totalBytes = 0;
+  for (const entry of parseCache.values()) {
+    if (entry.incremental) {
+      count++;
+      totalBytes += entry.incremental.committedOffset;
+    }
+  }
+  if (count <= INCREMENTAL_MAX_ENTRIES && totalBytes <= INCREMENTAL_MAX_TOTAL_BYTES) return;
+  for (const [p, entry] of parseCache.entries()) {
+    if (count <= INCREMENTAL_MAX_ENTRIES && totalBytes <= INCREMENTAL_MAX_TOTAL_BYTES) break;
+    if (!entry.incremental || p === keepPath) continue;
+    totalBytes -= entry.incremental.committedOffset;
+    count--;
+    entry.incremental = undefined;
+  }
+}
+
 export function analyzeConversation(
   appData: string,
   convId: string,
@@ -664,6 +747,8 @@ export function analyzeConversation(
     includeLocalConfig?: boolean;
     forceLocalConfig?: boolean;
     cacheOnMiss?: boolean;
+    retainIncremental?: boolean;
+    isSubagent?: boolean;
     title?: string;
     running?: boolean;
     project?: string;
@@ -731,16 +816,17 @@ export function analyzeConversation(
     return snap;
   }
 
-  let buf: Buffer;
-  try {
-    buf = readFileSync(path);
-  } catch {
-    return null;
-  }
+  const readRes = readTranscriptIncremental(path, hit?.incremental);
+  if (!readRes) return null;
 
-  const { rawSteps, offsets } = parseTranscriptBuffer(buf);
-  const etag = `${convId}|${sourceFile}|${stat.mtime}:${stat.size}:${stat.ino}`;
+  const { rawSteps, offsets, stat: actualStat } = readRes;
+  const actualKey = `${path}:${actualStat.mtime}:${actualStat.size}:${actualStat.ino}`;
+  const etag = `${convId}|${sourceFile}|${actualStat.mtime}:${actualStat.size}:${actualStat.ino}`;
   const includeCfg = options.includeLocalConfig !== false;
+  const cachedMeta = peekCachedConvMeta(convId);
+  const isSubagent =
+    options.isSubagent === true ||
+    Boolean(cachedMeta?.parentConversationId && cachedMeta.parentConversationId !== convId);
   const matchedToolByStep = new Map<number, CachedMatchedTool>();
   const snapshot = buildContextSnapshot(rawSteps, {
     conversationId: convId,
@@ -751,15 +837,20 @@ export function analyzeConversation(
     project: options.project,
     includeLocalConfig: includeCfg,
     forceLocalConfig: options.forceLocalConfig === true,
+    isSubagent,
+    persistCompaction: true,
     matchedToolOut: matchedToolByStep,
   });
 
   if (options.cacheOnMiss !== false) {
     const offsetMap = new Map<number, OffsetEntry>();
     for (const off of offsets) offsetMap.set(off.stepIndex, off);
+    const keepIncremental =
+      (options.retainIncremental !== false || Boolean(hit?.incremental)) &&
+      readRes.state.committedOffset <= INCREMENTAL_MAX_TOTAL_BYTES;
 
     setParseCache(path, {
-      key,
+      key: actualKey,
       path,
       sourceFile,
       offsets,
@@ -767,7 +858,9 @@ export function analyzeConversation(
       matchedToolByStep,
       localConfigBuiltAt: includeCfg ? Date.now() : 0,
       snapshot,
+      ...(keepIncremental ? { incremental: readRes.state } : {}),
     });
+    if (keepIncremental) pruneIncrementalStates(path);
   }
 
   return snapshot;

@@ -196,6 +196,7 @@ export function summarizeSessionSubagentUsageFromLedger(
         const snap = analyzeConversation(located.appData, cur.id, {
           includeLocalConfig: false,
           cacheOnMiss: false,
+          isSubagent: true,
         });
         if (snap) {
           curUsage = {

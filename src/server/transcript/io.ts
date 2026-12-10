@@ -1,7 +1,7 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { StepDetailResponse } from '../../shared/types.ts';
-import { defaultCompactionThreshold, distributeInteger } from '../../shared/categories.ts';
+import { distributeInteger } from '../../shared/categories.ts';
 import { ID_RE } from '../conversationService.ts';
 
 import {
@@ -52,59 +52,6 @@ export interface ResolvedTranscriptPath {
   path: string;
   sourceFile: string;
   stat: { size: number; mtime: number; ino: number };
-}
-
-const observedCompactionByModel = new Map<string, Map<string, number>>();
-
-export function recordCompactionObservation(
-  model: string,
-  sampleKey: string,
-  beforeTokens: number,
-  contextWindow: number,
-): void {
-  const m = String(model || '').trim().toLowerCase();
-  if (!m || !Number.isFinite(beforeTokens) || beforeTokens <= 0) return;
-  // Filter out manual early /compact triggers (<40% of model window) so only auto-compaction thresholds calibrate
-  const minAuto = Math.floor(contextWindow * 0.4);
-  if (beforeTokens < minAuto || beforeTokens > contextWindow) return;
-  let bucket = observedCompactionByModel.get(m);
-  if (!bucket) {
-    bucket = new Map();
-    observedCompactionByModel.set(m, bucket);
-    if (observedCompactionByModel.size > 64) {
-      const oldestModel = observedCompactionByModel.keys().next().value;
-      if (oldestModel !== undefined) observedCompactionByModel.delete(oldestModel);
-    }
-  }
-  bucket.set(sampleKey, beforeTokens);
-  if (bucket.size > 40) {
-    const oldest = bucket.keys().next().value;
-    if (oldest !== undefined) bucket.delete(oldest);
-  }
-}
-
-export function resolveCompactionThreshold(
-  model: string,
-  contextWindow: number,
-  maxOutputTokens: number,
-): { threshold: number; source: 'observed' | 'estimated'; samples: number } {
-  const m = String(model || '').trim().toLowerCase();
-  const bucket = m ? observedCompactionByModel.get(m) : undefined;
-  if (bucket && bucket.size > 0) {
-    const vals = [...bucket.values()].sort((a, b) => a - b);
-    const mid = Math.floor(vals.length / 2);
-    const median = vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
-    return {
-      threshold: Math.max(10_000, Math.round(median / 1000) * 1000),
-      source: 'observed',
-      samples: vals.length,
-    };
-  }
-  return {
-    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
-    source: 'estimated',
-    samples: 0,
-  };
 }
 
 export function statOf(path: string): { size: number; mtime: number; ino: number } {
@@ -290,17 +237,70 @@ export function extractUserPreview(content: unknown): string {
   return oneLine(text, 240);
 }
 
-export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[]; offsets: OffsetEntry[] } {
-  const rawSteps: RawStepRecord[] = [];
-  const offsets: OffsetEntry[] = [];
-  let pos = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
-  let lineIndex = 0;
-  let maxSeenStepIndex = -1;
+export interface ParseTranscriptChunkOptions {
+  baseOffset?: number;
+  startLineIndex?: number;
+  initialMaxStepIndex?: number;
+}
+
+export interface ParseTranscriptChunkResult {
+  committedSteps: RawStepRecord[];
+  committedOffsets: OffsetEntry[];
+  committedOffset: number;
+  committedLineIndex: number;
+  committedMaxStepIndex: number;
+  trailingStep: RawStepRecord | null;
+  trailingOffset: OffsetEntry | null;
+}
+
+export interface IncrementalTranscriptState {
+  ino: number;
+  committedOffset: number;
+  committedLineIndex: number;
+  committedMaxStepIndex: number;
+  headSig: Buffer;
+  tailSig: Buffer;
+  committedSteps: RawStepRecord[];
+  committedOffsets: OffsetEntry[];
+}
+
+export interface IncrementalReadResult {
+  rawSteps: RawStepRecord[];
+  offsets: OffsetEntry[];
+  state: IncrementalTranscriptState;
+  stat: { size: number; mtime: number; ino: number };
+  mode: 'incremental' | 'full';
+  bytesRead: number;
+}
+
+const INCREMENTAL_SIG_BYTES = 256;
+
+export function parseTranscriptChunk(
+  buf: Buffer,
+  options: ParseTranscriptChunkOptions = {},
+): ParseTranscriptChunkResult {
+  const baseOffset = options.baseOffset ?? 0;
+  let lineIndex = options.startLineIndex ?? 0;
+  let maxSeenStepIndex = options.initialMaxStepIndex ?? -1;
+
+  const committedSteps: RawStepRecord[] = [];
+  const committedOffsets: OffsetEntry[] = [];
+  let committedOffset = baseOffset;
+  let committedLineIndex = lineIndex;
+  let committedMaxStepIndex = maxSeenStepIndex;
+  let trailingStep: RawStepRecord | null = null;
+  let trailingOffset: OffsetEntry | null = null;
+
+  let pos =
+    baseOffset === 0 && buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf
+      ? 3
+      : 0;
 
   while (pos < buf.length) {
-    let nl = buf.indexOf(0x0a, pos);
-    if (nl === -1) nl = buf.length;
-    let end = nl;
+    const nl = buf.indexOf(0x0a, pos);
+    const hasNewline = nl !== -1;
+    const lineEndPos = hasNewline ? nl : buf.length;
+    let end = lineEndPos;
     if (end > pos && buf[end - 1] === 0x0d) end--;
 
     if (end > pos) {
@@ -315,19 +315,210 @@ export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[];
                 ? Math.floor(rec.step_index)
                 : Math.max(lineIndex, maxSeenStepIndex + 1);
             if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
-            const offsetEntry: OffsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
-            rawSteps.push({ obj: rec, offsetEntry });
-            offsets.push(offsetEntry);
+            const offsetEntry: OffsetEntry = {
+              stepIndex,
+              lineIndex,
+              start: baseOffset + pos,
+              length: end - pos,
+            };
+            const stepRec: RawStepRecord = { obj: rec, offsetEntry };
+            if (hasNewline) {
+              committedSteps.push(stepRec);
+              committedOffsets.push(offsetEntry);
+            } else {
+              trailingStep = stepRec;
+              trailingOffset = offsetEntry;
+            }
           }
         } catch {
           // Safely ignore torn/corrupt JSONL line.
         }
       }
     }
-    lineIndex++;
-    pos = nl + 1;
+
+    if (hasNewline) {
+      lineIndex++;
+      committedLineIndex = lineIndex;
+      committedMaxStepIndex = maxSeenStepIndex;
+      committedOffset = baseOffset + nl + 1;
+      pos = nl + 1;
+    } else {
+      break;
+    }
   }
+
+  return {
+    committedSteps,
+    committedOffsets,
+    committedOffset,
+    committedLineIndex,
+    committedMaxStepIndex,
+    trailingStep,
+    trailingOffset,
+  };
+}
+
+export function parseTranscriptBuffer(buf: Buffer): { rawSteps: RawStepRecord[]; offsets: OffsetEntry[] } {
+  const res = parseTranscriptChunk(buf);
+  const rawSteps = res.trailingStep ? [...res.committedSteps, res.trailingStep] : res.committedSteps;
+  const offsets = res.trailingOffset ? [...res.committedOffsets, res.trailingOffset] : res.committedOffsets;
   return { rawSteps, offsets };
+}
+
+function readBytesAt(fd: number, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  return total === length ? buf : buf.subarray(0, total);
+}
+
+/**
+ * Incrementally read appended bytes from `transcriptPath` when `prev` matches inode,
+ * monotonic size >= committedOffset, and fixed head/tail byte signatures.
+ * Seamlessly falls back to a full read on truncation, rewrite, inode swap, or mismatch.
+ */
+export function readTranscriptIncremental(
+  transcriptPath: string,
+  prev?: IncrementalTranscriptState | null,
+): IncrementalReadResult | null {
+  if (!transcriptPath) return null;
+  let fd: number | undefined;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) return null;
+    const fileSize = fst.size;
+
+    if (
+      prev &&
+      prev.committedOffset > 0 &&
+      prev.ino === fst.ino &&
+      fileSize >= prev.committedOffset &&
+      prev.headSig.length > 0 &&
+      prev.tailSig.length > 0
+    ) {
+      const curHead = readBytesAt(fd, 0, prev.headSig.length);
+      const headOk = curHead.length === prev.headSig.length && Buffer.compare(curHead, prev.headSig) === 0;
+      const tailStart = prev.committedOffset - prev.tailSig.length;
+      const curTail = headOk ? readBytesAt(fd, tailStart, prev.tailSig.length) : Buffer.alloc(0);
+      const tailOk = headOk && curTail.length === prev.tailSig.length && Buffer.compare(curTail, prev.tailSig) === 0;
+
+      if (tailOk) {
+        const deltaLen = fileSize - prev.committedOffset;
+        if (deltaLen === 0) {
+          return {
+            rawSteps: prev.committedSteps,
+            offsets: prev.committedOffsets,
+            state: prev,
+            stat: { size: fileSize, mtime: fst.mtimeMs, ino: fst.ino },
+            mode: 'incremental',
+            bytesRead: 0,
+          };
+        }
+
+        const deltaBuf = readBytesAt(fd, prev.committedOffset, deltaLen);
+        if (deltaBuf.length === deltaLen) {
+          const chunk = parseTranscriptChunk(deltaBuf, {
+            baseOffset: prev.committedOffset,
+            startLineIndex: prev.committedLineIndex,
+            initialMaxStepIndex: prev.committedMaxStepIndex,
+          });
+          const committedSteps =
+            chunk.committedSteps.length > 0
+              ? prev.committedSteps.concat(chunk.committedSteps)
+              : prev.committedSteps;
+          const committedOffsets =
+            chunk.committedOffsets.length > 0
+              ? prev.committedOffsets.concat(chunk.committedOffsets)
+              : prev.committedOffsets;
+
+          const deltaCommitted = chunk.committedOffset - prev.committedOffset;
+          let nextHeadSig = prev.headSig;
+          if (prev.headSig.length < INCREMENTAL_SIG_BYTES && deltaCommitted > 0) {
+            const need = Math.min(INCREMENTAL_SIG_BYTES - prev.headSig.length, deltaCommitted);
+            nextHeadSig = Buffer.concat([prev.headSig, deltaBuf.subarray(0, need)]);
+          }
+          let nextTailSig = prev.tailSig;
+          if (deltaCommitted > 0) {
+            if (deltaCommitted >= INCREMENTAL_SIG_BYTES) {
+              nextTailSig = Buffer.from(deltaBuf.subarray(deltaCommitted - INCREMENTAL_SIG_BYTES, deltaCommitted));
+            } else {
+              const combined = Buffer.concat([prev.tailSig, deltaBuf.subarray(0, deltaCommitted)]);
+              nextTailSig =
+                combined.length > INCREMENTAL_SIG_BYTES
+                  ? Buffer.from(combined.subarray(combined.length - INCREMENTAL_SIG_BYTES))
+                  : combined;
+            }
+          }
+
+          const state: IncrementalTranscriptState = {
+            ino: fst.ino,
+            committedOffset: chunk.committedOffset,
+            committedLineIndex: chunk.committedLineIndex,
+            committedMaxStepIndex: chunk.committedMaxStepIndex,
+            headSig: nextHeadSig,
+            tailSig: nextTailSig,
+            committedSteps,
+            committedOffsets,
+          };
+          const rawSteps = chunk.trailingStep ? [...committedSteps, chunk.trailingStep] : committedSteps;
+          const offsets = chunk.trailingOffset ? [...committedOffsets, chunk.trailingOffset] : committedOffsets;
+          return {
+            rawSteps,
+            offsets,
+            state,
+            stat: { size: prev.committedOffset + deltaBuf.length, mtime: fst.mtimeMs, ino: fst.ino },
+            mode: 'incremental',
+            bytesRead: deltaBuf.length,
+          };
+        }
+      }
+    }
+
+    // Fallback: full file read through the already-open descriptor
+    const fullBuf = readBytesAt(fd, 0, fileSize);
+    const chunk = parseTranscriptChunk(fullBuf);
+    const sigLen = Math.min(INCREMENTAL_SIG_BYTES, chunk.committedOffset);
+    const headSig = sigLen > 0 ? Buffer.from(fullBuf.subarray(0, sigLen)) : Buffer.alloc(0);
+    const tailSig =
+      sigLen > 0 ? Buffer.from(fullBuf.subarray(chunk.committedOffset - sigLen, chunk.committedOffset)) : Buffer.alloc(0);
+
+    const state: IncrementalTranscriptState = {
+      ino: fst.ino,
+      committedOffset: chunk.committedOffset,
+      committedLineIndex: chunk.committedLineIndex,
+      committedMaxStepIndex: chunk.committedMaxStepIndex,
+      headSig,
+      tailSig,
+      committedSteps: chunk.committedSteps,
+      committedOffsets: chunk.committedOffsets,
+    };
+    const rawSteps = chunk.trailingStep ? [...chunk.committedSteps, chunk.trailingStep] : chunk.committedSteps;
+    const offsets = chunk.trailingOffset ? [...chunk.committedOffsets, chunk.trailingOffset] : chunk.committedOffsets;
+    return {
+      rawSteps,
+      offsets,
+      state,
+      stat: { size: fullBuf.length, mtime: fst.mtimeMs, ino: fst.ino },
+      mode: 'full',
+      bytesRead: fullBuf.length,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 function truncateString(str: unknown, maxBytes: number): { value: unknown; truncated: boolean } {

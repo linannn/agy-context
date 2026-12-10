@@ -1,17 +1,24 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   analyzeConversation,
   buildContextSnapshot,
+  compactionThresholdsPath,
   distributeInteger,
   estimateTextTokens,
+  flushCompactionThresholdsForTests,
   invalidateConversationDirCache,
+  loadStepDetail,
   parseTranscriptBuffer,
   readStepDetail,
+  readTranscriptIncremental,
+  resetCompactionThresholdsForTests,
+  resolveCompactionThreshold,
 } from '../src/server/transcript/index.ts';
+import { inferContextWindow, normalizeCompactionModelKey } from '../src/shared/modelUtils.ts';
 import { extractUserPreview, normalizeArgs } from '../src/server/transcript/io.ts';
 import { extractCommandRecords } from '../src/server/commandParser.ts';
 import { extractFileOps } from '../src/server/fileOpsParser.ts';
@@ -207,116 +214,128 @@ test('parseTranscriptBuffer skips torn final line and readStepDetail truncates o
   }
 });
 
-test('compactionThreshold calibrates from real auto-compaction checkpoints and ignores manual early compactions', () => {
-  assert.equal(defaultCompactionThreshold(1_000_000, 65_536), 500_000);
-  assert.equal(defaultCompactionThreshold(200_000, 32_768), 143_232);
-
-  // Manual early /compact at 120k on a 1M model must NOT lower the estimated 500k threshold
-  const manualSteps = [
-    { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'start' },
-    {
-      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
-      model: 'gemini-test-cal-a', input_tokens: 120_000, cache_read_tokens: 0, output_tokens: 200, content: 'ok',
-    },
-    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 2_000, cache_read_tokens: 118_000, output_tokens: 4_000, content: 'summary' },
-    {
-      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
-      model: 'gemini-test-cal-a', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 100, content: 'after',
-    },
-  ];
-  const sManual = buildContextSnapshot(manualSteps, { conversationId: 'conv-manual-cp', includeLocalConfig: false });
-  assert.equal(sManual.summary.compactionThreshold, 500_000);
-  assert.equal(sManual.summary.compactionThresholdSource, 'estimated');
-
-  // Auto-compaction at 515k on a 1M model calibrates to observed ~515k, dedupes re-parses, and computes multi-sample median
-  const makeCpSteps = (model: string, beforeTokens: number) => [
-    { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'long session' },
-    {
-      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
-      model, input_tokens: beforeTokens, cache_read_tokens: 0, output_tokens: 200, content: 'big',
-    },
-    { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 2_000, cache_read_tokens: Math.max(0, beforeTokens - 2_000), output_tokens: 6_000, content: 'summary' },
-    {
-      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
-      model, input_tokens: 32_000, cache_read_tokens: 0, output_tokens: 100, content: 'resumed',
-    },
-  ];
-
-  const sAuto1 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 515_200), {
-    conversationId: 'conv-auto-cp-1',
-    includeLocalConfig: false,
-  });
-  assert.equal(sAuto1.summary.compactionThreshold, 515_000);
-  assert.equal(sAuto1.summary.compactionThresholdSource, 'observed');
-  assert.equal(sAuto1.summary.compactionThresholdSamples, 1);
-
-  // Re-analyzing the exact same conversation+step must dedupe sampleKey
-  const sAuto1Dup = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 515_200), {
-    conversationId: 'conv-auto-cp-1',
-    includeLocalConfig: false,
-  });
-  assert.equal(sAuto1Dup.summary.compactionThresholdSamples, 1);
-
-  // Out-of-range (> contextWindow) checkpoint must be ignored
-  const sOver = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 1_200_000), {
-    conversationId: 'conv-auto-cp-over',
-    includeLocalConfig: false,
-  });
-  assert.equal(sOver.summary.compactionThresholdSamples, 1);
-
-  // Second sample -> even median: (515_200 + 521_200) / 2 = 518_200 -> rounds to 518_000
-  const sAuto2 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 521_200), {
-    conversationId: 'conv-auto-cp-2',
-    includeLocalConfig: false,
-  });
-  assert.equal(sAuto2.summary.compactionThreshold, 518_000);
-  assert.equal(sAuto2.summary.compactionThresholdSamples, 2);
-
-  // Third sample -> odd median of [511_000, 515_200, 521_200] = 515_200 -> 515_000
-  const sAuto3 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 511_000), {
-    conversationId: 'conv-auto-cp-3',
-    includeLocalConfig: false,
-  });
-  assert.equal(sAuto3.summary.compactionThreshold, 515_000);
-  assert.equal(sAuto3.summary.compactionThresholdSamples, 3);
-
-  // Cross-model isolation + parseCache hit refresh when another conversation later observes a checkpoint
-  const root = mkdtempSync(join(tmpdir(), 'ctx-cal-cache-'));
+test('compactionThreshold calibrates from real auto-compaction checkpoints and ignores manual early compactions', async () => {
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const isoDir = mkdtempSync(join(tmpdir(), 'ctx-cal-iso-'));
+  process.env.PLUGIN_DATA = isoDir;
+  resetCompactionThresholdsForTests();
   try {
-    const cIdle = '88888888-8888-8888-8888-888888888888';
-    const cComp = '99999999-9999-9999-9999-999999999999';
-    mkdirSync(join(root, 'brain', cIdle, '.system_generated', 'logs'), { recursive: true });
-    mkdirSync(join(root, 'brain', cComp, '.system_generated', 'logs'), { recursive: true });
-    writeFileSync(
-      join(root, 'brain', cIdle, '.system_generated', 'logs', 'transcript_full.jsonl'),
-      [
-        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'hi' }),
-        JSON.stringify({
-          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
-          model: 'gemini-test-cal-c', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok',
-        }),
-      ].join('\n'),
-    );
-    writeFileSync(
-      join(root, 'brain', cComp, '.system_generated', 'logs', 'transcript_full.jsonl'),
-      makeCpSteps('gemini-test-cal-c', 514_000).map((x) => JSON.stringify(x)).join('\n'),
-    );
+    assert.equal(defaultCompactionThreshold(1_000_000, 65_536), 500_000);
+    assert.equal(defaultCompactionThreshold(200_000, 32_768), 143_232);
 
-    const beforeHit = analyzeConversation(root, cIdle, { includeLocalConfig: false });
-    assert.equal(beforeHit?.summary.compactionThreshold, 500_000);
-    assert.equal(beforeHit?.summary.compactionThresholdSource, 'estimated');
+    // Manual early /compact at 120k on a 1M model must NOT lower the estimated 500k threshold
+    const manualSteps = [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'start' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-test-cal-a', input_tokens: 120_000, cache_read_tokens: 0, output_tokens: 200, content: 'ok',
+      },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 2_000, cache_read_tokens: 118_000, output_tokens: 4_000, content: 'summary' },
+      {
+        step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-test-cal-a', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 100, content: 'after',
+      },
+    ];
+    const sManual = buildContextSnapshot(manualSteps, { conversationId: 'conv-manual-cp', includeLocalConfig: false });
+    assert.equal(sManual.summary.compactionThreshold, 500_000);
+    assert.equal(sManual.summary.compactionThresholdSource, 'estimated');
 
-    // Parsing sibling conversation observes 514k for gemini-test-cal-c
-    const sibling = analyzeConversation(root, cComp, { includeLocalConfig: false });
-    assert.equal(sibling?.summary.compactionThreshold, 514_000);
+    // Auto-compaction at 515k on a 1M model calibrates to observed ~515k, dedupes re-parses, and computes multi-sample median
+    const makeCpSteps = (model: string, beforeTokens: number) => [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'long session' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model, input_tokens: beforeTokens, cache_read_tokens: 0, output_tokens: 200, content: 'big',
+      },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 2_000, cache_read_tokens: Math.max(0, beforeTokens - 2_000), output_tokens: 6_000, content: 'summary' },
+      {
+        step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model, input_tokens: 32_000, cache_read_tokens: 0, output_tokens: 100, content: 'resumed',
+      },
+    ];
 
-    // parseCache hit on cIdle must automatically pick up the newly observed 514k threshold
-    const afterHit = analyzeConversation(root, cIdle, { includeLocalConfig: false });
-    assert.equal(afterHit?.summary.compactionThreshold, 514_000);
-    assert.equal(afterHit?.summary.compactionThresholdSource, 'observed');
-    assert.equal(afterHit?.summary.compactionThresholdSamples, 1);
+    const sAuto1 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 515_200), {
+      conversationId: 'conv-auto-cp-1',
+      includeLocalConfig: false,
+    });
+    assert.equal(sAuto1.summary.compactionThreshold, 515_000);
+    assert.equal(sAuto1.summary.compactionThresholdSource, 'observed');
+    assert.equal(sAuto1.summary.compactionThresholdSamples, 1);
+
+    // Re-analyzing the exact same conversation+step must dedupe sampleKey
+    const sAuto1Dup = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 515_200), {
+      conversationId: 'conv-auto-cp-1',
+      includeLocalConfig: false,
+    });
+    assert.equal(sAuto1Dup.summary.compactionThresholdSamples, 1);
+
+    // Out-of-range (> contextWindow) checkpoint must be ignored
+    const sOver = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 1_200_000), {
+      conversationId: 'conv-auto-cp-over',
+      includeLocalConfig: false,
+    });
+    assert.equal(sOver.summary.compactionThresholdSamples, 1);
+
+    // Second sample -> even median: (515_200 + 521_200) / 2 = 518_200 -> rounds to 518_000
+    const sAuto2 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 521_200), {
+      conversationId: 'conv-auto-cp-2',
+      includeLocalConfig: false,
+    });
+    assert.equal(sAuto2.summary.compactionThreshold, 518_000);
+    assert.equal(sAuto2.summary.compactionThresholdSamples, 2);
+
+    // Third sample -> odd median of [511_000, 515_200, 521_200] = 515_200 -> 515_000
+    const sAuto3 = buildContextSnapshot(makeCpSteps('gemini-test-cal-b', 511_000), {
+      conversationId: 'conv-auto-cp-3',
+      includeLocalConfig: false,
+    });
+    assert.equal(sAuto3.summary.compactionThreshold, 515_000);
+    assert.equal(sAuto3.summary.compactionThresholdSamples, 3);
+
+    // Cross-model isolation + parseCache hit refresh when another conversation later observes a checkpoint
+    const root = mkdtempSync(join(tmpdir(), 'ctx-cal-cache-'));
+    try {
+      const cIdle = '88888888-8888-8888-8888-888888888888';
+      const cComp = '99999999-9999-9999-9999-999999999999';
+      mkdirSync(join(root, 'brain', cIdle, '.system_generated', 'logs'), { recursive: true });
+      mkdirSync(join(root, 'brain', cComp, '.system_generated', 'logs'), { recursive: true });
+      writeFileSync(
+        join(root, 'brain', cIdle, '.system_generated', 'logs', 'transcript_full.jsonl'),
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'hi' }),
+          JSON.stringify({
+            step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+            model: 'gemini-test-cal-c', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok',
+          }),
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(root, 'brain', cComp, '.system_generated', 'logs', 'transcript_full.jsonl'),
+        makeCpSteps('gemini-test-cal-c', 514_000).map((x) => JSON.stringify(x)).join('\n'),
+      );
+
+      const beforeHit = analyzeConversation(root, cIdle, { includeLocalConfig: false });
+      assert.equal(beforeHit?.summary.compactionThreshold, 500_000);
+      assert.equal(beforeHit?.summary.compactionThresholdSource, 'estimated');
+
+      // Parsing sibling conversation observes 514k for gemini-test-cal-c
+      const sibling = analyzeConversation(root, cComp, { includeLocalConfig: false });
+      assert.equal(sibling?.summary.compactionThreshold, 514_000);
+
+      // parseCache hit on cIdle must automatically pick up the newly observed 514k threshold
+      const afterHit = analyzeConversation(root, cIdle, { includeLocalConfig: false });
+      assert.equal(afterHit?.summary.compactionThreshold, 514_000);
+      assert.equal(afterHit?.summary.compactionThresholdSource, 'observed');
+      assert.equal(afterHit?.summary.compactionThresholdSamples, 1);
+      await flushCompactionThresholdsForTests();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    resetCompactionThresholdsForTests();
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    rmSync(isoDir, { recursive: true, force: true });
   }
 });
 
@@ -1117,6 +1136,319 @@ test('CR round-6 (#1 & #8): untimed >=120s and same-second requests are excluded
     resetInsightsStateForTests();
     if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2.1: compaction threshold merges effort tiers, preserves window tags, filters manual/failed/subagent, uses two-level median, and persists atomically', async () => {
+  // 1. Model key normalization: strip effort suffixes, preserve window capability tags and non-effort variants
+  assert.equal(normalizeCompactionModelKey('gemini-3.1-pro-xhigh'), 'gemini-3.1-pro');
+  assert.equal(normalizeCompactionModelKey('gemini-3.1-pro-high'), 'gemini-3.1-pro');
+  assert.equal(normalizeCompactionModelKey('gemini-3.1-pro-medium'), 'gemini-3.1-pro');
+  assert.equal(normalizeCompactionModelKey('gemini-3.1-pro-low'), 'gemini-3.1-pro');
+  assert.equal(normalizeCompactionModelKey('gemini-3.1-pro-minimal'), 'gemini-3.1-pro');
+  assert.equal(normalizeCompactionModelKey('claude-sonnet-4-6-xhigh-1m'), 'claude-sonnet-4-6-1m');
+  assert.equal(normalizeCompactionModelKey('claude-sonnet-4-6-1m-low'), 'claude-sonnet-4-6-1m');
+  assert.equal(normalizeCompactionModelKey('claude-sonnet-4-6-high'), 'claude-sonnet-4-6');
+  assert.equal(normalizeCompactionModelKey('gemini-2.5-flash-lite'), 'gemini-2.5-flash-lite');
+  assert.equal(normalizeCompactionModelKey('gpt-5.4-codex-xhigh'), 'gpt-5.4-codex');
+  assert.equal(inferContextWindow('claude-sonnet-4-6-xhigh-1m').contextWindow, 1_000_000);
+  assert.equal(inferContextWindow('claude-sonnet-4-6-high').contextWindow, 200_000);
+  assert.equal(inferContextWindow('gemini-2.5-pro-low-200k').contextWindow, 200_000);
+
+  const root = mkdtempSync(join(tmpdir(), 'ctx-p21-comp-'));
+  const pluginData = join(root, 'plugin_data');
+  const appData = join(root, 'appdata');
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const prevExecDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.PLUGIN_DATA = pluginData;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'insights_cache');
+  resetCompactionThresholdsForTests();
+  resetInsightsStateForTests();
+
+  try {
+    // 2. Manual /compact at high token count (>=40% window), even with intervening error / failed retry, must be excluded
+    const manualHighSteps = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'work' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-3.1-pro-high', input_tokens: 460_000, cache_read_tokens: 0, output_tokens: 200, content: 'done',
+      },
+      {
+        step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+        content: '<USER_REQUEST>\n/compact \n</USER_REQUEST>\n<ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>',
+      },
+      { step_index: 3, type: 'ERROR_MESSAGE', source: 'SYSTEM_SDK', status: 'DONE', content: 'transient notice' },
+      { step_index: 4, type: 'CHECKPOINT', status: 'FAILED', error: 'timeout', content: '' },
+      { step_index: 5, type: 'CHECKPOINT', status: 'DONE', input_tokens: 460_000, cache_read_tokens: 0, output_tokens: 3_000, content: 'manual summary' },
+    ];
+    const snapManualHigh = buildContextSnapshot(manualHighSteps, {
+      conversationId: 'aaaaaaaa-0000-4000-8000-000000000001',
+      includeLocalConfig: false,
+    });
+    assert.equal(snapManualHigh.summary.compactionThresholdSource, 'estimated', 'manual /compact >=40% must be excluded');
+
+    // 3. Subagent sessions (including >240-char SYSTEM_MESSAGE wrapper before sender=, or explicit isSubagent) must be excluded
+    const subagentSteps = [
+      {
+        step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE',
+        content: `<SYSTEM_MESSAGE>${'preamble '.repeat(30)}\n[Message] sender=bbbbbbbb-0000-4000-8000-000000000000 inspect repo</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-3.1-pro-high', input_tokens: 470_000, cache_read_tokens: 0, output_tokens: 200, content: 'working',
+      },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 470_000, cache_read_tokens: 0, output_tokens: 3_000, content: 'subagent summary' },
+    ];
+    const snapSub = buildContextSnapshot(subagentSteps, {
+      conversationId: 'aaaaaaaa-0000-4000-8000-000000000002',
+      includeLocalConfig: false,
+    });
+    assert.equal(snapSub.summary.compactionThresholdSource, 'estimated', 'subagent auto-compaction must be excluded');
+
+    const explicitSubSnap = buildContextSnapshot(
+      [
+        { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'forked task' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-3.1-pro-high', input_tokens: 470_000, cache_read_tokens: 0, output_tokens: 200, content: 'ok' },
+        { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 470_000, cache_read_tokens: 0, output_tokens: 3_000, content: 'summary' },
+      ],
+      { conversationId: 'aaaaaaaa-0000-4000-8000-000000000003', isSubagent: true, includeLocalConfig: false },
+    );
+    assert.equal(explicitSubSnap.summary.compactionThresholdSource, 'estimated');
+
+    // 4. Failed/canceled CHECKPOINT must be excluded
+    const failedCpSnap = buildContextSnapshot(
+      [
+        { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'task' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-3.1-pro-high', input_tokens: 550_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok' },
+        { step_index: 2, type: 'CHECKPOINT', status: 'CANCELED', input_tokens: 550_000, cache_read_tokens: 0, output_tokens: 0, content: '' },
+      ],
+      { conversationId: 'aaaaaaaa-0000-4000-8000-000000000004', includeLocalConfig: false },
+    );
+    assert.equal(failedCpSnap.summary.compactionThresholdSource, 'estimated');
+
+    // 5. Two-level median + effort merging + disk persistence + Insights scan supplementation
+    // Conv A compacts 5 times around 450k (different effort tiers of gemini-3.1-pro)
+    // Conv B compacts once at 520k (gemini-3.1-pro-low)
+    // Conv C compacts once at 530k (gemini-3.1-pro-xhigh)
+    // Per-conversation medians: [450k, 520k, 530k] -> global median = 520k (NOT flat median 450k!)
+    const writeConv = (convId: string, lines: Record<string, unknown>[]) => {
+      const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'transcript_full.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    };
+
+    const convA = 'aaaaaaaa-1111-4000-8000-000000000001';
+    const convALines: Record<string, unknown>[] = [{ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'very long session' }];
+    let stepNo = 1;
+    for (const tok of [448_000, 449_000, 450_000, 451_000, 452_000]) {
+      convALines.push({
+        step_index: stepNo++, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-3.1-pro-high', input_tokens: tok, cache_read_tokens: 0, output_tokens: 100, content: 'step',
+      });
+      convALines.push({
+        step_index: stepNo++, type: 'CHECKPOINT', status: 'DONE',
+        input_tokens: tok, cache_read_tokens: 0, output_tokens: 2_000, content: 'auto summary',
+      });
+    }
+    writeConv(convA, convALines);
+
+    const convB = 'aaaaaaaa-1111-4000-8000-000000000002';
+    writeConv(convB, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'session B' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-3.1-pro-low', input_tokens: 520_000, cache_read_tokens: 0, output_tokens: 100, content: 'big' },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 520_000, cache_read_tokens: 0, output_tokens: 2_000, content: 'auto summary B' },
+    ]);
+
+    const convC = 'aaaaaaaa-1111-4000-8000-000000000003';
+    writeConv(convC, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'session C' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-3.1-pro-xhigh', input_tokens: 530_000, cache_read_tokens: 0, output_tokens: 100, content: 'big' },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 530_000, cache_read_tokens: 0, output_tokens: 2_000, content: 'auto summary C' },
+    ]);
+
+    // Trigger Insights scan to index all 3 conversations and supplement compaction observations
+    buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    await flushCompactionThresholdsForTests();
+
+    const merged = resolveCompactionThreshold('gemini-3.1-pro-minimal', 1_000_000, 65_536);
+    assert.equal(merged.source, 'observed');
+    assert.equal(merged.samples, 3, 'two-level median must count 3 distinct conversations');
+    assert.equal(merged.threshold, 520_000, 'single conversation with 5 compactions must not skew global median');
+
+    // Window capability tag isolation: claude-sonnet-4-6-xhigh-1m (1M window, >200K tokens) must NOT pollute claude-sonnet-4-6-high
+    const convD = 'aaaaaaaa-1111-4000-8000-000000000004';
+    writeConv(convD, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'claude 1m' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'claude-sonnet-4-6-xhigh-1m', input_tokens: 510_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok' },
+      { step_index: 2, type: 'CHECKPOINT', status: 'DONE', input_tokens: 510_000, cache_read_tokens: 0, output_tokens: 2_000, content: 'summary' },
+    ]);
+    analyzeConversation(appData, convD, { includeLocalConfig: false });
+    await flushCompactionThresholdsForTests();
+
+    assert.equal(resolveCompactionThreshold('claude-sonnet-4-6-low-1m', 1_000_000, 32_768).threshold, 510_000);
+    assert.equal(resolveCompactionThreshold('claude-sonnet-4-6-high', 200_000, 32_768).source, 'estimated');
+
+    // 6. Simulate Sidecar restart -> reload from persisted disk store
+    resetCompactionThresholdsForTests();
+    const afterRestart = resolveCompactionThreshold('gemini-3.1-pro-medium', 1_000_000, 65_536);
+    assert.equal(afterRestart.source, 'observed');
+    assert.equal(afterRestart.samples, 3);
+    assert.equal(afterRestart.threshold, 520_000);
+
+    // 7. Corrupt / invalid-schema / prototype-pollution files must be strictly discarded with fallback
+    const storeFile = compactionThresholdsPath();
+    writeFileSync(storeFile, '{"version": 1, "updatedAt": 1, "models": {broken', 'utf-8');
+    resetCompactionThresholdsForTests();
+    assert.equal(resolveCompactionThreshold('gemini-3.1-pro-high', 1_000_000, 65_536).source, 'estimated');
+
+    writeFileSync(storeFile, JSON.stringify({ version: 99, updatedAt: 1, models: {} }), 'utf-8');
+    resetCompactionThresholdsForTests();
+    assert.equal(resolveCompactionThreshold('gemini-3.1-pro-high', 1_000_000, 65_536).source, 'estimated');
+
+    writeFileSync(
+      storeFile,
+      '{"version":1,"updatedAt":1,"models":{"__proto__":{"polluted":{"0":500000}},"gemini-3.1-pro":{" __proto__ ":{"0":500000},"c1":{"bad":500000}}}}',
+      'utf-8',
+    );
+    resetCompactionThresholdsForTests();
+    assert.equal(resolveCompactionThreshold('gemini-3.1-pro', 1_000_000, 65_536).source, 'estimated');
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+    // Whitespace-padded unsafe convId key must be skipped even when payload is otherwise valid
+    writeFileSync(
+      storeFile,
+      JSON.stringify({ version: 1, updatedAt: 1, models: { 'gemini-3.1-pro': { ' __proto__ ': { '0': 510_000 } } } }),
+      'utf-8',
+    );
+    resetCompactionThresholdsForTests();
+    assert.equal(resolveCompactionThreshold('gemini-3.1-pro', 1_000_000, 65_536).source, 'estimated');
+  } finally {
+    resetCompactionThresholdsForTests();
+    resetInsightsStateForTests();
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    if (prevExecDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExecDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2.2: incremental transcript reader appends by byte offset, handles partial lines/CRLF, falls back on rewrite/truncate/inode swap, and preserves exact loadStepDetail offsets', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-p22-inc-'));
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = join(root, 'plugin_data');
+  resetCompactionThresholdsForTests();
+
+  try {
+    const convId = 'bbbbbbbb-2222-4000-8000-000000000001';
+    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const filePath = join(logsDir, 'transcript_full.jsonl');
+
+    // Seed initial transcript with multi-byte UTF-8 text (> 512 bytes so head & tail sigs are distinct)
+    const initialLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: `中文测试开头 ${'A'.repeat(240)}` }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 5_000, output_tokens: 150,
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/foo.ts' } }],
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: `工具返回中文内容 ${'B'.repeat(240)}` }),
+    ];
+    const initialText = initialLines.join('\n') + '\n';
+    writeFileSync(filePath, initialText, 'utf-8');
+
+    const r1 = readTranscriptIncremental(filePath, null);
+    assert.ok(r1);
+    assert.equal(r1.mode, 'full');
+    assert.equal(r1.rawSteps.length, 3);
+    assert.equal(r1.state.committedOffset, Buffer.byteLength(initialText, 'utf-8'));
+
+    // Append a torn partial line (no trailing newline yet) -> incremental mode, must NOT advance committedOffset
+    const step3Full = JSON.stringify({
+      step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE',
+      model: 'gemini-3-pro', input_tokens: 1_000, cache_read_tokens: 15_000, output_tokens: 200,
+      content: '增量续读中文回复校验',
+    });
+    const splitAt = Math.floor(step3Full.length / 2);
+    appendFileSync(filePath, step3Full.slice(0, splitAt), 'utf-8');
+
+    const r2 = readTranscriptIncremental(filePath, r1.state);
+    assert.ok(r2);
+    assert.equal(r2.mode, 'incremental');
+    assert.equal(r2.bytesRead, Buffer.byteLength(step3Full.slice(0, splitAt), 'utf-8'));
+    assert.equal(r2.rawSteps.length, 3, 'torn trailing line must be ignored without corrupting committed state');
+    assert.equal(r2.state.committedOffset, r1.state.committedOffset, 'committedOffset must not advance on unterminated line');
+
+    // Complete step 3 with CRLF split across two appends (first write ends with '\r', next adds '\n' + step 4)
+    appendFileSync(filePath, step3Full.slice(splitAt) + '\r', 'utf-8');
+    const r3 = readTranscriptIncremental(filePath, r2.state);
+    assert.ok(r3);
+    assert.equal(r3.mode, 'incremental');
+    assert.equal(r3.rawSteps.length, 4, 'complete unterminated JSON line should be visible via trailingStep');
+    assert.equal(r3.state.committedOffset, r1.state.committedOffset, 'still uncommitted until LF arrives');
+
+    const step4Line = JSON.stringify({
+      step_index: 4, type: 'USER_INPUT', status: 'DONE', content: '第五步后续指令',
+    });
+    appendFileSync(filePath, '\n' + step4Line + '\n', 'utf-8');
+    const r4 = readTranscriptIncremental(filePath, r3.state);
+    assert.ok(r4);
+    assert.equal(r4.mode, 'incremental');
+    assert.ok(r4.bytesRead < Buffer.byteLength(initialText, 'utf-8'), 'incremental read must only read newly appended tail');
+    assert.equal(r4.rawSteps.length, 5);
+    assert.deepEqual(
+      r4.offsets,
+      parseTranscriptBuffer(Buffer.from(initialText + step3Full + '\r\n' + step4Line + '\n', 'utf-8')).offsets,
+      'incremental offsets must match full parse byte-for-byte',
+    );
+
+    // End-to-end analyzeConversation + loadStepDetail after incremental append
+    const snapBefore = analyzeConversation(root, convId, { includeLocalConfig: false });
+    assert.equal(snapBefore?.counts.totalSteps, 5);
+    const step5Line = JSON.stringify({
+      step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE',
+      model: 'gemini-3-pro', input_tokens: 500, cache_read_tokens: 16_000, output_tokens: 90,
+      content: '精确定位详情内容-UTF8',
+    });
+    appendFileSync(filePath, step5Line + '\n', 'utf-8');
+    const snapAfter = analyzeConversation(root, convId, { includeLocalConfig: false });
+    assert.equal(snapAfter?.counts.totalSteps, 6);
+    assert.equal(snapAfter?.summary.currentPromptTokens, 16_500);
+    const detail5 = loadStepDetail(root, convId, 5);
+    assert.ok(detail5);
+    assert.equal(detail5.step.content, '精确定位详情内容-UTF8');
+
+    // Fallback 1: in-place head rewrite with >= size (same inode) -> head signature mismatch forces full read
+    const rewrittenText =
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: `REWRITTEN ${'Z'.repeat(900)}` }) + '\n';
+    writeFileSync(filePath, rewrittenText, 'utf-8');
+    const rRewrite = readTranscriptIncremental(filePath, r4.state);
+    assert.ok(rRewrite);
+    assert.equal(rRewrite.mode, 'full');
+    assert.equal(rRewrite.rawSteps.length, 1);
+
+    // Fallback 2: file truncation -> forces full read
+    const truncated = JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'short' }) + '\n';
+    writeFileSync(filePath, truncated, 'utf-8');
+    const rTrunc = readTranscriptIncremental(filePath, rRewrite.state);
+    assert.ok(rTrunc);
+    assert.equal(rTrunc.mode, 'full');
+    assert.equal(rTrunc.rawSteps.length, 1);
+
+    // Fallback 3: inode swap via atomic rename -> forces full read even if larger
+    const swapTmp = join(logsDir, 'swap.tmp');
+    writeFileSync(swapTmp, truncated + step4Line + '\n', 'utf-8');
+    renameSync(swapTmp, filePath);
+    const rSwap = readTranscriptIncremental(filePath, rTrunc.state);
+    assert.ok(rSwap);
+    assert.equal(rSwap.mode, 'full');
+    assert.equal(rSwap.rawSteps.length, 2);
+  } finally {
+    resetCompactionThresholdsForTests();
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
     rmSync(root, { recursive: true, force: true });
   }
 });

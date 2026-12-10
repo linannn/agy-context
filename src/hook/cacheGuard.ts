@@ -11,10 +11,11 @@ import {
   loadCacheGuardConfig,
 } from './config.ts';
 import { inferCacheSurvivalFamily } from '../shared/cacheSurvival.ts';
-import { defaultCompactionThreshold } from '../shared/categories.ts';
 import { inferContextWindow } from '../shared/modelUtils.ts';
+import { readCompactionThresholdFromDiskSync } from '../server/compactionThresholds.ts';
 import { buildAndWriteHandoff, type HandoffBuildResult } from './handoff.ts';
 import {
+  type CheckpointScanCache,
   DEFAULT_HANDOFFS_DIR,
   loadSessionState,
   resolveGuardRootDir,
@@ -55,9 +56,41 @@ export interface EvaluateDeps {
   fetchImpl?: typeof fetch;
 }
 
-function resolveCompactionBudget(model: string): number {
+function checkpointScanEquals(
+  a: CheckpointScanCache | undefined,
+  b: CheckpointScanCache | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.sourcePath !== b.sourcePath ||
+    a.ino !== b.ino ||
+    a.headSig !== b.headSig ||
+    a.tailSig !== b.tailSig ||
+    a.scannedUpTo !== b.scannedUpTo
+  ) {
+    return false;
+  }
+  if (a.checkpoint === null || b.checkpoint === null) return a.checkpoint === b.checkpoint;
+  return (
+    a.checkpoint.stepIndex === b.checkpoint.stepIndex &&
+    a.checkpoint.createdAtMs === b.checkpoint.createdAtMs &&
+    a.checkpoint.summaryTokens === b.checkpoint.summaryTokens &&
+    a.checkpoint.byteOffset === b.checkpoint.byteOffset
+  );
+}
+
+function resolveCompactionBudget(
+  model: string,
+  env: NodeJS.ProcessEnv,
+  pluginDataDir?: string,
+): number {
   const { contextWindow, maxOutputTokens } = inferContextWindow(model);
-  return Math.max(1, defaultCompactionThreshold(contextWindow, maxOutputTokens));
+  const resolved = readCompactionThresholdFromDiskSync(model, contextWindow, maxOutputTokens, {
+    env,
+    pluginDataDir,
+  });
+  return Math.max(1, resolved.threshold);
 }
 
 function formatCtxUsage(ctxTokens: number, budgetTokens: number): string {
@@ -196,18 +229,27 @@ export async function evaluatePostInvocation(
   const config = loadCacheGuardConfig(env, deps.configFilePath, deps.configOverrides);
   if (!config.softReminders) return {};
 
-  const tail = readTranscriptTail(transcriptPath);
+  const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
+  const state = loadSessionState(guardRootDir, convId, now);
+  const tail = readTranscriptTail(transcriptPath, { checkpointScan: state.checkpointScan });
   if (!tail || !tail.isFinalReplyTurn || tail.postCompactPending || !tail.lastPlanner) {
     return {};
   }
 
   const model = tail.lastPlanner.model || (typeof payload.modelName === 'string' ? payload.modelName : '');
-  const budgetTokens = resolveCompactionBudget(model);
+  const budgetTokens = resolveCompactionBudget(model, env, deps.pluginDataDir);
   const effectiveMediaThreshold = Math.min(config.mediaCtxThreshold, Math.round(budgetTokens * 0.4));
 
-  const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
-  const state = loadSessionState(guardRootDir, convId, now);
   let stateDirty = false;
+  if (tail.checkpointScan === null) {
+    if (state.checkpointScan !== undefined) {
+      delete state.checkpointScan;
+      stateDirty = true;
+    }
+  } else if (tail.checkpointScan && !checkpointScanEquals(state.checkpointScan, tail.checkpointScan)) {
+    state.checkpointScan = tail.checkpointScan;
+    stateDirty = true;
+  }
 
   let hotLevel: HotReminderLevel = 'none';
   let currentMediaCount = 0;
@@ -414,14 +456,24 @@ export async function evaluatePreInvocation(
     return {};
   }
 
-  const tail = readTranscriptTail(transcriptPath);
+  const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
+  const handoffsDir = deps.handoffsDir || DEFAULT_HANDOFFS_DIR;
+  const state = loadSessionState(guardRootDir, convId, now);
+  const tail = readTranscriptTail(transcriptPath, { checkpointScan: state.checkpointScan });
   if (!tail || !tail.isNewUserTurn) {
     return {};
   }
 
-  const guardRootDir = resolveGuardRootDir(env, deps.pluginDataDir);
-  const handoffsDir = deps.handoffsDir || DEFAULT_HANDOFFS_DIR;
-  const state = loadSessionState(guardRootDir, convId, now);
+  let stateDirty = false;
+  if (tail.checkpointScan === null) {
+    if (state.checkpointScan !== undefined) {
+      delete state.checkpointScan;
+      stateDirty = true;
+    }
+  } else if (tail.checkpointScan && !checkpointScanEquals(state.checkpointScan, tail.checkpointScan)) {
+    state.checkpointScan = tail.checkpointScan;
+    stateDirty = true;
+  }
 
   const hasRefActivity = !tail.postCompactPending && tail.lastPlanner !== null && tail.referenceActivityMs > 0;
   const idleMs = hasRefActivity ? Math.max(0, now - tail.referenceActivityMs) : 0;
@@ -482,7 +534,7 @@ export async function evaluatePreInvocation(
     });
 
     const model = tail.lastPlanner.model || (typeof payload.modelName === 'string' ? payload.modelName : '');
-    const budgetTokens = resolveCompactionBudget(model);
+    const budgetTokens = resolveCompactionBudget(model, env, deps.pluginDataDir);
     const userMessage = buildColdBlockMessage({
       idleMs,
       ctxTokens: tail.currentCtxTokens,
@@ -501,6 +553,9 @@ export async function evaluatePreInvocation(
   // Track media epoch early so long turns keep prior-image awareness even if tail scrolls
   if (config.softReminders && tail.currentUserMediaCount > 0 && state.mediaEpoch !== tail.epochId) {
     state.mediaEpoch = tail.epochId;
+    stateDirty = true;
+  }
+  if (stateDirty) {
     saveSessionState(guardRootDir, convId, state, now, config.stateTtlMs, config.gcIntervalMs, handoffsDir);
   }
 

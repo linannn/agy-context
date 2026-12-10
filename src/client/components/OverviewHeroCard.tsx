@@ -159,7 +159,7 @@ export function OverviewHeroCard(props: {
     head: `参考压缩线 ~${fmtCompact(effectiveBudget)}`,
     note:
       compactSource === 'observed'
-        ? `本机同模型 ${compactSamples} 次压缩中位数`
+        ? `本机同模型 ${compactSamples} 个会话自动压缩中位数`
         : '当前模型默认估算',
   };
 

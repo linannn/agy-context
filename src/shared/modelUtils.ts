@@ -5,6 +5,36 @@ export function isUnsafeObjectKey(key: string): boolean {
   return key === '__proto__' || key === 'constructor' || key === 'prototype';
 }
 
+const COMPACTION_WINDOW_SUFFIX_RE = /-(1m|2m|128k|200k|256k|512k)$/;
+const COMPACTION_EFFORT_SUFFIX_RE = /-(?:xhigh|high|medium|low|minimal)$/;
+
+/**
+ * Normalize a model identifier for compaction-threshold bucketing:
+ * strips trailing reasoning-effort suffixes (`-xhigh`, `-high`, `-medium`, `-low`, `-minimal`)
+ * while preserving context-window capability tags (e.g. `-1m`, `-200k`) so effort tiers share samples
+ * without mixing distinct window sizes.
+ */
+export function normalizeCompactionModelKey(model: string): string {
+  const raw = String(model || '').trim().toLowerCase();
+  if (!raw) return '';
+  let base = raw;
+  let windowSuffix = '';
+  if (COMPACTION_EFFORT_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(COMPACTION_EFFORT_SUFFIX_RE, '');
+    if (stripped) base = stripped;
+  }
+  const winMatch = COMPACTION_WINDOW_SUFFIX_RE.exec(base);
+  if (winMatch && base.length > winMatch[0].length) {
+    windowSuffix = winMatch[0];
+    base = base.slice(0, -windowSuffix.length);
+  }
+  if (COMPACTION_EFFORT_SUFFIX_RE.test(base)) {
+    const stripped = base.replace(COMPACTION_EFFORT_SUFFIX_RE, '');
+    if (stripped) base = stripped;
+  }
+  return `${base}${windowSuffix}`;
+}
+
 export function estimateTextTokens(text: unknown): number {
   if (!text || typeof text !== 'string') return 0;
   let ascii = 0;
@@ -16,13 +46,34 @@ export function estimateTextTokens(text: unknown): number {
   return Math.ceil(ascii / 4 + nonAscii * 1.1);
 }
 
+const EXPLICIT_WINDOW_TOKENS: Record<string, number> = {
+  '1m': 1_000_000,
+  '2m': 2_000_000,
+  '512k': 512_000,
+  '256k': 256_000,
+  '200k': 200_000,
+  '128k': 128_000,
+};
+
 export function inferContextWindow(model: string): {
   contextWindow: number;
   maxOutputTokens: number;
   windowSource: 'mapped' | 'default';
 } {
-  const m = String(model || '').toLowerCase();
+  const m = String(model || '').trim().toLowerCase();
   if (!m) return { contextWindow: 1_000_000, maxOutputTokens: 65_536, windowSource: 'default' };
+
+  const normalized = normalizeCompactionModelKey(m);
+  const explicitWinMatch = COMPACTION_WINDOW_SUFFIX_RE.exec(normalized);
+  const explicitWindow = explicitWinMatch ? EXPLICIT_WINDOW_TOKENS[explicitWinMatch[1]] : undefined;
+  const maxOutputTokens =
+    m.includes('claude') || m.includes('gpt-4') || m.includes('gpt-5') || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)
+      ? 32_768
+      : 65_536;
+
+  if (explicitWindow !== undefined) {
+    return { contextWindow: explicitWindow, maxOutputTokens, windowSource: 'mapped' };
+  }
   if (m.includes('claude')) return { contextWindow: 200_000, maxOutputTokens: 32_768, windowSource: 'mapped' };
   if (m.includes('gpt-4.1') || m.includes('gpt-5')) {
     return { contextWindow: 1_000_000, maxOutputTokens: 32_768, windowSource: 'mapped' };

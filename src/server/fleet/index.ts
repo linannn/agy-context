@@ -330,7 +330,13 @@ export async function buildFleetSnapshot(
     if (id !== rootId && scannedChildren >= MAX_FLEET_SCAN) break;
     if (id !== rootId) scannedChildren++;
     const appData = getAppData(id);
-    const snap = appData ? analyzeConversation(appData, id, { includeLocalConfig: false }) : null;
+    const snap = appData
+      ? analyzeConversation(appData, id, {
+          includeLocalConfig: false,
+          isSubagent: id !== rootId,
+          retainIncremental: id === rootId || id === convId,
+        })
+      : null;
     visitedSnaps.set(id, snap);
     if (snap) {
       for (const sub of snap.subagents) {

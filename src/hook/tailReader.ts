@@ -1,6 +1,8 @@
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { estimateTextTokens } from '../shared/modelUtils.ts';
+import type { CachedCheckpointAnchor, CheckpointScanCache } from './state.ts';
 
 export interface PlannerAnchor {
   stepIndex: number;
@@ -33,12 +35,21 @@ export interface TranscriptTailSummary {
   currentCtxTokens: number;
   referenceActivityMs: number;
   priorMediaInWindow: boolean;
+  /** Updated prefix-scan cache; `null` when the full file fits inside the tail window (clear stale cache). */
+  checkpointScan?: CheckpointScanCache | null;
+  /** Bytes scanned by the preceding-checkpoint backward scanner (0 on cache hit). */
+  checkpointScanBytes?: number;
+}
+
+export interface ReadTranscriptTailOptions {
+  checkpointScan?: CheckpointScanCache | null;
 }
 
 const POST_COMPACT_BASE_TOKENS = 25_000;
 const INITIAL_TAIL_BYTES = 262_144; // 256 KB
 const MAX_TAIL_BYTES = 4 * 1024 * 1024; // 4 MB
 const CHECKPOINT_SCAN_CHUNK = 1024 * 1024; // 1 MB
+const CHECKPOINT_SIG_BYTES = 256;
 const CHECKPOINT_NEEDLE = Buffer.from('"CHECKPOINT"', 'utf-8');
 
 function safeNonNegInt(v: unknown): number {
@@ -107,7 +118,11 @@ export function resolveFullTranscriptPath(transcriptPath: string): string {
 /**
  * Extract the full JSONL line containing `hitOffset` inside a file using a bounded read.
  */
-function readJsonLineAt(fd: number, fileSize: number, hitOffset: number): Record<string, unknown> | null {
+function readJsonLineAt(
+  fd: number,
+  fileSize: number,
+  hitOffset: number,
+): { obj: Record<string, unknown>; lineStart: number } | null {
   const backWindow = Math.min(hitOffset, 16_384);
   const startRead = hitOffset - backWindow;
   const forwardWindow = Math.min(fileSize - hitOffset, 131_072);
@@ -138,28 +153,49 @@ function readJsonLineAt(fd: number, fileSize: number, hitOffset: number): Record
   if (!line || !line.startsWith('{') || !line.endsWith('}')) return null;
   try {
     const parsed = JSON.parse(line);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return { obj: parsed as Record<string, unknown>, lineStart: startRead + lineStart };
   } catch {
     return null;
   }
 }
 
+function hashSliceAt(fd: number, offset: number, length: number): string {
+  if (length <= 0 || offset < 0) return '';
+  const buf = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const n = readSync(fd, buf, total, length - total, offset + total);
+    if (n <= 0) break;
+    total += n;
+  }
+  if (total !== length) return '';
+  return createHash('sha256').update(buf).digest('hex').slice(0, 32);
+}
+
 /**
- * Fast backward scan for the latest successful CHECKPOINT preceding `beforeByteOffset`.
- * Uses Buffer.lastIndexOf so even a 10MB+ transcript scans in ~2-4ms without JSON.parsing unrelated lines.
+ * Fast backward scan for the latest successful CHECKPOINT in `[minByteOffset, beforeByteOffset)`.
+ * Uses Buffer.lastIndexOf so even a 10MB+ transcript scans in ~2-4ms without JSON.parsing unrelated lines,
+ * and supports bounded incremental gap scanning when paired with `CheckpointScanCache`.
  */
-function findLatestCheckpointBefore(fd: number, fileSize: number, beforeByteOffset: number): CheckpointAnchor | null {
+function findLatestCheckpointBefore(
+  fd: number,
+  fileSize: number,
+  beforeByteOffset: number,
+  minByteOffset = 0,
+): { hit: CachedCheckpointAnchor | null; bytesScanned: number } {
   const overlap = CHECKPOINT_NEEDLE.length;
+  const floorOffset = minByteOffset > 0 ? Math.max(0, minByteOffset - overlap) : 0;
   let end = Math.min(fileSize, beforeByteOffset);
-  while (end > 0) {
-    const start = Math.max(0, end - CHECKPOINT_SCAN_CHUNK);
+  let bytesScanned = 0;
+  while (end > floorOffset) {
+    const start = Math.max(floorOffset, end - CHECKPOINT_SCAN_CHUNK);
     const len = Math.min(fileSize, end + overlap) - start;
     if (len <= 0) break;
     const buf = Buffer.allocUnsafe(len);
     const n = readSync(fd, buf, 0, len, start);
     if (n <= 0) break;
+    bytesScanned += n;
     const slice = buf.subarray(0, n);
 
     let searchFrom = Math.min(n - 1, end - start);
@@ -168,29 +204,36 @@ function findLatestCheckpointBefore(fd: number, fileSize: number, beforeByteOffs
       if (idx === -1) break;
       const absPos = start + idx;
       if (absPos < beforeByteOffset) {
-        const obj = readJsonLineAt(fd, fileSize, absPos);
-        if (obj && isSuccessfulCheckpoint(obj)) {
-          return parseCheckpointAnchor(obj, 0);
+        const found = readJsonLineAt(fd, fileSize, absPos);
+        if (found && isSuccessfulCheckpoint(found.obj)) {
+          const parsed = parseCheckpointAnchor(found.obj, 0);
+          return {
+            hit: { ...parsed, byteOffset: found.lineStart },
+            bytesScanned,
+          };
         }
       }
       searchFrom = idx - 1;
     }
 
-    if (start === 0) break;
+    if (start <= floorOffset) break;
     end = start;
   }
-  return null;
+  return { hit: null, bytesScanned };
 }
 
-export function readTranscriptTail(transcriptPath: string): TranscriptTailSummary | null {
+export function readTranscriptTail(
+  transcriptPath: string,
+  options: ReadTranscriptTailOptions = {},
+): TranscriptTailSummary | null {
   const sourcePath = resolveFullTranscriptPath(transcriptPath);
   if (!sourcePath) return null;
 
   let fd: number | undefined;
   try {
-    const st = statSync(sourcePath);
-    if (!st.isFile() || st.size <= 0) return null;
     fd = openSync(sourcePath, 'r');
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return null;
 
     let windowBytes = Math.min(st.size, INITIAL_TAIL_BYTES);
     let isNewUserTurn = false;
@@ -392,13 +435,92 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
       windowBytes = Math.min(st.size, Math.min(MAX_TAIL_BYTES, windowBytes * 4));
     }
 
-    // Keep epochId stable even when the latest CHECKPOINT scrolled beyond (or straddled) the tail window
+    // Keep epochId stable even when the latest CHECKPOINT scrolled beyond (or straddled) the tail window.
+    // Reuse persisted prefix-scan progress when inode + 256B head/boundary-tail signatures match so long
+    // checkpoint-free sessions avoid re-scanning back to byte 0 on every turn.
+    let nextCheckpointScan: CheckpointScanCache | null | undefined =
+      checkpointScanEndOffset === 0 ? null : undefined;
+    let checkpointScanBytes: number | undefined;
     if (
       (isNewUserTurn || isFinalReplyTurn || (trailingPlannerNoTools && !hitNonExplicitUser && lastPlanner !== null)) &&
       !lastCheckpoint &&
       checkpointScanEndOffset > 0
     ) {
-      lastCheckpoint = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset);
+      const prevScan = options.checkpointScan;
+      let prevValid = false;
+      let verifiedHeadSig = '';
+      let verifiedHeadLen = 0;
+
+      if (
+        prevScan &&
+        prevScan.sourcePath === sourcePath &&
+        prevScan.ino === st.ino &&
+        prevScan.headSig.length > 0 &&
+        prevScan.tailSig.length > 0 &&
+        prevScan.scannedUpTo > 0 &&
+        prevScan.scannedUpTo <= st.size &&
+        (prevScan.checkpoint === null || prevScan.checkpoint.byteOffset < checkpointScanEndOffset)
+      ) {
+        const prevSigLen = Math.min(prevScan.scannedUpTo, CHECKPOINT_SIG_BYTES);
+        const curHead = hashSliceAt(fd, 0, prevSigLen);
+        if (curHead && curHead === prevScan.headSig) {
+          verifiedHeadSig = curHead;
+          verifiedHeadLen = prevSigLen;
+          const curTail = hashSliceAt(fd, prevScan.scannedUpTo - prevSigLen, prevSigLen);
+          if (curTail && curTail === prevScan.tailSig) {
+            prevValid = true;
+          }
+        }
+      }
+
+      let resolvedHit: CachedCheckpointAnchor | null = null;
+      if (prevValid && prevScan && checkpointScanEndOffset <= prevScan.scannedUpTo) {
+        resolvedHit = prevScan.checkpoint;
+        nextCheckpointScan = prevScan;
+        checkpointScanBytes = 0;
+      } else if (prevValid && prevScan) {
+        const gapScan = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset, prevScan.scannedUpTo);
+        checkpointScanBytes = gapScan.bytesScanned;
+        resolvedHit = gapScan.hit ?? prevScan.checkpoint;
+        const newSigLen = Math.min(checkpointScanEndOffset, CHECKPOINT_SIG_BYTES);
+        const newHeadSig = newSigLen === verifiedHeadLen ? verifiedHeadSig : hashSliceAt(fd, 0, newSigLen);
+        const newTailSig = hashSliceAt(fd, checkpointScanEndOffset - newSigLen, newSigLen);
+        if (newHeadSig && newTailSig) {
+          nextCheckpointScan = {
+            sourcePath,
+            ino: st.ino,
+            headSig: newHeadSig,
+            tailSig: newTailSig,
+            scannedUpTo: checkpointScanEndOffset,
+            checkpoint: resolvedHit,
+          };
+        }
+      } else {
+        const fullScan = findLatestCheckpointBefore(fd, st.size, checkpointScanEndOffset, 0);
+        checkpointScanBytes = fullScan.bytesScanned;
+        resolvedHit = fullScan.hit;
+        const newSigLen = Math.min(checkpointScanEndOffset, CHECKPOINT_SIG_BYTES);
+        const newHeadSig = hashSliceAt(fd, 0, newSigLen);
+        const newTailSig = hashSliceAt(fd, checkpointScanEndOffset - newSigLen, newSigLen);
+        if (newHeadSig && newTailSig) {
+          nextCheckpointScan = {
+            sourcePath,
+            ino: st.ino,
+            headSig: newHeadSig,
+            tailSig: newTailSig,
+            scannedUpTo: checkpointScanEndOffset,
+            checkpoint: resolvedHit,
+          };
+        }
+      }
+
+      if (resolvedHit) {
+        lastCheckpoint = {
+          stepIndex: resolvedHit.stepIndex,
+          createdAtMs: resolvedHit.createdAtMs,
+          summaryTokens: resolvedHit.summaryTokens,
+        };
+      }
       if (
         !isFinalReplyTurn &&
         trailingNonMetaType === 'PLANNER_RESPONSE' &&
@@ -437,6 +559,8 @@ export function readTranscriptTail(transcriptPath: string): TranscriptTailSummar
       currentCtxTokens,
       referenceActivityMs,
       priorMediaInWindow,
+      ...(nextCheckpointScan !== undefined ? { checkpointScan: nextCheckpointScan } : {}),
+      ...(checkpointScanBytes !== undefined ? { checkpointScanBytes } : {}),
     };
   } catch {
     return null;

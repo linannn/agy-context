@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -16,10 +16,16 @@ import {
   resolveSharedPluginDataDir,
   updateCacheGuardSettings,
 } from '../src/server/cacheGuardConfig.ts';
+import {
+  analyzeConversation,
+  compactionThresholdsPath,
+  flushCompactionThresholdsForTests,
+  resetCompactionThresholdsForTests,
+} from '../src/server/transcript/index.ts';
 import { evaluateHookEvent, evaluatePostInvocation, evaluatePreInvocation } from '../src/hook/cacheGuard.ts';
 import { isCliTranscriptPath, isSlashCommand } from '../src/hook/config.ts';
 import { buildAndWriteHandoff, fetchClaudeMemSessionData, readClaudeMemEndpoint } from '../src/hook/handoff.ts';
-import { ensureSecureHandoffsDir, loadSessionState, maybePruneGuardDir, saveSessionState } from '../src/hook/state.ts';
+import { ensureSecureHandoffsDir, loadSessionState, maybePruneGuardDir, resolveGuardRootDir, saveSessionState } from '../src/hook/state.ts';
 import { readTranscriptTail } from '../src/hook/tailReader.ts';
 
 function writeJsonl(path: string, rows: Array<Record<string, unknown>>): void {
@@ -1594,6 +1600,253 @@ test('CR round-8 (#2): canceled or failed CHECKPOINT without error text does not
     ]);
     const cancelReplyTail = readTranscriptTail(cancelReplyPath);
     assert.equal(cancelReplyTail?.isFinalReplyTurn, false, 'canceled PLANNER_RESPONSE must not trigger PostInvocation final reply');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2.1: Cache Guard hook reads shared persisted compaction thresholds across effort tiers and falls back on corrupt store', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-p21-shared-thresh-'));
+  const pluginDataDir = join(root, 'plugin_data');
+  const appData = join(root, 'appdata');
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = pluginDataDir;
+  resetCompactionThresholdsForTests();
+
+  try {
+    // 1. Sidecar observes a 600K auto-compaction for gemini-3.1-pro-high and persists it
+    const obsConvId = 'cccccccc-1111-4000-8000-000000000001';
+    const obsLogs = join(appData, 'brain', obsConvId, '.system_generated', 'logs');
+    mkdirSync(obsLogs, { recursive: true });
+    writeFileSync(
+      join(obsLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'long task' }),
+        JSON.stringify({
+          step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+          model: 'gemini-3.1-pro-high', input_tokens: 600_000, cache_read_tokens: 0, output_tokens: 200, content: 'big',
+        }),
+        JSON.stringify({
+          step_index: 2, type: 'CHECKPOINT', status: 'DONE',
+          input_tokens: 600_000, cache_read_tokens: 0, output_tokens: 4_000, content: 'auto compact',
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    analyzeConversation(appData, obsConvId, { includeLocalConfig: false });
+    await flushCompactionThresholdsForTests();
+
+    const now = Date.parse('2026-12-10T10:00:00Z');
+    const nowIso = new Date(now).toISOString();
+    const convId = 'cccccccc-1111-4000-8000-000000000002';
+
+    // 2. At 280K tokens on gemini-3.1-pro-low: 280K/600K = 46.7% < 50% (would be 56% under default 500K) -> no reminder
+    const t280 = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso,
+        model: 'gemini-3.1-pro-low', input_tokens: 280_000, cache_read_tokens: 0, output_tokens: 200, content: 'reply',
+      },
+    ]);
+    const resBelow = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath: t280, lastUserInput: 'hi' },
+      { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { softReminders: true } },
+    );
+    assert.deepEqual(resBelow, {}, '280K must remain below 50% of observed 600K budget');
+
+    // 3. At 310K tokens -> 310K/600K = 51.7% >= 50% -> warns with 600K budget
+    const t310 = makeConversationFixture(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso,
+        model: 'gemini-3.1-pro-low', input_tokens: 310_000, cache_read_tokens: 0, output_tokens: 200, content: 'reply',
+      },
+    ]);
+    const resAbove = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convId, rootConversationId: convId, transcriptPath: t310, lastUserInput: 'hi' },
+      { now: now + 1000, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { softReminders: true } },
+    );
+    const msg = resAbove.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(msg.includes('310K/600K'), `expected observed 600K budget in reminder, got: ${msg}`);
+
+    // 4. Corrupt the persisted threshold store -> Hook must fall back cleanly to estimated 500K without throwing
+    writeFileSync(compactionThresholdsPath(process.env, pluginDataDir), '{corrupt-json', 'utf-8');
+    const convFallback = 'cccccccc-1111-4000-8000-000000000003';
+    const tFallback = makeConversationFixture(root, convFallback, [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
+      {
+        step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso,
+        model: 'gemini-3.1-pro-low', input_tokens: 280_000, cache_read_tokens: 0, output_tokens: 200, content: 'reply',
+      },
+    ]);
+    const resFallback = await evaluatePostInvocation(
+      { hookEventName: 'PostInvocation', conversationId: convFallback, rootConversationId: convFallback, transcriptPath: tFallback, lastUserInput: 'hi' },
+      { now: now + 2000, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { softReminders: true } },
+    );
+    const fallbackMsg = resFallback.injectSteps?.[0]?.errorMessage?.userMessage || '';
+    assert.ok(fallbackMsg.includes('280K/500K'), `expected default 500K fallback on corrupt store, got: ${fallbackMsg}`);
+  } finally {
+    resetCompactionThresholdsForTests();
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2.2: Hook checkpoint prefix scan cache avoids full backward rescan, tracks newly scrolled checkpoints, and falls back on rewrite', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-p22-scan-cache-'));
+  const pluginDataDir = join(root, 'plugin_data');
+  const guardRootDir = resolveGuardRootDir(process.env, pluginDataDir);
+  const convId = 'dddddddd-2222-4000-8000-000000000001';
+  const now = Date.parse('2026-12-10T11:00:00Z');
+  const nowIso = new Date(now).toISOString();
+
+  try {
+    // Build a >1.2 MB checkpoint-free transcript so tail window (256 KB) leaves ~1 MB prefix before tail
+    const filler = 'x'.repeat(20_000);
+    const lines: Record<string, unknown>[] = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ninit\n</USER_REQUEST>' },
+    ];
+    let idx = 1;
+    for (let i = 0; i < 60; i++) {
+      lines.push({ step_index: idx++, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: filler });
+    }
+    lines.push({
+      step_index: idx++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso,
+      model: 'gemini-3-pro', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok',
+    });
+    lines.push({
+      step_index: idx++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso,
+      content: '<USER_REQUEST>\nnext turn\n</USER_REQUEST>',
+    });
+    const transcriptPath = makeConversationFixture(root, convId, lines);
+
+    // 1. First read performs full prefix scan (~1 MB) and emits checkpointScan cache
+    const firstTail = readTranscriptTail(transcriptPath);
+    assert.ok(firstTail);
+    const fullTranscriptPath = firstTail.sourcePath;
+    assert.equal(firstTail.epochId, 0);
+    assert.ok((firstTail.checkpointScanBytes || 0) > 500_000, 'first read should scan prefix');
+    assert.ok(firstTail.checkpointScan);
+    assert.equal(firstTail.checkpointScan.checkpoint, null);
+
+    // 2. Second read with persisted cache scans 0 bytes
+    const secondTail = readTranscriptTail(transcriptPath, { checkpointScan: firstTail.checkpointScan });
+    assert.ok(secondTail);
+    assert.equal(secondTail.epochId, 0);
+    assert.equal(secondTail.checkpointScanBytes, 0, 'cached prefix hit must scan 0 bytes');
+
+    // 3. End-to-end PreInvocation persists checkpointScan into SessionGuardState
+    await evaluatePreInvocation(
+      { hookEventName: 'PreInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next turn', invocationNum: 0 },
+      { now, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true, softReminders: true } },
+    );
+    const savedState = loadSessionState(guardRootDir, convId, now);
+    assert.ok(savedState.checkpointScan, 'PreInvocation should persist checkpointScan progress');
+    assert.equal(savedState.checkpointScan.checkpoint, null);
+
+    // 4. Append a small 20 KB turn -> incremental gap scan reads only the small delta, never the earlier 1 MB
+    const smallExtra = [
+      JSON.stringify({ step_index: idx++, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: 'y'.repeat(18_000) }),
+      JSON.stringify({ step_index: idx++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 85_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok2' }),
+      JSON.stringify({ step_index: idx++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nturn 3\n</USER_REQUEST>' }),
+    ].join('\n') + '\n';
+    appendFileSync(fullTranscriptPath, smallExtra, 'utf-8');
+
+    const gapTail = readTranscriptTail(transcriptPath, { checkpointScan: savedState.checkpointScan });
+    assert.ok(gapTail);
+    assert.equal(gapTail.epochId, 0);
+    assert.ok((gapTail.checkpointScanBytes || 0) < 64_000, `gap scan should be bounded to delta, got ${gapTail.checkpointScanBytes}`);
+    assert.ok(
+      (gapTail.checkpointScan?.scannedUpTo || 0) > savedState.checkpointScan.scannedUpTo,
+      'gap scan should advance scannedUpTo',
+    );
+
+    // 5. Append a real CHECKPOINT and push it beyond the 256 KB tail window -> gap scan discovers it accurately
+    const cpStep = idx++;
+    const postCpLines: string[] = [
+      JSON.stringify({ step_index: cpStep, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', created_at: nowIso, output_tokens: 3_000, content: 'compacted summary' }),
+    ];
+    for (let i = 0; i < 16; i++) {
+      postCpLines.push(JSON.stringify({ step_index: idx++, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: filler }));
+    }
+    postCpLines.push(
+      JSON.stringify({ step_index: idx++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 100, content: 'post cp' }),
+      JSON.stringify({ step_index: idx++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nafter cp\n</USER_REQUEST>' }),
+    );
+    appendFileSync(fullTranscriptPath, postCpLines.join('\n') + '\n', 'utf-8');
+
+    const cpDiscovered = readTranscriptTail(transcriptPath, { checkpointScan: gapTail.checkpointScan });
+    assert.ok(cpDiscovered);
+    assert.equal(cpDiscovered.epochId, cpStep, 'gap scan must discover newly scrolled CHECKPOINT');
+    assert.ok((cpDiscovered.checkpointScanBytes || 0) < 512_000, 'should only scan newly scrolled gap, not full 1.5 MB');
+    assert.equal(cpDiscovered.checkpointScan?.checkpoint?.stepIndex, cpStep);
+
+    // Further append without new checkpoint reuses discovered checkpoint with small gap scan
+    appendFileSync(
+      fullTranscriptPath,
+      [
+        JSON.stringify({ step_index: idx++, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: 'z'.repeat(10_000) }),
+        JSON.stringify({ step_index: idx++, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 45_000, cache_read_tokens: 0, output_tokens: 100, content: 'ok3' }),
+        JSON.stringify({ step_index: idx++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nstill post cp\n</USER_REQUEST>' }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const cpReused = readTranscriptTail(transcriptPath, { checkpointScan: cpDiscovered.checkpointScan });
+    assert.ok(cpReused);
+    assert.equal(cpReused.epochId, cpStep);
+    assert.ok((cpReused.checkpointScanBytes || 0) < 64_000);
+
+    // 6. In-place rewrite keeping size >= prevScan.scannedUpTo (same inode, same JSON key prefix)
+    // must still invalidate cache via 256B head/boundary-tail signatures and perform a full rescan
+    const rewrittenLines: Record<string, unknown>[] = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nREWRITTEN_HEAD_CONTENT\n</USER_REQUEST>' },
+    ];
+    const altFiller = 'w'.repeat(20_000);
+    for (let i = 1; i <= 82; i++) {
+      rewrittenLines.push({ step_index: i, type: 'GENERIC', status: 'DONE', created_at: nowIso, content: altFiller });
+    }
+    rewrittenLines.push(
+      { step_index: 83, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 100, content: 'fresh' },
+      { step_index: 84, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nfresh turn\n</USER_REQUEST>' },
+    );
+    writeFileSync(fullTranscriptPath, rewrittenLines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf-8');
+    assert.ok(
+      statSync(fullTranscriptPath).size >= (cpReused.checkpointScan?.scannedUpTo || 0),
+      'rewritten fixture must be >= previous scannedUpTo to test signature invalidation',
+    );
+    const afterRewrite = readTranscriptTail(transcriptPath, { checkpointScan: cpReused.checkpointScan });
+    assert.ok(afterRewrite);
+    assert.equal(afterRewrite.epochId, 0, 'in-place rewritten file must invalidate stale checkpointScan cache');
+    assert.ok((afterRewrite.checkpointScanBytes || 0) > 1_000_000, 'rewritten file must trigger full prefix rescan');
+
+    // 7. Shrinking transcript below tail window clears persisted checkpointScan in SessionGuardState
+    const tinyLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\ntiny\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: nowIso, model: 'gemini-3-pro', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 50, content: 'ok' }),
+      JSON.stringify({ step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>\nnext\n</USER_REQUEST>' }),
+    ];
+    writeFileSync(fullTranscriptPath, tinyLines.join('\n') + '\n', 'utf-8');
+    await evaluatePreInvocation(
+      { hookEventName: 'PreInvocation', conversationId: convId, rootConversationId: convId, transcriptPath, lastUserInput: 'next', invocationNum: 0 },
+      { now: now + 5000, pluginDataDir, configFilePath: join(pluginDataDir, 'cache-guard.json'), configOverrides: { enabled: true, softReminders: true } },
+    );
+    assert.equal(loadSessionState(guardRootDir, convId, now + 5000).checkpointScan, undefined, 'shrunk transcript must clear stale checkpointScan');
+
+    // 8. Malformed fractional scannedUpTo (< 1) in persisted session state is strictly rejected on load
+    const badConvId = 'dddddddd-2222-4000-8000-000000000009';
+    const badStateDir = join(guardRootDir, 'sessions');
+    mkdirSync(badStateDir, { recursive: true });
+    writeFileSync(
+      join(badStateDir, `${badConvId}.json`),
+      JSON.stringify({
+        version: 1,
+        updatedAt: now,
+        checkpointScan: { sourcePath: fullTranscriptPath, ino: 1, headSig: 'abc', tailSig: 'def', scannedUpTo: 0.5, checkpoint: null },
+      }),
+      'utf-8',
+    );
+    assert.equal(loadSessionState(guardRootDir, badConvId, now).checkpointScan, undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

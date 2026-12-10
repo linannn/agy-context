@@ -21,6 +21,22 @@ export interface PendingPassTicket {
   blockedAt: number;
 }
 
+export interface CachedCheckpointAnchor {
+  stepIndex: number;
+  createdAtMs: number;
+  summaryTokens: number;
+  byteOffset: number;
+}
+
+export interface CheckpointScanCache {
+  sourcePath: string;
+  ino: number;
+  headSig: string;
+  tailSig: string;
+  scannedUpTo: number;
+  checkpoint: CachedCheckpointAnchor | null;
+}
+
 export interface SessionGuardState {
   version: 1;
   updatedAt: number;
@@ -33,6 +49,7 @@ export interface SessionGuardState {
   mediaEpoch?: number;
   mediaCtxNotifiedEpoch?: number;
   imageNotifiedUserStep?: number;
+  checkpointScan?: CheckpointScanCache;
 }
 
 export function resolveGuardRootDir(env: NodeJS.ProcessEnv = process.env, explicitDir?: string): string {
@@ -158,6 +175,68 @@ export function loadSessionState(guardRootDir: string, convId: string, now = Dat
       raw.imageNotifiedUserStep >= 0
     ) {
       state.imageNotifiedUserStep = Math.floor(raw.imageNotifiedUserStep);
+    }
+    if (raw.checkpointScan && typeof raw.checkpointScan === 'object' && !Array.isArray(raw.checkpointScan)) {
+      const cs = raw.checkpointScan as Record<string, unknown>;
+      const scannedUpTo =
+        typeof cs.scannedUpTo === 'number' && Number.isFinite(cs.scannedUpTo) ? Math.floor(cs.scannedUpTo) : 0;
+      const validMeta =
+        typeof cs.sourcePath === 'string' &&
+        cs.sourcePath.length > 0 &&
+        cs.sourcePath.length <= 2048 &&
+        typeof cs.ino === 'number' &&
+        Number.isFinite(cs.ino) &&
+        cs.ino >= 0 &&
+        typeof cs.headSig === 'string' &&
+        cs.headSig.length > 0 &&
+        cs.headSig.length <= 256 &&
+        typeof cs.tailSig === 'string' &&
+        cs.tailSig.length > 0 &&
+        cs.tailSig.length <= 256 &&
+        scannedUpTo > 0;
+      if (validMeta) {
+        if (cs.checkpoint === null) {
+          state.checkpointScan = {
+            sourcePath: cs.sourcePath as string,
+            ino: cs.ino as number,
+            headSig: cs.headSig as string,
+            tailSig: cs.tailSig as string,
+            scannedUpTo,
+            checkpoint: null,
+          };
+        } else if (cs.checkpoint && typeof cs.checkpoint === 'object' && !Array.isArray(cs.checkpoint)) {
+          const cp = cs.checkpoint as Record<string, unknown>;
+          if (
+            typeof cp.stepIndex === 'number' &&
+            Number.isFinite(cp.stepIndex) &&
+            cp.stepIndex >= 0 &&
+            typeof cp.createdAtMs === 'number' &&
+            Number.isFinite(cp.createdAtMs) &&
+            cp.createdAtMs >= 0 &&
+            typeof cp.summaryTokens === 'number' &&
+            Number.isFinite(cp.summaryTokens) &&
+            cp.summaryTokens >= 0 &&
+            typeof cp.byteOffset === 'number' &&
+            Number.isFinite(cp.byteOffset) &&
+            cp.byteOffset >= 0 &&
+            cp.byteOffset < scannedUpTo
+          ) {
+            state.checkpointScan = {
+              sourcePath: cs.sourcePath as string,
+              ino: cs.ino as number,
+              headSig: cs.headSig as string,
+              tailSig: cs.tailSig as string,
+              scannedUpTo,
+              checkpoint: {
+                stepIndex: Math.floor(cp.stepIndex),
+                createdAtMs: cp.createdAtMs,
+                summaryTokens: Math.floor(cp.summaryTokens),
+                byteOffset: Math.floor(cp.byteOffset),
+              },
+            };
+          }
+        }
+      }
     }
     return state;
   } catch {

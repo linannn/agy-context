@@ -15,6 +15,7 @@ import {
   oneLine,
   parseToolCalls,
   type RawStepRecord,
+  SUBAGENT_DISPATCH_MSG_RE,
   truncateArgsForDisplay,
 } from './io.ts';
 
@@ -75,6 +76,7 @@ export interface InternalStep {
   hasThinking: boolean;
   hasError: boolean;
   excludeFromPrompt?: boolean;
+  isSubagentDispatch?: boolean;
   cat: ContextCategory;
   label: string;
   toolName: string;
@@ -149,6 +151,7 @@ export function normalizeTranscriptSteps(
     let mcpServer = '';
     let form = '';
     let assistantKind: AssistantKind | undefined;
+    let isSubagentDispatch = false;
 
     const contentStr = typeof raw.content === 'string' ? raw.content : '';
     const thinkingStr = typeof raw.thinking === 'string' ? raw.thinking : '';
@@ -246,6 +249,7 @@ export function normalizeTranscriptSteps(
       form = /subagent|task id/i.test(contentStr) ? 'runtime-notice' : 'system-message';
       label = 'System Notification';
       preview = oneLine(contentStr, 240);
+      isSubagentDispatch = SUBAGENT_DISPATCH_MSG_RE.test(contentStr);
     } else if (type === 'ERROR_MESSAGE') {
       const isCacheGuardNotice =
         source === 'SYSTEM_SDK' && (errorStr || contentStr).trimStart().startsWith(CACHE_GUARD_PREFIX);
@@ -308,6 +312,7 @@ export function normalizeTranscriptSteps(
       hasThinking: thinkingStr.length > 0,
       hasError: isCacheGuardNotice ? false : isErrorStatus(status) || type === 'ERROR_MESSAGE' || Boolean(errorStr),
       ...(isCacheGuardNotice ? { excludeFromPrompt: true } : {}),
+      ...(isSubagentDispatch ? { isSubagentDispatch: true } : {}),
       cat,
       label,
       toolName: matchedTool ? matchedTool.name : '',

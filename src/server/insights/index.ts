@@ -379,7 +379,7 @@ function indexSingleSession(
     return existing;
   }
 
-  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
+  const snap = analyzeConversation(appData, id, { includeLocalConfig: false, retainIncremental: false });
   if (!snap) return null;
 
   const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing);
