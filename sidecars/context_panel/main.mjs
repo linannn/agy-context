@@ -374,9 +374,9 @@ function getAllCachedConvMeta() {
 
 // src/server/fleet.ts
 import { createHash as createHash2 } from "node:crypto";
-import { existsSync as existsSync4, readdirSync as readdirSync4, readFileSync as readFileSync5, statSync as statSync6 } from "node:fs";
+import { existsSync as existsSync5, readdirSync as readdirSync4, readFileSync as readFileSync6, statSync as statSync6 } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 
 // src/shared/categories.ts
 var CONTEXT_SPIKE_THRESHOLD = 25e3;
@@ -461,10 +461,30 @@ function memberHueOf(index, isRoot) {
 }
 
 // src/server/insights.ts
-import { accessSync, constants, existsSync as existsSync3, mkdirSync, readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
+import { accessSync, constants, existsSync as existsSync4, mkdirSync, readFileSync as readFileSync5, statSync as statSync5 } from "node:fs";
 import { rename, unlink, writeFile } from "node:fs/promises";
 import { homedir as homedir4 } from "node:os";
-import { dirname as dirname3, join as join6 } from "node:path";
+import { dirname as dirname3, join as join7 } from "node:path";
+
+// src/shared/format.ts
+var timeFmt = new Intl.DateTimeFormat(void 0, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false
+});
+function toLocalDateKey(ts) {
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return "";
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+// src/server/transcript.ts
+import { readFileSync as readFileSync3 } from "node:fs";
 
 // src/shared/cacheSurvival.ts
 var CACHE_GUARD_PREFIX = "[Cache Guard]";
@@ -547,26 +567,6 @@ function buildSurvivalBucketStats(countsByKey) {
     };
   });
 }
-
-// src/shared/format.ts
-var timeFmt = new Intl.DateTimeFormat(void 0, {
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hour12: false
-});
-function toLocalDateKey(ts) {
-  if (!Number.isFinite(ts)) return "";
-  const d = new Date(ts);
-  if (!Number.isFinite(d.getTime())) return "";
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-// src/server/transcript.ts
-import { readFileSync as readFileSync3 } from "node:fs";
 
 // src/server/commandParser.ts
 var BASH_WRAPPERS = /* @__PURE__ */ new Set([
@@ -4042,20 +4042,8 @@ function loadStepDetail(appData, convId, stepIndex) {
   };
 }
 
-// src/server/insights.ts
+// src/server/insightsSchema.ts
 var DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
-var MAX_CORPUS_SESSIONS = 250;
-var MAX_DELETED_SESSIONS = 500;
-var INDEX_MAP_MAX = MAX_CORPUS_SESSIONS + MAX_DELETED_SESSIONS;
-var SLICE_BATCH = 2;
-var indexMap = /* @__PURE__ */ new Map();
-var backfillState = {
-  total: 0,
-  indexed: 0,
-  running: false,
-  lastUpdated: 0,
-  loadedDisk: false
-};
 function emptyBilledSlices() {
   return {
     system: 0,
@@ -4383,10 +4371,6 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, al
     cacheSurvival
   };
 }
-function cacheFilePath(version = 12) {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join6(homedir4(), ".cache", "agy-context");
-  return join6(dir, `insights-cache.v${version}.json`);
-}
 function toLocalHourKey(ts) {
   const dateKey = toLocalDateKey(ts);
   if (!dateKey) return "";
@@ -4401,108 +4385,36 @@ function weekStartOf(dayStr) {
   d.setDate(d.getDate() - wd);
   return toLocalDateKey(d.getTime());
 }
-var pendingLegacyMigration = /* @__PURE__ */ new Map();
-var diskSaveDeferredForLegacy = false;
-function reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs = Date.now()) {
-  if (pendingLegacyMigration.size === 0 || !areBrainsReadable(appDataDirs)) return false;
-  let changed = false;
-  for (const [id, clean] of pendingLegacyMigration.entries()) {
-    if (indexMap.has(id)) continue;
-    if (allDiskIds?.has(id) || appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) continue;
-    clean.deletedAt = nowMs;
-    clean.lastUser = "";
-    clean.firstSnippet = "";
-    setIndexMapEntry(id, clean);
-    changed = true;
-  }
-  pendingLegacyMigration.clear();
-  const wasDeferred = diskSaveDeferredForLegacy;
-  diskSaveDeferredForLegacy = false;
-  return changed || wasDeferred;
+function sanitizeParentId(raw, selfId) {
+  if (!raw || raw === selfId || !ID_RE.test(raw) || isUnsafeObjectKey(raw)) return "";
+  return raw;
 }
-function loadDiskCacheOnce(appDataDirs) {
-  if (backfillState.loadedDisk) {
-    if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
-      saveDiskCache();
-    }
-    return;
-  }
-  backfillState.loadedDisk = true;
-  const p = cacheFilePath(12);
-  try {
-    if (existsSync3(p)) {
-      const parsed = JSON.parse(readFileSync4(p, "utf-8"));
-      if (parsed?.version === 12 && isPlainObj(parsed.sessions)) {
-        for (const [id, entry] of Object.entries(parsed.sessions)) {
-          if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry);
-          if (clean) indexMap.set(id, clean);
-        }
-      }
-      return;
-    }
-    for (const legacyVer of [11, 10, 9, 8, 7]) {
-      const legacyPath = cacheFilePath(legacyVer);
-      if (!existsSync3(legacyPath)) continue;
-      try {
-        const legacy = JSON.parse(readFileSync4(legacyPath, "utf-8"));
-        if (legacy?.version !== legacyVer || !isPlainObj(legacy.sessions)) continue;
-        let migrated = 0;
-        for (const [id, entry] of Object.entries(legacy.sessions)) {
-          if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, legacyVer <= 10, true);
-          if (!clean) continue;
-          if (clean.deletedAt && clean.deletedAt > 0) {
-            indexMap.set(id, clean);
-            migrated++;
-          } else {
-            pendingLegacyMigration.set(id, clean);
-          }
-        }
-        if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
-          migrated++;
-        }
-        if (migrated > 0) saveDiskCache();
-        return;
-      } catch {
-      }
-    }
-  } catch {
-  }
+function dateDaysAgo(daysAgo, now = /* @__PURE__ */ new Date()) {
+  const d = new Date(now.getTime());
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - daysAgo);
+  return toLocalDateKey(d.getTime());
 }
-var diskSaveTimer = null;
-var diskSaveDueAt = 0;
-var pendingSavePath = null;
-var diskWriteInFlight = false;
-var diskWritePendingPath = null;
-var diskWriteSeq = 0;
-var diskWritePromise = null;
-var backfillTimer = null;
-var backfillGen = 0;
-var backfillPendingRecheck = null;
-var failedIndexMap = /* @__PURE__ */ new Map();
-var subagentHintCache = /* @__PURE__ */ new Map();
-function detectSubagentFromDisk(appDataDirs, id, mtime) {
-  const cached = subagentHintCache.get(id);
-  if (cached && cached.mtime === mtime) return { isSubagent: cached.isSubagent, parentId: cached.parentId };
-  let detected = false;
-  let parentId = "";
-  for (const dir of appDataDirs) {
-    const info = peekConversationSubagentInfo(dir, id);
-    if (info.isSubagent) {
-      detected = true;
-      parentId = info.parentId;
-      break;
-    }
-  }
-  subagentHintCache.delete(id);
-  subagentHintCache.set(id, { mtime, isSubagent: detected, parentId });
-  if (subagentHintCache.size > MAX_CORPUS_SESSIONS * 2) {
-    const oldest = subagentHintCache.keys().next().value;
-    if (oldest !== void 0) subagentHintCache.delete(oldest);
-  }
-  return { isSubagent: detected, parentId };
+function isValidDateKey(s) {
+  if (!s || !DATE_KEY_RE.test(s)) return false;
+  const d = /* @__PURE__ */ new Date(`${s}T00:00:00`);
+  return Number.isFinite(d.getTime()) && toLocalDateKey(d.getTime()) === s;
 }
+function resolveRange(preset, customFrom, customTo, now = /* @__PURE__ */ new Date()) {
+  const today = dateDaysAgo(0, now);
+  if (preset === "today") return { from: today, to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === "7d") return { from: dateDaysAgo(6, now), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === "30d") return { from: dateDaysAgo(29, now), to: today, sliceByDay: true, isCustomValid: false };
+  if (preset === "custom" && isValidDateKey(customFrom) && isValidDateKey(customTo)) {
+    const [from, to] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
+    return { from, to, sliceByDay: true, isCustomValid: true };
+  }
+  return { from: "2000-01-01", to: today, sliceByDay: false, isCustomValid: false };
+}
+
+// src/server/insightsSubagentUsage.ts
+import { existsSync as existsSync3, readFileSync as readFileSync4 } from "node:fs";
+import { join as join6 } from "node:path";
 function readSwarmMembers(appData, convId) {
   if (!appData || !convId || !ID_RE.test(convId)) return [];
   const membersPath = join6(appData, "brain", convId, ".system_generated", "swarm", "members.json");
@@ -4540,9 +4452,7 @@ function setSubagentUsageCache(id, entry) {
     if (oldest !== void 0) subagentUsageCache.delete(oldest);
   }
 }
-function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
-  if (!rootId || !ID_RE.test(rootId) || isUnsafeObjectKey(rootId)) return void 0;
-  loadDiskCacheOnce(appDataDirs);
+function summarizeSessionSubagentUsageFromLedger(appDataDirs, rootId, rootSnap, indexMap2) {
   const convMetaMap = getAllCachedConvMeta();
   const locatedCache = /* @__PURE__ */ new Map();
   const locateTranscript = (id) => {
@@ -4596,7 +4506,7 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
     if (list) list.push(clean);
     else ledgerChildren.set(pid, [clean]);
   };
-  for (const [id, s] of indexMap.entries()) {
+  for (const [id, s] of indexMap2.entries()) {
     if (s.parentId) addLedgerEdge(s.parentId, id);
     if (s.childIds) {
       for (const cid of s.childIds) addLedgerEdge(id, cid);
@@ -4703,7 +4613,7 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
       output = curUsage.output;
       shortModel = curUsage.shortModel;
     } else {
-      const ledger = indexMap.get(cur.id);
+      const ledger = indexMap2.get(cur.id);
       if (ledger) {
         billed = ledger.billedTokens;
         input = ledger.inputTokens;
@@ -4743,122 +4653,9 @@ function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
     ...truncated ? { truncated: true } : {}
   };
 }
-function resolveParentIdFromLedger(convId, appDataDirs) {
-  if (!convId || !ID_RE.test(convId) || isUnsafeObjectKey(convId)) return "";
-  loadDiskCacheOnce(appDataDirs);
-  const self = indexMap.get(convId);
-  const direct = sanitizeParentId(self?.parentId, convId);
-  if (direct) return direct;
-  for (const [pid, s] of indexMap.entries()) {
-    if (pid !== convId && s.childIds?.includes(convId)) return pid;
-  }
-  return "";
-}
-function recordFailedIndex(id, mtime, size) {
-  failedIndexMap.delete(id);
-  failedIndexMap.set(id, { mtime, size });
-  if (failedIndexMap.size > MAX_CORPUS_SESSIONS) {
-    const oldest = failedIndexMap.keys().next().value;
-    if (oldest !== void 0) failedIndexMap.delete(oldest);
-  }
-}
-function isKnownFailedIndex(id, mtime, size) {
-  const prev = failedIndexMap.get(id);
-  return Boolean(prev && prev.mtime === mtime && prev.size === size);
-}
-function flushDiskCache(targetPath) {
-  if (pendingLegacyMigration.size > 0) {
-    diskSaveDeferredForLegacy = true;
-    return;
-  }
-  const p = targetPath || cacheFilePath();
-  if (diskWriteInFlight) {
-    diskWritePendingPath = p;
-    return;
-  }
-  diskWriteInFlight = true;
-  diskWritePendingPath = null;
-  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq}.tmp`;
-  try {
-    mkdirSync(dirname3(p), { recursive: true, mode: 448 });
-    const sessions = /* @__PURE__ */ Object.create(null);
-    const liveEntries = [];
-    const deletedEntries = [];
-    for (const entry of indexMap.entries()) {
-      if (entry[1].deletedAt) deletedEntries.push(entry);
-      else liveEntries.push(entry);
-    }
-    liveEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-    deletedEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
-    for (const [k, v] of liveEntries.slice(0, MAX_CORPUS_SESSIONS)) {
-      if (!isUnsafeObjectKey(k)) sessions[k] = v;
-    }
-    for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
-      if (!isUnsafeObjectKey(k)) sessions[k] = v;
-    }
-    const payload = JSON.stringify({ version: 12, sessions });
-    const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
-    })).finally(() => {
-      diskWriteInFlight = false;
-      if (diskWritePromise === run) diskWritePromise = null;
-      const nextPath = diskWritePendingPath;
-      diskWritePendingPath = null;
-      if (nextPath) flushDiskCache(nextPath);
-    });
-    diskWritePromise = run;
-  } catch {
-    diskWriteInFlight = false;
-  }
-}
-function saveDiskCache(delayMs = 50) {
-  if (pendingLegacyMigration.size > 0) {
-    diskSaveDeferredForLegacy = true;
-    return;
-  }
-  pendingSavePath = cacheFilePath();
-  const nextDue = Date.now() + delayMs;
-  if (diskSaveTimer) {
-    if (nextDue >= diskSaveDueAt) return;
-    clearTimeout(diskSaveTimer);
-    diskSaveTimer = null;
-  }
-  diskSaveDueAt = nextDue;
-  diskSaveTimer = setTimeout(() => {
-    const p = pendingSavePath || cacheFilePath();
-    diskSaveTimer = null;
-    diskSaveDueAt = 0;
-    pendingSavePath = null;
-    flushDiskCache(p);
-  }, delayMs);
-  diskSaveTimer.unref?.();
-}
-function setIndexMapEntry(id, summary) {
-  indexMap.delete(id);
-  indexMap.set(id, summary);
-  if (indexMap.size > INDEX_MAP_MAX) {
-    let oldestDelKey;
-    let oldestDelTs = Infinity;
-    let oldestKey;
-    let oldestTs = Infinity;
-    for (const [k, v] of indexMap.entries()) {
-      if (v.deletedAt && v.updatedAt < oldestDelTs) {
-        oldestDelTs = v.updatedAt;
-        oldestDelKey = k;
-      }
-      if (v.updatedAt < oldestTs) {
-        oldestTs = v.updatedAt;
-        oldestKey = k;
-      }
-    }
-    const victim = oldestDelKey ?? oldestKey;
-    if (victim !== void 0) indexMap.delete(victim);
-  }
-}
-function sanitizeParentId(raw, selfId) {
-  if (!raw || raw === selfId || !ID_RE.test(raw) || isUnsafeObjectKey(raw)) return "";
-  return raw;
-}
-function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
+
+// src/server/insightsSessionStats.ts
+function computeIndexedSessionStats(snap, mtime) {
   const daily = /* @__PURE__ */ Object.create(null);
   const hourly = /* @__PURE__ */ Object.create(null);
   const getDay = (day) => {
@@ -5226,6 +5023,23 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     }
   }
   const billedSlices = sessionSlices;
+  return {
+    daily,
+    hourly,
+    skills,
+    skillTokens,
+    tools,
+    toolTokens,
+    cmds,
+    cmdDurationMs,
+    models,
+    billedSlices,
+    cacheSurvival: sessionSurvival,
+    sessionTimedOutput
+  };
+}
+function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
+  const stats = computeIndexedSessionStats(snap, mtime);
   const lastUserNode = [...snap.nodes].reverse().find((n) => n.cat === "user" && n.preview);
   const firstSnippet = peekConversationPromptSnippet(appData, id);
   const createdMs = snap.summary.firstTimestamp ? Date.parse(snap.summary.firstTimestamp) : mtime;
@@ -5281,7 +5095,7 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     inputTokens: snap.summary.sessionInputTokens,
     cacheReadTokens: snap.summary.sessionCacheReadTokens,
     outputTokens: snap.summary.totalOutputTokens,
-    timedOutputTokens: snap.timing.timedOutputTokens ?? sessionTimedOutput,
+    timedOutputTokens: snap.timing.timedOutputTokens ?? stats.sessionTimedOutput,
     currentPromptTokens: snap.summary.currentPromptTokens,
     contextWindow: snap.summary.contextWindow,
     cacheHitRate: snap.summary.sessionCacheHitRate,
@@ -5295,7 +5109,7 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     llmCalls: snap.timing.llmCalls,
     toolCalls: snap.counts.toolCalls,
     breakdown: snap.current,
-    billedSlices,
+    billedSlices: stats.billedSlices,
     lastUser: lastUserNode?.preview || "",
     firstSnippet,
     workspaceRoot: wsRoot,
@@ -5305,291 +5119,28 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
     ...isSubagent ? { isSubagent: true } : {},
     ...parentId ? { parentId } : {},
     ...childIds.length > 0 ? { childIds } : {},
-    daily,
-    hourly,
-    skills,
-    skillTokens,
-    tools,
-    toolTokens,
-    cmds,
-    cmdDurationMs,
-    models,
-    cacheSurvival: sessionSurvival
+    daily: stats.daily,
+    hourly: stats.hourly,
+    skills: stats.skills,
+    skillTokens: stats.skillTokens,
+    tools: stats.tools,
+    toolTokens: stats.toolTokens,
+    cmds: stats.cmds,
+    cmdDurationMs: stats.cmdDurationMs,
+    models: stats.models,
+    cacheSurvival: stats.cacheSurvival
   };
 }
-function indexSingleSession(appData, id, mtime, size, force = false) {
-  const existing = indexMap.get(id);
-  if (!force && existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
-    return existing;
-  }
-  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
-  if (!snap) return null;
-  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing);
-  failedIndexMap.delete(id);
-  setIndexMapEntry(id, summary);
-  return summary;
-}
-var SYNC_DISK_DEBOUNCE_MS = 6e3;
-function syncSessionIntoInsights(appData, id, snap, mtime, size, appDataDirs) {
-  if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
-  loadDiskCacheOnce(appDataDirs);
-  const existing = indexMap.get(id);
-  if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
-    const meta = peekCachedConvMeta(id);
-    const wsRoot = snap.summary.workspaceRoot || existing.workspaceRoot || void 0;
-    let dirty = false;
-    if (wsRoot && existing.workspaceRoot !== wsRoot) {
-      existing.workspaceRoot = wsRoot;
-      dirty = true;
-    }
-    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
-    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
-    if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || proj.path && existing.projectPath !== proj.path || meta?.projectId && existing.projectId !== meta.projectId)) {
-      existing.projectName = proj.name;
-      if (proj.path) existing.projectPath = proj.path;
-      if (meta?.projectId) existing.projectId = meta.projectId;
-      dirty = true;
-    }
-    const metaParentId = sanitizeParentId(meta?.parentConversationId, id);
-    if (metaParentId) {
-      if (!existing.isSubagent) {
-        existing.isSubagent = true;
-        dirty = true;
-      }
-      if (existing.parentId !== metaParentId) {
-        existing.parentId = metaParentId;
-        dirty = true;
-      }
-    } else if (isKnownTopLevelConversation(id)) {
-      if (existing.isSubagent) {
-        delete existing.isSubagent;
-        dirty = true;
-      }
-      if (existing.parentId) {
-        delete existing.parentId;
-        dirty = true;
-      }
-    }
-    if (dirty) saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
-    return;
-  }
-  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing);
-  failedIndexMap.delete(id);
-  setIndexMapEntry(id, summary);
-  if (!existing || existing.deletedAt) {
-    invalidateConversationDirCache();
-  }
-  saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
-}
-function areBrainsReadable(appDataDirs) {
-  let foundAny = false;
-  for (const d of appDataDirs) {
-    const brainDir = join6(d, "brain");
-    if (!existsSync3(brainDir)) continue;
-    try {
-      if (!statSync5(brainDir).isDirectory()) return false;
-      accessSync(brainDir, constants.R_OK);
-      foundAny = true;
-    } catch {
-      return false;
-    }
-  }
-  return foundAny;
-}
-function reconcileDeletedSessions(appDataDirs, allDiskIds, nowMs = Date.now()) {
-  if (!areBrainsReadable(appDataDirs)) return false;
-  let changed = reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs);
-  for (const [id, s] of indexMap.entries()) {
-    if (!allDiskIds.has(id)) {
-      if (appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) {
-        allDiskIds.add(id);
-        if (s.deletedAt) {
-          delete s.deletedAt;
-          s.mtime = 0;
-          s.size = 0;
-          changed = true;
-        }
-        continue;
-      }
-      if (!s.deletedAt || s.lastUser || s.firstSnippet) {
-        s.deletedAt = s.deletedAt || nowMs;
-        s.lastUser = "";
-        s.firstSnippet = "";
-        changed = true;
-      }
-    } else if (s.deletedAt) {
-      delete s.deletedAt;
-      s.mtime = 0;
-      s.size = 0;
-      changed = true;
-    }
-  }
-  return changed;
-}
-function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
-  loadDiskCacheOnce(appDataDirs);
-  if (force) {
-    if (!skipIds?.size) {
-      failedIndexMap.clear();
-    } else {
-      for (const id of [...failedIndexMap.keys()]) {
-        if (!skipIds.has(id)) failedIndexMap.delete(id);
-      }
-    }
-  }
-  if (backfillState.running) {
-    if (force) {
-      backfillGen++;
-      backfillPendingRecheck = null;
-      if (backfillTimer) {
-        clearTimeout(backfillTimer);
-        backfillTimer = null;
-      }
-      backfillState.running = false;
-    } else {
-      backfillPendingRecheck = { dirs: [...appDataDirs], force: false };
-      return;
-    }
-  }
-  const allDiscovered = listRecentConversations(appDataDirs, 0);
-  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
-  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
-  backfillState.total = discovered.length;
-  const deletedChanged = reconcileDeletedSessions(appDataDirs, allDiskIds);
-  const stale = discovered.filter((d) => {
-    if (skipIds?.has(d.id)) return false;
-    if (force) return true;
-    if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
-    const hit = indexMap.get(d.id);
-    return !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
-  });
-  if (stale.length === 0) {
-    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
-    backfillState.lastUpdated = Date.now();
-    if (deletedChanged) saveDiskCache();
-    return;
-  }
-  backfillState.running = true;
-  const myGen = ++backfillGen;
-  if (backfillTimer) {
-    clearTimeout(backfillTimer);
-    backfillTimer = null;
-  }
-  let cursor = 0;
-  const step = () => {
-    backfillTimer = null;
-    if (myGen !== backfillGen) return;
-    try {
-      const end = Math.min(cursor + SLICE_BATCH, stale.length);
-      for (let i = cursor; i < end; i++) {
-        if (myGen !== backfillGen) return;
-        const item = stale[i];
-        try {
-          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
-          if (!indexed) recordFailedIndex(item.id, item.mtime, item.size);
-        } catch {
-          recordFailedIndex(item.id, item.mtime, item.size);
-        }
-      }
-      if (myGen !== backfillGen) return;
-      cursor = end;
-      backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
-      backfillState.lastUpdated = Date.now();
-      if (cursor < stale.length) {
-        backfillTimer = setTimeout(step, 30);
-        backfillTimer.unref?.();
-      } else {
-        backfillState.running = false;
-        saveDiskCache();
-        const recheck = backfillPendingRecheck;
-        backfillPendingRecheck = null;
-        if (recheck) {
-          triggerInsightsBackfill(recheck.dirs, recheck.force);
-        }
-      }
-    } catch {
-      if (myGen === backfillGen) backfillState.running = false;
-    }
-  };
-  backfillTimer = setTimeout(step, 30);
-  backfillTimer.unref?.();
-}
-function dateDaysAgo(daysAgo, now = /* @__PURE__ */ new Date()) {
-  const d = new Date(now.getTime());
-  d.setHours(0, 0, 0, 0);
-  d.setDate(d.getDate() - daysAgo);
-  return toLocalDateKey(d.getTime());
-}
-function isValidDateKey(s) {
-  if (!s || !DATE_KEY_RE.test(s)) return false;
-  const d = /* @__PURE__ */ new Date(`${s}T00:00:00`);
-  return Number.isFinite(d.getTime()) && toLocalDateKey(d.getTime()) === s;
-}
-function resolveRange(preset, customFrom, customTo, now = /* @__PURE__ */ new Date()) {
-  const today = dateDaysAgo(0, now);
-  if (preset === "today") return { from: today, to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === "7d") return { from: dateDaysAgo(6, now), to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === "30d") return { from: dateDaysAgo(29, now), to: today, sliceByDay: true, isCustomValid: false };
-  if (preset === "custom" && isValidDateKey(customFrom) && isValidDateKey(customTo)) {
-    const [from, to] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
-    return { from, to, sliceByDay: true, isCustomValid: true };
-  }
-  return { from: "2000-01-01", to: today, sliceByDay: false, isCustomValid: false };
-}
-function buildInsightsSnapshot(appDataDirs, opts = {}) {
-  const now = /* @__PURE__ */ new Date();
-  loadDiskCacheOnce(appDataDirs);
-  const force = opts.forceRefresh === true;
-  if (force) {
-    invalidateConversationDirCache();
-    failedIndexMap.clear();
-  }
-  const allDiscovered = listRecentConversations(appDataDirs, 0);
-  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
-  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
-  backfillState.total = discovered.length;
-  let quickIndexed = 0;
-  let quickSucceeded = 0;
-  const freshlyIndexed = /* @__PURE__ */ new Set();
-  for (const item of discovered) {
-    if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
-    const hit = indexMap.get(item.id);
-    if (force || !hit || Boolean(hit.deletedAt) || hit.mtime !== item.mtime || hit.size !== item.size) {
-      if (quickIndexed < 4) {
-        try {
-          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
-          if (indexed) quickSucceeded++;
-          else recordFailedIndex(item.id, item.mtime, item.size);
-        } catch {
-          recordFailedIndex(item.id, item.mtime, item.size);
-        }
-        freshlyIndexed.add(item.id);
-        quickIndexed++;
-      }
-    }
-  }
-  let cacheDirty = quickSucceeded > 0;
-  const hasReadableBrain = areBrainsReadable(appDataDirs);
-  if (reconcileDeletedSessions(appDataDirs, allDiskIds, now.getTime())) {
-    cacheDirty = true;
-  }
-  triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
-  const preset = opts.preset || "7d";
-  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to, now);
-  const convMetaMap = getAllCachedConvMeta();
-  const topReady = isTopLevelListLoaded();
-  const skillCatalog = getLocalSkillCatalog();
-  const inRange = [];
-  for (const s of indexMap.values()) {
-    const days = Object.keys(s.daily);
-    const hasOverlap = !sliceByDay ? true : days.length > 0 ? days.some((d) => d >= from && d <= to) : toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to;
-    if (hasOverlap) inRange.push(s);
-  }
+
+// src/server/insightsSeries.ts
+function resolveSubagentOwnership(params) {
+  const { indexMap: indexMap2, allDiskIds, hasReadableBrain, convMetaMap, topReady, detectSubagent } = params;
+  let cacheDirty = false;
   const deletedIds = /* @__PURE__ */ new Set();
   const knownTopLevelIds = /* @__PURE__ */ new Set();
   const subagentIds = /* @__PURE__ */ new Set();
   const directParentMap = /* @__PURE__ */ new Map();
-  for (const [id, s] of indexMap.entries()) {
+  for (const [id, s] of indexMap2.entries()) {
     const isDeleted = Boolean(s.deletedAt) || hasReadableBrain && !allDiskIds.has(id);
     if (isDeleted) deletedIds.add(id);
     const meta = isDeleted ? void 0 : convMetaMap.get(id);
@@ -5611,7 +5162,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         s.parentId = metaParentId;
         cacheDirty = true;
       } else if (!isDeleted && !s.parentId) {
-        const diskInfo = detectSubagentFromDisk(appDataDirs, id, s.mtime);
+        const diskInfo = detectSubagent(id, s.mtime);
         const diskParent = sanitizeParentId(diskInfo.parentId, id);
         if (diskParent) {
           s.parentId = diskParent;
@@ -5619,7 +5170,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
         }
       }
     } else if (!isDeleted) {
-      const diskInfo = !metaParentId && !isKnownTopLevel && !meta?.title && !s.firstSnippet && !s.lastUser ? detectSubagentFromDisk(appDataDirs, id, s.mtime) : { isSubagent: false, parentId: "" };
+      const diskInfo = !metaParentId && !isKnownTopLevel && !meta?.title && !s.firstSnippet && !s.lastUser ? detectSubagent(id, s.mtime) : { isSubagent: false, parentId: "" };
       const confirmedSubagent = Boolean(metaParentId) || diskInfo.isSubagent;
       if (confirmedSubagent) {
         s.isSubagent = true;
@@ -5638,7 +5189,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       directParentMap.set(id, directParent);
     }
   }
-  for (const [pid, ps] of indexMap.entries()) {
+  for (const [pid, ps] of indexMap2.entries()) {
     if (!ps.childIds || ps.childIds.length === 0) continue;
     for (const rawCid of ps.childIds) {
       const cid = sanitizeParentId(rawCid, pid);
@@ -5646,7 +5197,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       if (!directParentMap.has(cid)) {
         directParentMap.set(cid, pid);
       }
-      const child = indexMap.get(cid);
+      const child = indexMap2.get(cid);
       if (child) {
         if (!subagentIds.has(cid)) {
           subagentIds.add(cid);
@@ -5673,12 +5224,12 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       }
       if (!next || visited.has(next)) break;
       visited.add(next);
-      if (indexMap.has(next) && !subagentIds.has(next)) {
+      if (indexMap2.has(next) && !subagentIds.has(next)) {
         return deletedIds.has(next) ? { kind: "deleted", ownerId: next } : { kind: "live", ownerId: next };
       }
-      if (!indexMap.has(next)) {
+      if (!indexMap2.has(next)) {
         const metaRoot = sanitizeParentId(convMetaMap.get(cur)?.rootConversationId, cur);
-        if (metaRoot && metaRoot !== next && !visited.has(metaRoot) && indexMap.has(metaRoot) && !subagentIds.has(metaRoot)) {
+        if (metaRoot && metaRoot !== next && !visited.has(metaRoot) && indexMap2.has(metaRoot) && !subagentIds.has(metaRoot)) {
           return deletedIds.has(metaRoot) ? { kind: "deleted", ownerId: metaRoot } : { kind: "live", ownerId: metaRoot };
         }
       }
@@ -5690,9 +5241,20 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   for (const subId of subagentIds) {
     subOwnerMap.set(subId, resolveSubagentOwner(subId));
   }
+  return {
+    deletedIds,
+    knownTopLevelIds,
+    subagentIds,
+    directParentMap,
+    subOwnerMap,
+    cacheDirty
+  };
+}
+function buildInsightsTimeSeries(params) {
+  const { indexMap: indexMap2, subagentIds, subOwnerMap, preset, from, to, isCustomValid, now } = params;
   const dayAgg = /* @__PURE__ */ new Map();
   const hourAgg = /* @__PURE__ */ new Map();
-  for (const [id, s] of indexMap.entries()) {
+  for (const [id, s] of indexMap2.entries()) {
     const isSub = subagentIds.has(id);
     const owner = isSub ? subOwnerMap.get(id) : void 0;
     for (const [day, d] of Object.entries(s.daily)) {
@@ -5878,6 +5440,136 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     });
     hmCur.setDate(hmCur.getDate() + 1);
   }
+  return {
+    daily7,
+    trend,
+    trendUnit,
+    trendTruncated,
+    heatmap56,
+    heatmap
+  };
+}
+function projectPathOf(proj) {
+  if (!proj.path) return void 0;
+  return canonicalProjectPathFromWorkspaceRoot(proj.path) || proj.path;
+}
+function projectKeyOf(proj) {
+  return projectPathOf(proj) || proj.id || proj.name;
+}
+function disambiguateProjectNames(entries) {
+  const byName = /* @__PURE__ */ new Map();
+  for (const e of entries) {
+    const list = byName.get(e.name) || [];
+    list.push(e);
+    byName.set(e.name, list);
+  }
+  const out = /* @__PURE__ */ new Map();
+  for (const [baseName, group] of byName.entries()) {
+    if (group.length <= 1) {
+      if (group[0]) out.set(group[0].key, baseName);
+      continue;
+    }
+    const segs = group.map((e) => e.path ? e.path.replace(/\/+$/, "").split("/").filter(Boolean) : []);
+    for (let i = 0; i < group.length; i++) {
+      const e = group[i];
+      const s = segs[i];
+      if (s.length < 2) {
+        out.set(e.key, `${baseName} (${e.key.slice(0, 6)})`);
+        continue;
+      }
+      let depth = 2;
+      while (depth < s.length) {
+        const cand = s.slice(-depth).join("/");
+        const dup = segs.some(
+          (other, j) => j !== i && other.length >= depth && other.slice(-depth).join("/") === cand
+        );
+        if (!dup) break;
+        depth++;
+      }
+      out.set(e.key, s.slice(-depth).join("/"));
+    }
+  }
+  return out;
+}
+function createCacheSurvivalAccumulator() {
+  const survivalByFamily = /* @__PURE__ */ Object.create(null);
+  const survivalAll = /* @__PURE__ */ Object.create(null);
+  let survivalTotal = 0;
+  const merge = (src) => {
+    if (!src) return;
+    for (const [fam, bMap] of Object.entries(src)) {
+      if (isUnsafeObjectKey(fam) || !CACHE_SURVIVAL_FAMILY_SET.has(fam) || !isPlainObj(bMap)) continue;
+      for (const [bKey, tuple] of Object.entries(bMap)) {
+        if (isUnsafeObjectKey(bKey) || !CACHE_SURVIVAL_BUCKET_KEY_SET.has(bKey) || !Array.isArray(tuple) || tuple.length !== 3) {
+          continue;
+        }
+        const tot = Number(tuple[0]) || 0;
+        const alive = Number(tuple[1]) || 0;
+        const zero = Number(tuple[2]) || 0;
+        if (tot <= 0) continue;
+        survivalTotal += tot;
+        addSurvivalTuple(
+          survivalByFamily,
+          fam,
+          bKey,
+          tot,
+          alive,
+          zero
+        );
+        const curAll = Object.prototype.hasOwnProperty.call(survivalAll, bKey) ? survivalAll[bKey] : void 0;
+        if (curAll) {
+          curAll[0] += tot;
+          curAll[1] += alive;
+          curAll[2] += zero;
+        } else {
+          survivalAll[bKey] = [tot, alive, zero];
+        }
+      }
+    }
+  };
+  const finalize = () => {
+    const survivalByModel = [];
+    for (const fam of CACHE_SURVIVAL_FAMILIES) {
+      const famMap = Object.prototype.hasOwnProperty.call(survivalByFamily, fam) ? survivalByFamily[fam] : void 0;
+      if (!famMap) continue;
+      let famTotal = 0;
+      for (const tuple of Object.values(famMap)) famTotal += tuple[0];
+      if (famTotal <= 0) continue;
+      survivalByModel.push({
+        family: fam,
+        label: CACHE_SURVIVAL_FAMILY_LABEL[fam],
+        total: famTotal,
+        buckets: buildSurvivalBucketStats(famMap)
+      });
+    }
+    survivalByModel.sort((a, b) => b.total - a.total);
+    return {
+      minPrevCtxTokens: CACHE_SURVIVAL_MIN_PREV_CTX,
+      aliveThresholdPct: Math.round(CACHE_SURVIVAL_ALIVE_RATIO * 100),
+      total: survivalTotal,
+      all: buildSurvivalBucketStats(survivalAll),
+      byModel: survivalByModel
+    };
+  };
+  return { merge, finalize };
+}
+
+// src/server/insightsAggregate.ts
+function aggregateInsightsRange(params) {
+  const {
+    indexMap: indexMap2,
+    inRange,
+    sliceByDay,
+    from,
+    to,
+    currentConvId,
+    deletedIds,
+    subagentIds,
+    subOwnerMap,
+    convMetaMap,
+    skillCatalog
+  } = params;
+  let cacheDirty = false;
   let billedTokens = 0;
   let subagentBilledTokens = 0;
   let deletedBilledTokens = 0;
@@ -5910,81 +5602,13 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     answers: 0
   };
   const projMap = /* @__PURE__ */ new Map();
-  const projectPathOf = (proj) => {
-    if (!proj.path) return void 0;
-    return canonicalProjectPathFromWorkspaceRoot(proj.path) || proj.path;
-  };
-  const projectKeyOf = (proj) => {
-    return projectPathOf(proj) || proj.id || proj.name;
-  };
-  const disambiguateProjectNames = (entries) => {
-    const byName = /* @__PURE__ */ new Map();
-    for (const e of entries) {
-      const list = byName.get(e.name) || [];
-      list.push(e);
-      byName.set(e.name, list);
-    }
-    const out = /* @__PURE__ */ new Map();
-    for (const [baseName, group] of byName.entries()) {
-      if (group.length <= 1) {
-        if (group[0]) out.set(group[0].key, baseName);
-        continue;
-      }
-      const segs = group.map((e) => e.path ? e.path.replace(/\/+$/, "").split("/").filter(Boolean) : []);
-      for (let i = 0; i < group.length; i++) {
-        const e = group[i];
-        const s = segs[i];
-        if (s.length < 2) {
-          out.set(e.key, `${baseName} (${e.key.slice(0, 6)})`);
-          continue;
-        }
-        let depth = 2;
-        while (depth < s.length) {
-          const cand = s.slice(-depth).join("/");
-          const dup = segs.some(
-            (other, j) => j !== i && other.length >= depth && other.slice(-depth).join("/") === cand
-          );
-          if (!dup) break;
-          depth++;
-        }
-        out.set(e.key, s.slice(-depth).join("/"));
-      }
-    }
-    return out;
-  };
   const skillMap = /* @__PURE__ */ new Map();
   const toolMap = /* @__PURE__ */ new Map();
   const cmdMap = /* @__PURE__ */ new Map();
   const modelMap = /* @__PURE__ */ new Map();
   const catSessionsMap = /* @__PURE__ */ new Map();
-  const survivalByFamily = /* @__PURE__ */ Object.create(null);
-  const survivalAll = /* @__PURE__ */ Object.create(null);
-  let survivalTotal = 0;
-  const mergeCacheSurvival = (src) => {
-    if (!src) return;
-    for (const [fam, bMap] of Object.entries(src)) {
-      if (isUnsafeObjectKey(fam) || !CACHE_SURVIVAL_FAMILY_SET.has(fam) || !isPlainObj(bMap)) continue;
-      for (const [bKey, tuple] of Object.entries(bMap)) {
-        if (isUnsafeObjectKey(bKey) || !CACHE_SURVIVAL_BUCKET_KEY_SET.has(bKey) || !Array.isArray(tuple) || tuple.length !== 3) {
-          continue;
-        }
-        const tot = Number(tuple[0]) || 0;
-        const alive = Number(tuple[1]) || 0;
-        const zero = Number(tuple[2]) || 0;
-        if (tot <= 0) continue;
-        survivalTotal += tot;
-        addSurvivalTuple(survivalByFamily, fam, bKey, tot, alive, zero);
-        const curAll = Object.prototype.hasOwnProperty.call(survivalAll, bKey) ? survivalAll[bKey] : void 0;
-        if (curAll) {
-          curAll[0] += tot;
-          curAll[1] += alive;
-          curAll[2] += zero;
-        } else {
-          survivalAll[bKey] = [tot, alive, zero];
-        }
-      }
-    }
-  };
+  const survivalAcc = createCacheSurvivalAccumulator();
+  const mergeCacheSurvival = survivalAcc.merge;
   const sessions = [];
   const mergeModels = (src, sessModels) => {
     if (!src) return;
@@ -6197,12 +5821,12 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     }
     let effProj = info.proj;
     if (isSubagent && owner?.kind === "live") {
-      const ownerSummary = indexMap.get(owner.ownerId);
+      const ownerSummary = indexMap2.get(owner.ownerId);
       if (ownerSummary) {
         effProj = getResolvedMeta(ownerSummary, false).proj;
       }
     } else if (isSubagent && owner?.kind === "deleted" && effProj.id === "__unlinked__") {
-      const ownerSummary = indexMap.get(owner.ownerId);
+      const ownerSummary = indexMap2.get(owner.ownerId);
       if (ownerSummary) {
         const ownerProj = getResolvedMeta(ownerSummary, true).proj;
         if (ownerProj.id !== "__unlinked__") effProj = ownerProj;
@@ -6303,7 +5927,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   }
   for (const ownerId of rollupByOwner.keys()) {
     if (liveMainMap.has(ownerId)) continue;
-    const ownerSummary = indexMap.get(ownerId);
+    const ownerSummary = indexMap2.get(ownerId);
     if (!ownerSummary || deletedIds.has(ownerId) || subagentIds.has(ownerId)) continue;
     const info = getResolvedMeta(ownerSummary, false);
     const ownerProjKey = projectKeyOf(info.proj);
@@ -6394,7 +6018,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       updatedAt: hasRollup ? Math.max(s.updatedAt, rollup.latestUpdatedAt) : s.updatedAt,
       running: running || Boolean(hasRollup && rollup.running),
       archived,
-      isCurrent: s.id === opts.currentConvId,
+      isCurrent: s.id === currentConvId,
       model: s.model,
       shortModel: s.shortModel,
       turns: entry.turns,
@@ -6470,39 +6094,8 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   for (const [key, list] of catSessionsMap.entries()) {
     categoryTopSessions[key] = list.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
   }
-  const survivalByModel = [];
-  for (const fam of CACHE_SURVIVAL_FAMILIES) {
-    const famMap = Object.prototype.hasOwnProperty.call(survivalByFamily, fam) ? survivalByFamily[fam] : void 0;
-    if (!famMap) continue;
-    let famTotal = 0;
-    for (const tuple of Object.values(famMap)) famTotal += tuple[0];
-    if (famTotal <= 0) continue;
-    survivalByModel.push({
-      family: fam,
-      label: CACHE_SURVIVAL_FAMILY_LABEL[fam],
-      total: famTotal,
-      buckets: buildSurvivalBucketStats(famMap)
-    });
-  }
-  survivalByModel.sort((a, b) => b.total - a.total);
-  const cacheSurvival = {
-    minPrevCtxTokens: CACHE_SURVIVAL_MIN_PREV_CTX,
-    aliveThresholdPct: Math.round(CACHE_SURVIVAL_ALIVE_RATIO * 100),
-    total: survivalTotal,
-    all: buildSurvivalBucketStats(survivalAll),
-    byModel: survivalByModel
-  };
-  if (cacheDirty) saveDiskCache();
-  const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
-  backfillState.indexed = indexedCount;
+  const cacheSurvival = survivalAcc.finalize();
   return {
-    range: { preset, from, to },
-    backfill: {
-      total: backfillState.total,
-      indexed: indexedCount,
-      running: backfillState.running,
-      lastUpdated: backfillState.lastUpdated
-    },
     kpis: {
       sessions: activeSessions + archivedSessions + deletedSessions,
       activeSessions,
@@ -6523,12 +6116,6 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
       llmCalls,
       compactions
     },
-    daily7,
-    trend,
-    trendUnit,
-    ...trendTruncated ? { trendTruncated: true } : {},
-    heatmap56,
-    heatmap,
     tokenBreakdown: RING_ORDER.map((key) => ({ key, value: sliceTotals[key] })),
     timing: {
       activeMs,
@@ -6555,7 +6142,559 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
     models,
     categoryTopSessions,
     cacheSurvival,
-    sessions
+    sessions,
+    cacheDirty
+  };
+}
+
+// src/server/insights.ts
+var MAX_CORPUS_SESSIONS = 250;
+var MAX_DELETED_SESSIONS = 500;
+var INDEX_MAP_MAX = MAX_CORPUS_SESSIONS + MAX_DELETED_SESSIONS;
+var SLICE_BATCH = 2;
+var indexMap = /* @__PURE__ */ new Map();
+var backfillState = {
+  total: 0,
+  indexed: 0,
+  running: false,
+  lastUpdated: 0,
+  loadedDisk: false
+};
+function cacheFilePath(version = 12) {
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join7(homedir4(), ".cache", "agy-context");
+  return join7(dir, `insights-cache.v${version}.json`);
+}
+var pendingLegacyMigration = /* @__PURE__ */ new Map();
+var diskSaveDeferredForLegacy = false;
+function reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs = Date.now()) {
+  if (pendingLegacyMigration.size === 0 || !areBrainsReadable(appDataDirs)) return false;
+  let changed = false;
+  for (const [id, clean] of pendingLegacyMigration.entries()) {
+    if (indexMap.has(id)) continue;
+    if (allDiskIds?.has(id) || appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) continue;
+    clean.deletedAt = nowMs;
+    clean.lastUser = "";
+    clean.firstSnippet = "";
+    setIndexMapEntry(id, clean);
+    changed = true;
+  }
+  pendingLegacyMigration.clear();
+  const wasDeferred = diskSaveDeferredForLegacy;
+  diskSaveDeferredForLegacy = false;
+  return changed || wasDeferred;
+}
+function loadDiskCacheOnce(appDataDirs) {
+  if (backfillState.loadedDisk) {
+    if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
+      saveDiskCache();
+    }
+    return;
+  }
+  backfillState.loadedDisk = true;
+  const p = cacheFilePath(12);
+  try {
+    if (existsSync4(p)) {
+      const parsed = JSON.parse(readFileSync5(p, "utf-8"));
+      if (parsed?.version === 12 && isPlainObj(parsed.sessions)) {
+        for (const [id, entry] of Object.entries(parsed.sessions)) {
+          if (isUnsafeObjectKey(id)) continue;
+          const clean = sanitizeLoadedSession(id, entry);
+          if (clean) indexMap.set(id, clean);
+        }
+      }
+      return;
+    }
+    for (const legacyVer of [11, 10, 9, 8, 7]) {
+      const legacyPath = cacheFilePath(legacyVer);
+      if (!existsSync4(legacyPath)) continue;
+      try {
+        const legacy = JSON.parse(readFileSync5(legacyPath, "utf-8"));
+        if (legacy?.version !== legacyVer || !isPlainObj(legacy.sessions)) continue;
+        let migrated = 0;
+        for (const [id, entry] of Object.entries(legacy.sessions)) {
+          if (isUnsafeObjectKey(id)) continue;
+          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, legacyVer <= 10, true);
+          if (!clean) continue;
+          if (clean.deletedAt && clean.deletedAt > 0) {
+            indexMap.set(id, clean);
+            migrated++;
+          } else {
+            pendingLegacyMigration.set(id, clean);
+          }
+        }
+        if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
+          migrated++;
+        }
+        if (migrated > 0) saveDiskCache();
+        return;
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+var diskSaveTimer = null;
+var diskSaveDueAt = 0;
+var pendingSavePath = null;
+var diskWriteInFlight = false;
+var diskWritePendingPath = null;
+var diskWriteSeq = 0;
+var diskWritePromise = null;
+var backfillTimer = null;
+var backfillGen = 0;
+var backfillPendingRecheck = null;
+var failedIndexMap = /* @__PURE__ */ new Map();
+var subagentHintCache = /* @__PURE__ */ new Map();
+function detectSubagentFromDisk(appDataDirs, id, mtime) {
+  const cached = subagentHintCache.get(id);
+  if (cached && cached.mtime === mtime) return { isSubagent: cached.isSubagent, parentId: cached.parentId };
+  let detected = false;
+  let parentId = "";
+  for (const dir of appDataDirs) {
+    const info = peekConversationSubagentInfo(dir, id);
+    if (info.isSubagent) {
+      detected = true;
+      parentId = info.parentId;
+      break;
+    }
+  }
+  subagentHintCache.delete(id);
+  subagentHintCache.set(id, { mtime, isSubagent: detected, parentId });
+  if (subagentHintCache.size > MAX_CORPUS_SESSIONS * 2) {
+    const oldest = subagentHintCache.keys().next().value;
+    if (oldest !== void 0) subagentHintCache.delete(oldest);
+  }
+  return { isSubagent: detected, parentId };
+}
+function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
+  if (!rootId || !ID_RE.test(rootId) || isUnsafeObjectKey(rootId)) return void 0;
+  loadDiskCacheOnce(appDataDirs);
+  return summarizeSessionSubagentUsageFromLedger(appDataDirs, rootId, rootSnap, indexMap);
+}
+function resolveParentIdFromLedger(convId, appDataDirs) {
+  if (!convId || !ID_RE.test(convId) || isUnsafeObjectKey(convId)) return "";
+  loadDiskCacheOnce(appDataDirs);
+  const self = indexMap.get(convId);
+  const direct = sanitizeParentId(self?.parentId, convId);
+  if (direct) return direct;
+  for (const [pid, s] of indexMap.entries()) {
+    if (pid !== convId && s.childIds?.includes(convId)) return pid;
+  }
+  return "";
+}
+function recordFailedIndex(id, mtime, size) {
+  failedIndexMap.delete(id);
+  failedIndexMap.set(id, { mtime, size });
+  if (failedIndexMap.size > MAX_CORPUS_SESSIONS) {
+    const oldest = failedIndexMap.keys().next().value;
+    if (oldest !== void 0) failedIndexMap.delete(oldest);
+  }
+}
+function isKnownFailedIndex(id, mtime, size) {
+  const prev = failedIndexMap.get(id);
+  return Boolean(prev && prev.mtime === mtime && prev.size === size);
+}
+function flushDiskCache(targetPath) {
+  if (pendingLegacyMigration.size > 0) {
+    diskSaveDeferredForLegacy = true;
+    return;
+  }
+  const p = targetPath || cacheFilePath();
+  if (diskWriteInFlight) {
+    diskWritePendingPath = p;
+    return;
+  }
+  diskWriteInFlight = true;
+  diskWritePendingPath = null;
+  const tmp = `${p}.${process.pid}.${Date.now()}.${++diskWriteSeq}.tmp`;
+  try {
+    mkdirSync(dirname3(p), { recursive: true, mode: 448 });
+    const sessions = /* @__PURE__ */ Object.create(null);
+    const liveEntries = [];
+    const deletedEntries = [];
+    for (const entry of indexMap.entries()) {
+      if (entry[1].deletedAt) deletedEntries.push(entry);
+      else liveEntries.push(entry);
+    }
+    liveEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    deletedEntries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+    for (const [k, v] of liveEntries.slice(0, MAX_CORPUS_SESSIONS)) {
+      if (!isUnsafeObjectKey(k)) sessions[k] = v;
+    }
+    for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
+      if (!isUnsafeObjectKey(k)) sessions[k] = v;
+    }
+    const payload = JSON.stringify({ version: 12, sessions });
+    const run = writeFile(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename(tmp, p)).catch(() => unlink(tmp).catch(() => {
+    })).finally(() => {
+      diskWriteInFlight = false;
+      if (diskWritePromise === run) diskWritePromise = null;
+      const nextPath = diskWritePendingPath;
+      diskWritePendingPath = null;
+      if (nextPath) flushDiskCache(nextPath);
+    });
+    diskWritePromise = run;
+  } catch {
+    diskWriteInFlight = false;
+  }
+}
+function saveDiskCache(delayMs = 50) {
+  if (pendingLegacyMigration.size > 0) {
+    diskSaveDeferredForLegacy = true;
+    return;
+  }
+  pendingSavePath = cacheFilePath();
+  const nextDue = Date.now() + delayMs;
+  if (diskSaveTimer) {
+    if (nextDue >= diskSaveDueAt) return;
+    clearTimeout(diskSaveTimer);
+    diskSaveTimer = null;
+  }
+  diskSaveDueAt = nextDue;
+  diskSaveTimer = setTimeout(() => {
+    const p = pendingSavePath || cacheFilePath();
+    diskSaveTimer = null;
+    diskSaveDueAt = 0;
+    pendingSavePath = null;
+    flushDiskCache(p);
+  }, delayMs);
+  diskSaveTimer.unref?.();
+}
+function setIndexMapEntry(id, summary) {
+  indexMap.delete(id);
+  indexMap.set(id, summary);
+  if (indexMap.size > INDEX_MAP_MAX) {
+    let oldestDelKey;
+    let oldestDelTs = Infinity;
+    let oldestKey;
+    let oldestTs = Infinity;
+    for (const [k, v] of indexMap.entries()) {
+      if (v.deletedAt && v.updatedAt < oldestDelTs) {
+        oldestDelTs = v.updatedAt;
+        oldestDelKey = k;
+      }
+      if (v.updatedAt < oldestTs) {
+        oldestTs = v.updatedAt;
+        oldestKey = k;
+      }
+    }
+    const victim = oldestDelKey ?? oldestKey;
+    if (victim !== void 0) indexMap.delete(victim);
+  }
+}
+function indexSingleSession(appData, id, mtime, size, force = false) {
+  const existing = indexMap.get(id);
+  if (!force && existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+    return existing;
+  }
+  const snap = analyzeConversation(appData, id, { includeLocalConfig: false });
+  if (!snap) return null;
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing);
+  failedIndexMap.delete(id);
+  setIndexMapEntry(id, summary);
+  return summary;
+}
+var SYNC_DISK_DEBOUNCE_MS = 6e3;
+function syncSessionIntoInsights(appData, id, snap, mtime, size, appDataDirs) {
+  if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
+  loadDiskCacheOnce(appDataDirs);
+  const existing = indexMap.get(id);
+  if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+    const meta = peekCachedConvMeta(id);
+    const wsRoot = snap.summary.workspaceRoot || existing.workspaceRoot || void 0;
+    let dirty = false;
+    if (wsRoot && existing.workspaceRoot !== wsRoot) {
+      existing.workspaceRoot = wsRoot;
+      dirty = true;
+    }
+    if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
+    const proj = resolveProjectDisplay(meta?.projectId || existing.projectId, wsRoot, false);
+    if (proj.id !== "__unlinked__" && (!existing.projectName || existing.projectName !== proj.name || proj.path && existing.projectPath !== proj.path || meta?.projectId && existing.projectId !== meta.projectId)) {
+      existing.projectName = proj.name;
+      if (proj.path) existing.projectPath = proj.path;
+      if (meta?.projectId) existing.projectId = meta.projectId;
+      dirty = true;
+    }
+    const metaParentId = sanitizeParentId(meta?.parentConversationId, id);
+    if (metaParentId) {
+      if (!existing.isSubagent) {
+        existing.isSubagent = true;
+        dirty = true;
+      }
+      if (existing.parentId !== metaParentId) {
+        existing.parentId = metaParentId;
+        dirty = true;
+      }
+    } else if (isKnownTopLevelConversation(id)) {
+      if (existing.isSubagent) {
+        delete existing.isSubagent;
+        dirty = true;
+      }
+      if (existing.parentId) {
+        delete existing.parentId;
+        dirty = true;
+      }
+    }
+    if (dirty) saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+    return;
+  }
+  const summary = buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing);
+  failedIndexMap.delete(id);
+  setIndexMapEntry(id, summary);
+  if (!existing || existing.deletedAt) {
+    invalidateConversationDirCache();
+  }
+  saveDiskCache(SYNC_DISK_DEBOUNCE_MS);
+}
+function areBrainsReadable(appDataDirs) {
+  let foundAny = false;
+  for (const d of appDataDirs) {
+    const brainDir = join7(d, "brain");
+    if (!existsSync4(brainDir)) continue;
+    try {
+      if (!statSync5(brainDir).isDirectory()) return false;
+      accessSync(brainDir, constants.R_OK);
+      foundAny = true;
+    } catch {
+      return false;
+    }
+  }
+  return foundAny;
+}
+function reconcileDeletedSessions(appDataDirs, allDiskIds, nowMs = Date.now()) {
+  if (!areBrainsReadable(appDataDirs)) return false;
+  let changed = reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs);
+  for (const [id, s] of indexMap.entries()) {
+    if (!allDiskIds.has(id)) {
+      if (appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) {
+        allDiskIds.add(id);
+        if (s.deletedAt) {
+          delete s.deletedAt;
+          s.mtime = 0;
+          s.size = 0;
+          changed = true;
+        }
+        continue;
+      }
+      if (!s.deletedAt || s.lastUser || s.firstSnippet) {
+        s.deletedAt = s.deletedAt || nowMs;
+        s.lastUser = "";
+        s.firstSnippet = "";
+        changed = true;
+      }
+    } else if (s.deletedAt) {
+      delete s.deletedAt;
+      s.mtime = 0;
+      s.size = 0;
+      changed = true;
+    }
+  }
+  return changed;
+}
+function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
+  loadDiskCacheOnce(appDataDirs);
+  if (force) {
+    if (!skipIds?.size) {
+      failedIndexMap.clear();
+    } else {
+      for (const id of [...failedIndexMap.keys()]) {
+        if (!skipIds.has(id)) failedIndexMap.delete(id);
+      }
+    }
+  }
+  if (backfillState.running) {
+    if (force) {
+      backfillGen++;
+      backfillPendingRecheck = null;
+      if (backfillTimer) {
+        clearTimeout(backfillTimer);
+        backfillTimer = null;
+      }
+      backfillState.running = false;
+    } else {
+      backfillPendingRecheck = { dirs: [...appDataDirs], force: false };
+      return;
+    }
+  }
+  const allDiscovered = listRecentConversations(appDataDirs, 0);
+  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
+  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
+  backfillState.total = discovered.length;
+  const deletedChanged = reconcileDeletedSessions(appDataDirs, allDiskIds);
+  const stale = discovered.filter((d) => {
+    if (skipIds?.has(d.id)) return false;
+    if (force) return true;
+    if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
+    const hit = indexMap.get(d.id);
+    return !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
+  });
+  if (stale.length === 0) {
+    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+    backfillState.lastUpdated = Date.now();
+    if (deletedChanged) saveDiskCache();
+    return;
+  }
+  backfillState.running = true;
+  const myGen = ++backfillGen;
+  if (backfillTimer) {
+    clearTimeout(backfillTimer);
+    backfillTimer = null;
+  }
+  let cursor = 0;
+  const step = () => {
+    backfillTimer = null;
+    if (myGen !== backfillGen) return;
+    try {
+      const end = Math.min(cursor + SLICE_BATCH, stale.length);
+      for (let i = cursor; i < end; i++) {
+        if (myGen !== backfillGen) return;
+        const item = stale[i];
+        try {
+          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          if (!indexed) recordFailedIndex(item.id, item.mtime, item.size);
+        } catch {
+          recordFailedIndex(item.id, item.mtime, item.size);
+        }
+      }
+      if (myGen !== backfillGen) return;
+      cursor = end;
+      backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+      backfillState.lastUpdated = Date.now();
+      if (cursor < stale.length) {
+        backfillTimer = setTimeout(step, 30);
+        backfillTimer.unref?.();
+      } else {
+        backfillState.running = false;
+        saveDiskCache();
+        const recheck = backfillPendingRecheck;
+        backfillPendingRecheck = null;
+        if (recheck) {
+          triggerInsightsBackfill(recheck.dirs, recheck.force);
+        }
+      }
+    } catch {
+      if (myGen === backfillGen) backfillState.running = false;
+    }
+  };
+  backfillTimer = setTimeout(step, 30);
+  backfillTimer.unref?.();
+}
+function buildInsightsSnapshot(appDataDirs, opts = {}) {
+  const now = /* @__PURE__ */ new Date();
+  loadDiskCacheOnce(appDataDirs);
+  const force = opts.forceRefresh === true;
+  if (force) {
+    invalidateConversationDirCache();
+    failedIndexMap.clear();
+  }
+  const allDiscovered = listRecentConversations(appDataDirs, 0);
+  const allDiskIds = new Set(allDiscovered.map((d) => d.id));
+  const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
+  backfillState.total = discovered.length;
+  let quickIndexed = 0;
+  let quickSucceeded = 0;
+  const freshlyIndexed = /* @__PURE__ */ new Set();
+  for (const item of discovered) {
+    if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
+    const hit = indexMap.get(item.id);
+    if (force || !hit || Boolean(hit.deletedAt) || hit.mtime !== item.mtime || hit.size !== item.size) {
+      if (quickIndexed < 4) {
+        try {
+          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+          if (indexed) quickSucceeded++;
+          else recordFailedIndex(item.id, item.mtime, item.size);
+        } catch {
+          recordFailedIndex(item.id, item.mtime, item.size);
+        }
+        freshlyIndexed.add(item.id);
+        quickIndexed++;
+      }
+    }
+  }
+  let cacheDirty = quickSucceeded > 0;
+  const hasReadableBrain = areBrainsReadable(appDataDirs);
+  if (reconcileDeletedSessions(appDataDirs, allDiskIds, now.getTime())) {
+    cacheDirty = true;
+  }
+  triggerInsightsBackfill(appDataDirs, force, freshlyIndexed);
+  const preset = opts.preset || "7d";
+  const { from, to, sliceByDay, isCustomValid } = resolveRange(preset, opts.from, opts.to, now);
+  const convMetaMap = getAllCachedConvMeta();
+  const topReady = isTopLevelListLoaded();
+  const skillCatalog = getLocalSkillCatalog();
+  const inRange = [];
+  for (const s of indexMap.values()) {
+    const days = Object.keys(s.daily);
+    const hasOverlap = !sliceByDay ? true : days.length > 0 ? days.some((d) => d >= from && d <= to) : toLocalDateKey(s.updatedAt) >= from && toLocalDateKey(s.updatedAt) <= to;
+    if (hasOverlap) inRange.push(s);
+  }
+  const ownership = resolveSubagentOwnership({
+    indexMap,
+    allDiskIds,
+    hasReadableBrain,
+    convMetaMap,
+    topReady,
+    detectSubagent: (id, mtime) => detectSubagentFromDisk(appDataDirs, id, mtime)
+  });
+  if (ownership.cacheDirty) cacheDirty = true;
+  const series = buildInsightsTimeSeries({
+    indexMap,
+    subagentIds: ownership.subagentIds,
+    subOwnerMap: ownership.subOwnerMap,
+    preset,
+    from,
+    to,
+    isCustomValid,
+    now
+  });
+  const agg = aggregateInsightsRange({
+    indexMap,
+    inRange,
+    sliceByDay,
+    from,
+    to,
+    currentConvId: opts.currentConvId,
+    deletedIds: ownership.deletedIds,
+    subagentIds: ownership.subagentIds,
+    subOwnerMap: ownership.subOwnerMap,
+    convMetaMap,
+    skillCatalog
+  });
+  if (agg.cacheDirty) cacheDirty = true;
+  if (cacheDirty) saveDiskCache();
+  const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
+  backfillState.indexed = indexedCount;
+  return {
+    range: { preset, from, to },
+    backfill: {
+      total: backfillState.total,
+      indexed: indexedCount,
+      running: backfillState.running,
+      lastUpdated: backfillState.lastUpdated
+    },
+    kpis: agg.kpis,
+    daily7: series.daily7,
+    trend: series.trend,
+    trendUnit: series.trendUnit,
+    ...series.trendTruncated ? { trendTruncated: true } : {},
+    heatmap56: series.heatmap56,
+    heatmap: series.heatmap,
+    tokenBreakdown: agg.tokenBreakdown,
+    timing: agg.timing,
+    projects: agg.projects,
+    skills: agg.skills,
+    tools: agg.tools,
+    commands: agg.commands,
+    toolTokenTally: agg.toolTokenTally,
+    toolTokenTotal: agg.toolTokenTotal,
+    skillTokenTally: agg.skillTokenTally,
+    skillTokenTotal: agg.skillTokenTotal,
+    cmdDurationTally: agg.cmdDurationTally,
+    cmdDurationTotal: agg.cmdDurationTotal,
+    models: agg.models,
+    categoryTopSessions: agg.categoryTopSessions,
+    cacheSurvival: agg.cacheSurvival,
+    sessions: agg.sessions
   };
 }
 
@@ -6580,7 +6719,7 @@ function brainDirsMtimeSig(appDataDirs) {
   const parts = [];
   for (const appData of appDataDirs) {
     try {
-      const st = statSync6(join7(appData, "brain"));
+      const st = statSync6(join8(appData, "brain"));
       parts.push(`${appData}:${st.mtimeMs}`);
     } catch {
       parts.push(`${appData}:0`);
@@ -6592,7 +6731,7 @@ async function brainDirsMtimeSigAsync(appDataDirs) {
   const parts = await Promise.all(
     appDataDirs.map(async (appData) => {
       try {
-        const st = await stat(join7(appData, "brain"));
+        const st = await stat(join8(appData, "brain"));
         return `${appData}:${st.mtimeMs}`;
       } catch {
         return `${appData}:0`;
@@ -6603,8 +6742,8 @@ async function brainDirsMtimeSigAsync(appDataDirs) {
 }
 function readJsonSafe(path) {
   try {
-    if (!existsSync4(path)) return null;
-    return JSON.parse(readFileSync5(path, "utf-8"));
+    if (!existsSync5(path)) return null;
+    return JSON.parse(readFileSync6(path, "utf-8"));
   } catch {
     return null;
   }
@@ -6640,8 +6779,8 @@ function registerSwarmMembers(byConv, ref, members) {
 }
 function findCoordinatorSwarmSync(appDataDirs, convId) {
   for (const appData of appDataDirs) {
-    const swarmDir = join7(appData, "brain", convId, ".system_generated", "swarm");
-    const membersFile = readJsonSafe(join7(swarmDir, "members.json"));
+    const swarmDir = join8(appData, "brain", convId, ".system_generated", "swarm");
+    const membersFile = readJsonSafe(join8(swarmDir, "members.json"));
     if (membersFile && isPlainRecord(membersFile.members)) {
       return { coordinatorId: convId, appData, swarmDir, membersFile };
     }
@@ -6654,7 +6793,7 @@ function scanSwarmIndexSync(appDataDirs, dirKey) {
   const mtimeSig = brainDirsMtimeSig(appDataDirs);
   const byConv = /* @__PURE__ */ new Map();
   for (const appData of appDataDirs) {
-    const brainDir = join7(appData, "brain");
+    const brainDir = join8(appData, "brain");
     let ids = [];
     try {
       ids = readdirSync4(brainDir);
@@ -6663,9 +6802,9 @@ function scanSwarmIndexSync(appDataDirs, dirKey) {
     }
     for (const id of ids) {
       if (!ID_RE.test(id)) continue;
-      const swarmDir = join7(appData, "brain", id, ".system_generated", "swarm");
-      const mPath = join7(swarmDir, "members.json");
-      if (!existsSync4(mPath)) continue;
+      const swarmDir = join8(appData, "brain", id, ".system_generated", "swarm");
+      const mPath = join8(swarmDir, "members.json");
+      if (!existsSync5(mPath)) continue;
       const membersFile = readJsonSafe(mPath);
       if (!membersFile || !isPlainRecord(membersFile.members)) continue;
       registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
@@ -6688,7 +6827,7 @@ function triggerSwarmScanAsync(appDataDirs, force = false) {
     const mtimeSig = await brainDirsMtimeSigAsync(dirsSnapshot);
     const byConv = /* @__PURE__ */ new Map();
     for (const appData of dirsSnapshot) {
-      const brainDir = join7(appData, "brain");
+      const brainDir = join8(appData, "brain");
       let ids = [];
       try {
         ids = (await readdir(brainDir)).filter((id) => ID_RE.test(id));
@@ -6701,8 +6840,8 @@ function triggerSwarmScanAsync(appDataDirs, force = false) {
         Array.from({ length: workerCount }, async () => {
           while (cursor < ids.length) {
             const id = ids[cursor++];
-            const swarmDir = join7(appData, "brain", id, ".system_generated", "swarm");
-            const membersFile = await readJsonSafeAsync(join7(swarmDir, "members.json"));
+            const swarmDir = join8(appData, "brain", id, ".system_generated", "swarm");
+            const membersFile = await readJsonSafeAsync(join8(swarmDir, "members.json"));
             if (!membersFile || !isPlainRecord(membersFile.members)) continue;
             registerSwarmMembers(byConv, { coordinatorId: id, appData, swarmDir }, membersFile.members);
           }
@@ -6741,14 +6880,14 @@ async function findSwarmForConversationAsync(appDataDirs, convId, force = false,
   }
   const ref = bucket.byConv.get(convId);
   if (!ref) return null;
-  const freshMembers = await readJsonSafeAsync(join7(ref.swarmDir, "members.json"));
+  const freshMembers = await readJsonSafeAsync(join8(ref.swarmDir, "members.json"));
   if (!freshMembers || !isPlainRecord(freshMembers.members) || !isConvInSwarmMembers(convId, ref.coordinatorId, freshMembers.members)) {
     bucket.byConv.delete(convId);
     if (!didScan) {
       const rescanned = await triggerSwarmScanAsync(appDataDirs, true);
       const nextRef = rescanned.byConv.get(convId);
       if (nextRef) {
-        const nextMembers = await readJsonSafeAsync(join7(nextRef.swarmDir, "members.json"));
+        const nextMembers = await readJsonSafeAsync(join8(nextRef.swarmDir, "members.json"));
         if (nextMembers && isPlainRecord(nextMembers.members) && isConvInSwarmMembers(convId, nextRef.coordinatorId, nextMembers.members)) {
           return { ...nextRef, membersFile: nextMembers };
         }
@@ -6772,7 +6911,7 @@ function hasSwarmForConversation(appDataDirs, convId, force = false) {
     const bucket2 = scanSwarmIndexSync(appDataDirs, dirKey);
     const ref2 = bucket2.byConv.get(convId);
     if (!ref2) return false;
-    const fresh2 = readJsonSafe(join7(ref2.swarmDir, "members.json"));
+    const fresh2 = readJsonSafe(join8(ref2.swarmDir, "members.json"));
     const valid2 = Boolean(
       fresh2 && isPlainRecord(fresh2.members) && isConvInSwarmMembers(convId, ref2.coordinatorId, fresh2.members)
     );
@@ -6787,7 +6926,7 @@ function hasSwarmForConversation(appDataDirs, convId, force = false) {
   }
   const ref = bucket?.byConv.get(convId);
   if (!ref) return false;
-  const fresh = readJsonSafe(join7(ref.swarmDir, "members.json"));
+  const fresh = readJsonSafe(join8(ref.swarmDir, "members.json"));
   const valid = Boolean(
     fresh && isPlainRecord(fresh.members) && isConvInSwarmMembers(convId, ref.coordinatorId, fresh.members)
   );
@@ -6904,10 +7043,10 @@ function pickNarratorConvIds(members) {
   return out;
 }
 function getSwarmViewCandidatePaths(swarm) {
-  const primary = join7(swarm.swarmDir, "view.json");
+  const primary = join8(swarm.swarmDir, "view.json");
   const paths = [primary];
   for (const narratorConvId of pickNarratorConvIds(swarm.membersFile.members)) {
-    const narratorView = join7(swarm.appData, "brain", narratorConvId, "swarm_view", "view.json");
+    const narratorView = join8(swarm.appData, "brain", narratorConvId, "swarm_view", "view.json");
     if (narratorView !== primary) paths.push(narratorView);
   }
   return paths;
@@ -6938,10 +7077,10 @@ function computeFleetFingerprint(appDataDirs, convId, agentIds, swarmDir, nowMs 
     );
   }
   if (swarmDir) {
-    const viewPaths = swarmViewPaths && swarmViewPaths.length > 0 ? swarmViewPaths : [join7(swarmDir, "view.json")];
+    const viewPaths = swarmViewPaths && swarmViewPaths.length > 0 ? swarmViewPaths : [join8(swarmDir, "view.json")];
     const viewSig = viewPaths.map((p) => `${p}=${statSig(p)}`).join(",");
     parts.push(
-      `sw:${swarmDir}:${statSig(join7(swarmDir, "members.json"))}:${statSig(join7(swarmDir, "board.jsonl"))}:${viewSig}`
+      `sw:${swarmDir}:${statSig(join8(swarmDir, "members.json"))}:${statSig(join8(swarmDir, "board.jsonl"))}:${viewSig}`
     );
   } else {
     parts.push("sw:none");
@@ -7335,10 +7474,10 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   }
   const swarmViewPaths = swarm ? getSwarmViewCandidatePaths(swarm) : void 0;
   if (swarm) {
-    const boardPath = join7(swarm.swarmDir, "board.jsonl");
-    if (existsSync4(boardPath)) {
+    const boardPath = join8(swarm.swarmDir, "board.jsonl");
+    if (existsSync5(boardPath)) {
       try {
-        const lines = readFileSync5(boardPath, "utf-8").split("\n").filter((l) => l.trim());
+        const lines = readFileSync6(boardPath, "utf-8").split("\n").filter((l) => l.trim());
         const seenBoardIds = /* @__PURE__ */ new Set();
         for (const line of lines.slice(-200)) {
           try {
@@ -7380,7 +7519,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       }
     }
     const viewCandidates = swarmViewPaths;
-    const chosenViewPath = viewCandidates.find((p) => existsSync4(p)) || viewCandidates[0];
+    const chosenViewPath = viewCandidates.find((p) => existsSync5(p)) || viewCandidates[0];
     const viewFile = readJsonSafe(chosenViewPath);
     if (isPlainRecord(viewFile) && Array.isArray(viewFile.workstreams)) {
       const seenWsIds = /* @__PURE__ */ new Set();
@@ -7460,10 +7599,10 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
 }
 
 // src/server/cacheGuardConfig.ts
-import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync6, statSync as statSync7 } from "node:fs";
+import { existsSync as existsSync6, mkdirSync as mkdirSync2, readFileSync as readFileSync7, statSync as statSync7 } from "node:fs";
 import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir5 } from "node:os";
-import { basename as basename5, dirname as dirname4, join as join8 } from "node:path";
+import { basename as basename5, dirname as dirname4, join as join9 } from "node:path";
 var CONFIG_FILENAME = "cache-guard.json";
 var cachedSettings = null;
 var loadedFromPath = null;
@@ -7481,23 +7620,23 @@ function resolveSharedPluginDataDir(env = process.env) {
       if (base === "sidecar_data") {
         const appData = dirname4(cur);
         const pluginName = tail[tail.length - 1] || "agy-context";
-        return join8(appData, "plugin_data", pluginName);
+        return join9(appData, "plugin_data", pluginName);
       }
       tail.push(base);
       cur = dirname4(cur);
     }
     return execDir;
   }
-  return join8(homedir5(), ".gemini", "antigravity", "plugin_data", "agy-context");
+  return join9(homedir5(), ".gemini", "antigravity", "plugin_data", "agy-context");
 }
 function cacheGuardConfigPath(env = process.env) {
-  return join8(resolveSharedPluginDataDir(env), CONFIG_FILENAME);
+  return join9(resolveSharedPluginDataDir(env), CONFIG_FILENAME);
 }
 function readCacheGuardSettingsSync(configFilePath) {
   const p = configFilePath || cacheGuardConfigPath();
-  if (!existsSync5(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
+  if (!existsSync6(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
   try {
-    const parsed = JSON.parse(readFileSync6(p, "utf-8"));
+    const parsed = JSON.parse(readFileSync7(p, "utf-8"));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return sanitizeCacheGuardSettings(parsed, DEFAULT_CACHE_GUARD_SETTINGS);
     }
@@ -7560,10 +7699,10 @@ function updateCacheGuardSettings(patch) {
 }
 
 // src/server/prefs.ts
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, readFileSync as readFileSync7 } from "node:fs";
+import { existsSync as existsSync7, mkdirSync as mkdirSync3, readFileSync as readFileSync8 } from "node:fs";
 import { rename as rename3, unlink as unlink3, writeFile as writeFile3 } from "node:fs/promises";
 import { homedir as homedir6 } from "node:os";
-import { dirname as dirname5, join as join9 } from "node:path";
+import { dirname as dirname5, join as join10 } from "node:path";
 var MAX_QUOTA_IDS = 64;
 var MAX_QUOTA_ID_LEN = 200;
 var cachedPrefs = null;
@@ -7574,8 +7713,8 @@ var diskWriteInFlight2 = false;
 var diskWritePending = null;
 var diskWritePromise2 = null;
 function prefsFilePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join9(homedir6(), ".cache", "agy-context");
-  return join9(dir, "ui-prefs.v1.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join10(homedir6(), ".cache", "agy-context");
+  return join10(dir, "ui-prefs.v1.json");
 }
 function sanitizeQuotaBucketIds(raw) {
   if (!Array.isArray(raw)) return [];
@@ -7595,9 +7734,9 @@ function loadPrefsOnce() {
   if (loadedDisk && cachedPrefs) return cachedPrefs;
   loadedDisk = true;
   const p = prefsFilePath();
-  if (existsSync6(p)) {
+  if (existsSync7(p)) {
     try {
-      const parsed = JSON.parse(readFileSync7(p, "utf-8"));
+      const parsed = JSON.parse(readFileSync8(p, "utf-8"));
       if (parsed && parsed.version === 1 && Array.isArray(parsed.selectedQuotaBucketIds)) {
         cachedPrefs = {
           selectedQuotaBucketIds: sanitizeQuotaBucketIds(parsed.selectedQuotaBucketIds),
@@ -7687,10 +7826,10 @@ async function updateUiPrefs(patch) {
 
 // src/server/usage.ts
 import { execFile } from "node:child_process";
-import { accessSync as accessSync2, constants as constants2, existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync8, statSync as statSync8 } from "node:fs";
+import { accessSync as accessSync2, constants as constants2, existsSync as existsSync8, mkdirSync as mkdirSync4, readFileSync as readFileSync9, statSync as statSync8 } from "node:fs";
 import { rename as rename4, unlink as unlink4, writeFile as writeFile4 } from "node:fs/promises";
 import { homedir as homedir7 } from "node:os";
-import { dirname as dirname6, join as join10 } from "node:path";
+import { dirname as dirname6, join as join11 } from "node:path";
 var USAGE_TTL_MS = 5 * 6e4;
 var USAGE_FAIL_BACKOFF_MS = 6e4;
 var USAGE_CLI_MISS_BACKOFF_MS = 5 * 6e4;
@@ -7729,8 +7868,8 @@ function defaultExec(bin, args, timeoutMs) {
 }
 var execFn = defaultExec;
 function usageCachePath() {
-  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join10(homedir7(), ".cache", "agy-context");
-  return join10(dir, "usage-cache.v1.json");
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join11(homedir7(), ".cache", "agy-context");
+  return join11(dir, "usage-cache.v1.json");
 }
 function isExecutableFile(p) {
   try {
@@ -7748,7 +7887,7 @@ function resolveAgyBinary() {
   }
   const home = homedir7();
   const candidates = [
-    join10(home, ".local", "bin", "agy"),
+    join11(home, ".local", "bin", "agy"),
     "/opt/homebrew/bin/agy",
     "/usr/local/bin/agy",
     "/usr/bin/agy"
@@ -7760,7 +7899,7 @@ function resolveAgyBinary() {
   for (const dir of pathEnv.split(":")) {
     const trimmed = dir.trim();
     if (!trimmed) continue;
-    const full = join10(trimmed, "agy");
+    const full = join11(trimmed, "agy");
     if (isExecutableFile(full)) return full;
   }
   return null;
@@ -7996,8 +8135,8 @@ function loadUsageCacheOnce() {
   loadedDisk2 = true;
   const p = usageCachePath();
   try {
-    if (!existsSync7(p)) return;
-    const parsed = JSON.parse(readFileSync8(p, "utf-8"));
+    if (!existsSync8(p)) return;
+    const parsed = JSON.parse(readFileSync9(p, "utf-8"));
     if (parsed?.version === 1) {
       const clean = sanitizeCachedUsage(parsed.snapshot);
       if (clean) cachedUsage = clean;
