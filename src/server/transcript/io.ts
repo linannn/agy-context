@@ -255,6 +255,8 @@ export interface ParseTranscriptChunkResult {
 
 export interface IncrementalTranscriptState {
   ino: number;
+  size: number;
+  mtime: number;
   committedOffset: number;
   committedLineIndex: number;
   committedMaxStepIndex: number;
@@ -398,7 +400,8 @@ export function readTranscriptIncremental(
       prev &&
       prev.committedOffset > 0 &&
       prev.ino === fst.ino &&
-      fileSize >= prev.committedOffset &&
+      fileSize >= prev.size &&
+      (fileSize > prev.size || fst.mtimeMs === prev.mtime) &&
       prev.headSig.length > 0 &&
       prev.tailSig.length > 0
     ) {
@@ -458,6 +461,8 @@ export function readTranscriptIncremental(
 
           const state: IncrementalTranscriptState = {
             ino: fst.ino,
+            size: prev.committedOffset + deltaBuf.length,
+            mtime: fst.mtimeMs,
             committedOffset: chunk.committedOffset,
             committedLineIndex: chunk.committedLineIndex,
             committedMaxStepIndex: chunk.committedMaxStepIndex,
@@ -490,6 +495,8 @@ export function readTranscriptIncremental(
 
     const state: IncrementalTranscriptState = {
       ino: fst.ino,
+      size: fullBuf.length,
+      mtime: fst.mtimeMs,
       committedOffset: chunk.committedOffset,
       committedLineIndex: chunk.committedLineIndex,
       committedMaxStepIndex: chunk.committedMaxStepIndex,

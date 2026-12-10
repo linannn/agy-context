@@ -375,6 +375,9 @@ function parseDiskStoreStrict(rawText) {
   if (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt) || parsed.updatedAt < 0) {
     return null;
   }
+  if (parsed.historySeeded !== void 0 && typeof parsed.historySeeded !== "boolean") {
+    return null;
+  }
   if (!isPlainObject(parsed.models)) return null;
   const store = /* @__PURE__ */ new Map();
   for (const [rawModel, rawConvs] of Object.entries(parsed.models)) {
@@ -399,7 +402,7 @@ function parseDiskStoreStrict(rawText) {
       }
     }
   }
-  return store;
+  return { store, historySeeded: parsed.historySeeded === true };
 }
 function statSignature(p) {
   try {
@@ -421,7 +424,7 @@ function readCompactionThresholdFromDiskSync(model, contextWindow, maxOutputToke
     if (sig !== "missing") {
       try {
         const parsed = parseDiskStoreStrict(readFileSync2(p, "utf-8"));
-        if (parsed) store = parsed;
+        if (parsed) store = parsed.store;
       } catch {
       }
     }

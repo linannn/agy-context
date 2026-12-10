@@ -482,9 +482,10 @@ function toLocalDateKey(ts) {
   return `${y}-${m}-${day}`;
 }
 
-// src/server/transcript/io.ts
-import { closeSync, fstatSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync2 } from "node:fs";
-import { basename as basename2, join as join3 } from "node:path";
+// src/server/compactionThresholds.ts
+import { existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
+import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import { dirname as dirname3, join as join4 } from "node:path";
 
 // src/shared/modelUtils.ts
 var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -592,10 +593,464 @@ function shortModelName(model) {
   return raw;
 }
 
+// src/server/cacheGuardConfig.ts
+import { existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
+import { rename, unlink, writeFile } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename2, dirname as dirname2, join as join3 } from "node:path";
+
+// src/shared/cacheSurvival.ts
+var CACHE_GUARD_PREFIX = "[Cache Guard]";
+var CACHE_GUARD_MIN_IDLE_MINUTES = 5;
+var CACHE_GUARD_MAX_IDLE_MINUTES = 60;
+var CACHE_GUARD_DEFAULT_IDLE_MINUTES = 30;
+var DEFAULT_CACHE_GUARD_SETTINGS = {
+  enabled: false,
+  coldIdleMinutes: CACHE_GUARD_DEFAULT_IDLE_MINUTES,
+  softReminders: true
+};
+function clampColdIdleMinutes(raw, fallback = CACHE_GUARD_DEFAULT_IDLE_MINUTES) {
+  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.round(n);
+  if (rounded < CACHE_GUARD_MIN_IDLE_MINUTES) return CACHE_GUARD_MIN_IDLE_MINUTES;
+  if (rounded > CACHE_GUARD_MAX_IDLE_MINUTES) return CACHE_GUARD_MAX_IDLE_MINUTES;
+  return rounded;
+}
+function sanitizeCacheGuardSettings(raw, base = DEFAULT_CACHE_GUARD_SETTINGS) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ...base };
+  }
+  const obj = raw;
+  return {
+    enabled: typeof obj.enabled === "boolean" ? obj.enabled : base.enabled,
+    coldIdleMinutes: obj.coldIdleMinutes !== void 0 ? clampColdIdleMinutes(obj.coldIdleMinutes, base.coldIdleMinutes) : base.coldIdleMinutes,
+    softReminders: typeof obj.softReminders === "boolean" ? obj.softReminders : base.softReminders
+  };
+}
+var CACHE_SURVIVAL_MIN_PREV_CTX = 5e4;
+var CACHE_SURVIVAL_ALIVE_RATIO = 0.2;
+var CACHE_SURVIVAL_BUCKETS = [
+  { key: "0-3m", label: "0\u20133m", minMin: 0, maxMin: 3 },
+  { key: "3-10m", label: "3\u201310m", minMin: 3, maxMin: 10 },
+  { key: "10-20m", label: "10\u201320m", minMin: 10, maxMin: 20 },
+  { key: "20-30m", label: "20\u201330m", minMin: 20, maxMin: 30 },
+  { key: "30-45m", label: "30\u201345m", minMin: 30, maxMin: 45 },
+  { key: "45-60m", label: "45\u201360m", minMin: 45, maxMin: 60 },
+  { key: ">60m", label: ">60m", minMin: 60, maxMin: null }
+];
+var CACHE_SURVIVAL_BUCKET_KEY_SET = new Set(CACHE_SURVIVAL_BUCKETS.map((b) => b.key));
+var CACHE_SURVIVAL_FAMILIES = ["gemini", "claude", "gpt", "other"];
+var CACHE_SURVIVAL_FAMILY_LABEL = {
+  gemini: "Gemini",
+  claude: "Claude",
+  gpt: "GPT",
+  other: "\u5176\u4ED6"
+};
+function inferCacheSurvivalFamily(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.includes("gemini")) return "gemini";
+  if (m.includes("claude")) return "claude";
+  if (m.includes("gpt") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) return "gpt";
+  return "other";
+}
+function cacheSurvivalBucketForGapMs(gapMs) {
+  if (!Number.isFinite(gapMs) || gapMs < 0) return null;
+  const mins = gapMs / 6e4;
+  for (const b of CACHE_SURVIVAL_BUCKETS) {
+    if (b.maxMin === null || mins < b.maxMin) return b.key;
+  }
+  return ">60m";
+}
+function buildSurvivalBucketStats(countsByKey) {
+  return CACHE_SURVIVAL_BUCKETS.map((def) => {
+    const tuple = countsByKey && Object.prototype.hasOwnProperty.call(countsByKey, def.key) ? countsByKey[def.key] : void 0;
+    const total = tuple ? tuple[0] : 0;
+    const alive = tuple ? tuple[1] : 0;
+    const zero = tuple ? tuple[2] : 0;
+    return {
+      key: def.key,
+      label: def.label,
+      minMin: def.minMin,
+      maxMin: def.maxMin,
+      total,
+      alive,
+      zero,
+      aliveRate: total > 0 ? alive / total : 0
+    };
+  });
+}
+
+// src/server/cacheGuardConfig.ts
+var CONFIG_FILENAME = "cache-guard.json";
+var cachedSettings = null;
+var loadedFromPath = null;
+var loadedStatKey = null;
+var writeSeq = 0;
+var writeChain = Promise.resolve();
+function resolveSharedPluginDataDir(env = process.env) {
+  if (env.PLUGIN_DATA) return env.PLUGIN_DATA;
+  const execDir = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (execDir) {
+    let cur = execDir;
+    const tail = [];
+    while (cur !== dirname2(cur)) {
+      const base = basename2(cur);
+      if (base === "sidecar_data") {
+        const appData = dirname2(cur);
+        const pluginName = tail[tail.length - 1] || "agy-context";
+        return join3(appData, "plugin_data", pluginName);
+      }
+      tail.push(base);
+      cur = dirname2(cur);
+    }
+    return execDir;
+  }
+  return join3(homedir2(), ".gemini", "antigravity", "plugin_data", "agy-context");
+}
+function cacheGuardConfigPath(env = process.env) {
+  return join3(resolveSharedPluginDataDir(env), CONFIG_FILENAME);
+}
+function readCacheGuardSettingsSync(configFilePath) {
+  const p = configFilePath || cacheGuardConfigPath();
+  if (!existsSync2(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
+  try {
+    const parsed = JSON.parse(readFileSync2(p, "utf-8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return sanitizeCacheGuardSettings(parsed, DEFAULT_CACHE_GUARD_SETTINGS);
+    }
+  } catch {
+  }
+  return { ...DEFAULT_CACHE_GUARD_SETTINGS };
+}
+function statSignature(p) {
+  try {
+    const st = statSync2(p, { bigint: true });
+    return `${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
+  } catch {
+    return "missing";
+  }
+}
+function loadSettings() {
+  const p = cacheGuardConfigPath();
+  const sig = statSignature(p);
+  if (cachedSettings && loadedFromPath === p && loadedStatKey === sig) {
+    return cachedSettings;
+  }
+  loadedFromPath = p;
+  loadedStatKey = sig;
+  cachedSettings = readCacheGuardSettingsSync(p);
+  return cachedSettings;
+}
+async function writeConfigAtomically(path, payload) {
+  mkdirSync(dirname2(path), { recursive: true });
+  const tmp = `${path}.tmp.${process.pid}.${++writeSeq}`;
+  try {
+    await writeFile(tmp, JSON.stringify(payload, null, 2), "utf-8");
+    await rename(tmp, path);
+  } catch (err) {
+    try {
+      await unlink(tmp);
+    } catch {
+    }
+    throw err;
+  }
+}
+function getCacheGuardSettings() {
+  return { ...loadSettings() };
+}
+function updateCacheGuardSettings(patch) {
+  const run = writeChain.then(async () => {
+    const cur = loadSettings();
+    const next = sanitizeCacheGuardSettings(patch, cur);
+    const p = cacheGuardConfigPath();
+    await writeConfigAtomically(p, { version: 1, ...next });
+    cachedSettings = next;
+    loadedFromPath = p;
+    loadedStatKey = statSignature(p);
+    return { ...next };
+  });
+  writeChain = run.then(
+    () => void 0,
+    () => void 0
+  );
+  return run;
+}
+
+// src/server/compactionThresholds.ts
+var STORE_FILENAME = "compaction-thresholds.v1.json";
+var MAX_MODELS = 64;
+var MAX_CONVS_PER_MODEL = 40;
+var MAX_STEPS_PER_CONV = 20;
+var SAVE_DEBOUNCE_MS = 150;
+var STEP_KEY_RE = /^\d+$/;
+var ANON_CONV_KEY = "__anon__";
+var observedByModel = /* @__PURE__ */ new Map();
+var loadedPath = null;
+var historySeeded = false;
+var saveTimer = null;
+var pendingSavePath = null;
+var writeInFlight = false;
+var writePendingPath = null;
+var writeSeq2 = 0;
+var writePromise = null;
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+function medianOf(nums) {
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+function isValidAutoTokens(beforeTokens, contextWindow) {
+  if (!Number.isFinite(beforeTokens) || beforeTokens <= 0) return false;
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return false;
+  const minAuto = Math.floor(contextWindow * 0.4);
+  return beforeTokens >= minAuto && beforeTokens <= contextWindow;
+}
+function addObservationToStore(store, modelKey, convKey, stepKey, beforeTokens) {
+  let convMap = store.get(modelKey);
+  let changed = false;
+  if (!convMap) {
+    convMap = /* @__PURE__ */ new Map();
+    store.set(modelKey, convMap);
+    changed = true;
+    if (store.size > MAX_MODELS) {
+      const oldestModel = store.keys().next().value;
+      if (oldestModel !== void 0) store.delete(oldestModel);
+    }
+  } else {
+    store.delete(modelKey);
+    store.set(modelKey, convMap);
+  }
+  let stepMap = convMap.get(convKey);
+  if (!stepMap) {
+    stepMap = /* @__PURE__ */ new Map();
+    convMap.set(convKey, stepMap);
+    changed = true;
+    if (convMap.size > MAX_CONVS_PER_MODEL) {
+      const oldestConv = convMap.keys().next().value;
+      if (oldestConv !== void 0) convMap.delete(oldestConv);
+    }
+  } else {
+    convMap.delete(convKey);
+    convMap.set(convKey, stepMap);
+  }
+  const rounded = Math.round(beforeTokens);
+  const prev = stepMap.get(stepKey);
+  if (prev !== rounded) {
+    stepMap.delete(stepKey);
+    stepMap.set(stepKey, rounded);
+    changed = true;
+    if (stepMap.size > MAX_STEPS_PER_CONV) {
+      const oldestStep = stepMap.keys().next().value;
+      if (oldestStep !== void 0) stepMap.delete(oldestStep);
+    }
+  }
+  return changed;
+}
+function resolveFromStore(store, model, contextWindow, maxOutputTokens) {
+  const key = normalizeCompactionModelKey(model);
+  const convMap = key ? store.get(key) : void 0;
+  if (convMap && convMap.size > 0) {
+    const convMedians = [];
+    for (const stepMap of convMap.values()) {
+      if (stepMap.size === 0) continue;
+      const validVals = [];
+      for (const tok of stepMap.values()) {
+        if (isValidAutoTokens(tok, contextWindow)) validVals.push(tok);
+      }
+      if (validVals.length > 0) {
+        convMedians.push(medianOf(validVals));
+      }
+    }
+    if (convMedians.length > 0) {
+      const globalMedian = medianOf(convMedians);
+      return {
+        threshold: Math.max(1e4, Math.round(globalMedian / 1e3) * 1e3),
+        source: "observed",
+        samples: convMedians.length
+      };
+    }
+  }
+  return {
+    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
+    source: "estimated",
+    samples: 0
+  };
+}
+function parseDiskStoreStrict(rawText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  if (parsed.version !== 1) return null;
+  if (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt) || parsed.updatedAt < 0) {
+    return null;
+  }
+  if (parsed.historySeeded !== void 0 && typeof parsed.historySeeded !== "boolean") {
+    return null;
+  }
+  if (!isPlainObject(parsed.models)) return null;
+  const store = /* @__PURE__ */ new Map();
+  for (const [rawModel, rawConvs] of Object.entries(parsed.models)) {
+    if (isUnsafeObjectKey(rawModel)) continue;
+    if (!isPlainObject(rawConvs)) return null;
+    const modelKey = normalizeCompactionModelKey(rawModel);
+    if (!modelKey || isUnsafeObjectKey(modelKey)) continue;
+    const { contextWindow } = inferContextWindow(modelKey);
+    for (const [convId, rawSteps] of Object.entries(rawConvs)) {
+      if (isUnsafeObjectKey(convId)) continue;
+      if (!isPlainObject(rawSteps)) return null;
+      const trimmedConv = convId.trim();
+      if (!trimmedConv || trimmedConv === ANON_CONV_KEY || trimmedConv.length > 128 || isUnsafeObjectKey(trimmedConv)) {
+        continue;
+      }
+      for (const [stepKey, rawTok] of Object.entries(rawSteps)) {
+        if (isUnsafeObjectKey(stepKey)) continue;
+        if (!STEP_KEY_RE.test(stepKey)) return null;
+        if (typeof rawTok !== "number" || !Number.isFinite(rawTok) || rawTok <= 0) return null;
+        if (!isValidAutoTokens(rawTok, contextWindow)) continue;
+        addObservationToStore(store, modelKey, trimmedConv, stepKey, rawTok);
+      }
+    }
+  }
+  return { store, historySeeded: parsed.historySeeded === true };
+}
+function serializeStore(store, seeded) {
+  const models = /* @__PURE__ */ Object.create(null);
+  for (const [modelKey, convMap] of store.entries()) {
+    if (!modelKey || isUnsafeObjectKey(modelKey)) continue;
+    const convObj = /* @__PURE__ */ Object.create(null);
+    let convCount = 0;
+    for (const [convId, stepMap] of convMap.entries()) {
+      if (!convId || convId === ANON_CONV_KEY || isUnsafeObjectKey(convId)) continue;
+      const stepObj = /* @__PURE__ */ Object.create(null);
+      let stepCount = 0;
+      for (const [stepKey, tok] of stepMap.entries()) {
+        if (!STEP_KEY_RE.test(stepKey) || isUnsafeObjectKey(stepKey)) continue;
+        stepObj[stepKey] = tok;
+        stepCount++;
+      }
+      if (stepCount > 0) {
+        convObj[convId] = stepObj;
+        convCount++;
+      }
+    }
+    if (convCount > 0) {
+      models[modelKey] = convObj;
+    }
+  }
+  return {
+    version: 1,
+    updatedAt: Date.now(),
+    ...seeded ? { historySeeded: true } : {},
+    models
+  };
+}
+function compactionThresholdsPath(env = process.env, explicitPluginDataDir) {
+  const baseDir = explicitPluginDataDir || resolveSharedPluginDataDir(env);
+  return join4(baseDir, STORE_FILENAME);
+}
+function ensureSidecarStoreLoaded(env = process.env) {
+  const p = compactionThresholdsPath(env);
+  if (loadedPath === p) return;
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  pendingSavePath = null;
+  writePendingPath = null;
+  loadedPath = p;
+  observedByModel.clear();
+  historySeeded = false;
+  if (!existsSync3(p)) return;
+  try {
+    const loaded = parseDiskStoreStrict(readFileSync3(p, "utf-8"));
+    if (!loaded) return;
+    historySeeded = loaded.historySeeded;
+    for (const [mk, cm] of loaded.store.entries()) {
+      observedByModel.set(mk, cm);
+    }
+  } catch {
+  }
+}
+function flushStoreNow(targetPath) {
+  const p = targetPath || compactionThresholdsPath();
+  if (loadedPath && p !== loadedPath) return;
+  if (writeInFlight) {
+    writePendingPath = p;
+    return;
+  }
+  writeInFlight = true;
+  writePendingPath = null;
+  const tmp = `${p}.${process.pid}.${Date.now()}.${++writeSeq2}.tmp`;
+  try {
+    mkdirSync2(dirname3(p), { recursive: true, mode: 448 });
+    const payload = JSON.stringify(serializeStore(observedByModel, historySeeded));
+    const run = writeFile2(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename2(tmp, p)).catch(() => unlink2(tmp).catch(() => {
+    })).finally(() => {
+      writeInFlight = false;
+      if (writePromise === run) writePromise = null;
+      const nextPath = writePendingPath;
+      writePendingPath = null;
+      if (nextPath && nextPath === loadedPath) flushStoreNow(nextPath);
+    });
+    writePromise = run;
+  } catch {
+    writeInFlight = false;
+  }
+}
+function schedulePersistStore(delayMs = SAVE_DEBOUNCE_MS) {
+  pendingSavePath = compactionThresholdsPath();
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    const p = pendingSavePath || compactionThresholdsPath();
+    saveTimer = null;
+    pendingSavePath = null;
+    flushStoreNow(p);
+  }, delayMs);
+  saveTimer.unref?.();
+}
+function recordCompactionObservation(model, conversationId, stepIndex, beforeTokens, contextWindow, options = {}) {
+  const modelKey = normalizeCompactionModelKey(model);
+  if (!modelKey || isUnsafeObjectKey(modelKey)) return false;
+  if (!isValidAutoTokens(beforeTokens, contextWindow)) return false;
+  if (!Number.isFinite(stepIndex) || stepIndex < 0) return false;
+  ensureSidecarStoreLoaded();
+  const trimmedConv = String(conversationId || "").trim();
+  const convKey = trimmedConv && !isUnsafeObjectKey(trimmedConv) && trimmedConv.length <= 128 ? trimmedConv : ANON_CONV_KEY;
+  const stepKey = String(Math.floor(stepIndex));
+  const changed = addObservationToStore(observedByModel, modelKey, convKey, stepKey, beforeTokens);
+  if (changed && options.persist && convKey !== ANON_CONV_KEY) {
+    schedulePersistStore();
+  }
+  return changed;
+}
+function isCompactionHistorySeeded() {
+  ensureSidecarStoreLoaded();
+  return historySeeded;
+}
+function markCompactionHistorySeeded() {
+  ensureSidecarStoreLoaded();
+  if (historySeeded) return;
+  historySeeded = true;
+  schedulePersistStore();
+}
+function resolveCompactionThreshold(model, contextWindow, maxOutputTokens) {
+  ensureSidecarStoreLoaded();
+  return resolveFromStore(observedByModel, model, contextWindow, maxOutputTokens);
+}
+
 // src/server/transcript/io.ts
+import { closeSync, fstatSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync4 } from "node:fs";
+import { basename as basename3, join as join5 } from "node:path";
 function statOf(path) {
   try {
-    const st = statSync2(path);
+    const st = statSync4(path);
     if (!st.isFile()) return { size: -1, mtime: 0, ino: 0 };
     return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
   } catch {
@@ -604,9 +1059,9 @@ function statOf(path) {
 }
 function resolveTranscriptPath(appData, convId) {
   if (!appData || !convId || !ID_RE.test(convId)) return null;
-  const logsDir = join3(appData, "brain", convId, ".system_generated", "logs");
-  const fullPath = join3(logsDir, "transcript_full.jsonl");
-  const compactPath = join3(logsDir, "transcript.jsonl");
+  const logsDir = join5(appData, "brain", convId, ".system_generated", "logs");
+  const fullPath = join5(logsDir, "transcript_full.jsonl");
+  const compactPath = join5(logsDir, "transcript.jsonl");
   const fullStat = statOf(fullPath);
   if (fullStat.size >= 0) {
     return { path: fullPath, sourceFile: "transcript_full.jsonl", stat: fullStat };
@@ -718,7 +1173,7 @@ function describeToolCall(tc) {
   const args = normalizeArgs(tc.args);
   if (name === "read_file" || name === "view_file" || name === "edit_file" || name === "write_file") {
     const filePath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
-    if (filePath) return `${name} ${basename2(filePath)}`;
+    if (filePath) return `${name} ${basename3(filePath)}`;
   }
   if (name === "run_command") {
     const summary = args.toolSummary || args.toolAction;
@@ -847,7 +1302,7 @@ function readTranscriptIncremental(transcriptPath, prev) {
     const fst = fstatSync(fd);
     if (!fst.isFile()) return null;
     const fileSize = fst.size;
-    if (prev && prev.committedOffset > 0 && prev.ino === fst.ino && fileSize >= prev.committedOffset && prev.headSig.length > 0 && prev.tailSig.length > 0) {
+    if (prev && prev.committedOffset > 0 && prev.ino === fst.ino && fileSize >= prev.size && (fileSize > prev.size || fst.mtimeMs === prev.mtime) && prev.headSig.length > 0 && prev.tailSig.length > 0) {
       const curHead = readBytesAt(fd, 0, prev.headSig.length);
       const headOk = curHead.length === prev.headSig.length && Buffer.compare(curHead, prev.headSig) === 0;
       const tailStart = prev.committedOffset - prev.tailSig.length;
@@ -891,6 +1346,8 @@ function readTranscriptIncremental(transcriptPath, prev) {
           }
           const state2 = {
             ino: fst.ino,
+            size: prev.committedOffset + deltaBuf.length,
+            mtime: fst.mtimeMs,
             committedOffset: chunk2.committedOffset,
             committedLineIndex: chunk2.committedLineIndex,
             committedMaxStepIndex: chunk2.committedMaxStepIndex,
@@ -919,6 +1376,8 @@ function readTranscriptIncremental(transcriptPath, prev) {
     const tailSig = sigLen > 0 ? Buffer.from(fullBuf.subarray(chunk.committedOffset - sigLen, chunk.committedOffset)) : Buffer.alloc(0);
     const state = {
       ino: fst.ino,
+      size: fullBuf.length,
+      mtime: fst.mtimeMs,
       committedOffset: chunk.committedOffset,
       committedLineIndex: chunk.committedLineIndex,
       committedMaxStepIndex: chunk.committedMaxStepIndex,
@@ -1177,7 +1636,7 @@ function listRecentConversations(appDataDirs, limit = 25) {
   const entries = [];
   const seen = /* @__PURE__ */ new Set();
   for (const appData of appDataDirs) {
-    const brainDir = join3(appData, "brain");
+    const brainDir = join5(appData, "brain");
     let ids = [];
     try {
       ids = readdirSync2(brainDir);
@@ -1200,446 +1659,6 @@ function listRecentConversations(appDataDirs, limit = 25) {
   entries.sort((a, b) => b.mtime - a.mtime);
   recentDirCache = { key, fetchedAt: now, entries };
   return limit > 0 ? entries.slice(0, limit) : entries.slice();
-}
-
-// src/server/compactionThresholds.ts
-import { existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync3, statSync as statSync4 } from "node:fs";
-import { rename as rename2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
-import { dirname as dirname3, join as join5 } from "node:path";
-
-// src/server/cacheGuardConfig.ts
-import { existsSync as existsSync2, mkdirSync, readFileSync as readFileSync2, statSync as statSync3 } from "node:fs";
-import { rename, unlink, writeFile } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { basename as basename3, dirname as dirname2, join as join4 } from "node:path";
-
-// src/shared/cacheSurvival.ts
-var CACHE_GUARD_PREFIX = "[Cache Guard]";
-var CACHE_GUARD_MIN_IDLE_MINUTES = 5;
-var CACHE_GUARD_MAX_IDLE_MINUTES = 60;
-var CACHE_GUARD_DEFAULT_IDLE_MINUTES = 30;
-var DEFAULT_CACHE_GUARD_SETTINGS = {
-  enabled: false,
-  coldIdleMinutes: CACHE_GUARD_DEFAULT_IDLE_MINUTES,
-  softReminders: true
-};
-function clampColdIdleMinutes(raw, fallback = CACHE_GUARD_DEFAULT_IDLE_MINUTES) {
-  const n = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() ? Number(raw) : NaN;
-  if (!Number.isFinite(n)) return fallback;
-  const rounded = Math.round(n);
-  if (rounded < CACHE_GUARD_MIN_IDLE_MINUTES) return CACHE_GUARD_MIN_IDLE_MINUTES;
-  if (rounded > CACHE_GUARD_MAX_IDLE_MINUTES) return CACHE_GUARD_MAX_IDLE_MINUTES;
-  return rounded;
-}
-function sanitizeCacheGuardSettings(raw, base = DEFAULT_CACHE_GUARD_SETTINGS) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ...base };
-  }
-  const obj = raw;
-  return {
-    enabled: typeof obj.enabled === "boolean" ? obj.enabled : base.enabled,
-    coldIdleMinutes: obj.coldIdleMinutes !== void 0 ? clampColdIdleMinutes(obj.coldIdleMinutes, base.coldIdleMinutes) : base.coldIdleMinutes,
-    softReminders: typeof obj.softReminders === "boolean" ? obj.softReminders : base.softReminders
-  };
-}
-var CACHE_SURVIVAL_MIN_PREV_CTX = 5e4;
-var CACHE_SURVIVAL_ALIVE_RATIO = 0.2;
-var CACHE_SURVIVAL_BUCKETS = [
-  { key: "0-3m", label: "0\u20133m", minMin: 0, maxMin: 3 },
-  { key: "3-10m", label: "3\u201310m", minMin: 3, maxMin: 10 },
-  { key: "10-20m", label: "10\u201320m", minMin: 10, maxMin: 20 },
-  { key: "20-30m", label: "20\u201330m", minMin: 20, maxMin: 30 },
-  { key: "30-45m", label: "30\u201345m", minMin: 30, maxMin: 45 },
-  { key: "45-60m", label: "45\u201360m", minMin: 45, maxMin: 60 },
-  { key: ">60m", label: ">60m", minMin: 60, maxMin: null }
-];
-var CACHE_SURVIVAL_BUCKET_KEY_SET = new Set(CACHE_SURVIVAL_BUCKETS.map((b) => b.key));
-var CACHE_SURVIVAL_FAMILIES = ["gemini", "claude", "gpt", "other"];
-var CACHE_SURVIVAL_FAMILY_LABEL = {
-  gemini: "Gemini",
-  claude: "Claude",
-  gpt: "GPT",
-  other: "\u5176\u4ED6"
-};
-function inferCacheSurvivalFamily(model) {
-  const m = String(model || "").toLowerCase();
-  if (m.includes("gemini")) return "gemini";
-  if (m.includes("claude")) return "claude";
-  if (m.includes("gpt") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) return "gpt";
-  return "other";
-}
-function cacheSurvivalBucketForGapMs(gapMs) {
-  if (!Number.isFinite(gapMs) || gapMs < 0) return null;
-  const mins = gapMs / 6e4;
-  for (const b of CACHE_SURVIVAL_BUCKETS) {
-    if (b.maxMin === null || mins < b.maxMin) return b.key;
-  }
-  return ">60m";
-}
-function buildSurvivalBucketStats(countsByKey) {
-  return CACHE_SURVIVAL_BUCKETS.map((def) => {
-    const tuple = countsByKey && Object.prototype.hasOwnProperty.call(countsByKey, def.key) ? countsByKey[def.key] : void 0;
-    const total = tuple ? tuple[0] : 0;
-    const alive = tuple ? tuple[1] : 0;
-    const zero = tuple ? tuple[2] : 0;
-    return {
-      key: def.key,
-      label: def.label,
-      minMin: def.minMin,
-      maxMin: def.maxMin,
-      total,
-      alive,
-      zero,
-      aliveRate: total > 0 ? alive / total : 0
-    };
-  });
-}
-
-// src/server/cacheGuardConfig.ts
-var CONFIG_FILENAME = "cache-guard.json";
-var cachedSettings = null;
-var loadedFromPath = null;
-var loadedStatKey = null;
-var writeSeq = 0;
-var writeChain = Promise.resolve();
-function resolveSharedPluginDataDir(env = process.env) {
-  if (env.PLUGIN_DATA) return env.PLUGIN_DATA;
-  const execDir = env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (execDir) {
-    let cur = execDir;
-    const tail = [];
-    while (cur !== dirname2(cur)) {
-      const base = basename3(cur);
-      if (base === "sidecar_data") {
-        const appData = dirname2(cur);
-        const pluginName = tail[tail.length - 1] || "agy-context";
-        return join4(appData, "plugin_data", pluginName);
-      }
-      tail.push(base);
-      cur = dirname2(cur);
-    }
-    return execDir;
-  }
-  return join4(homedir2(), ".gemini", "antigravity", "plugin_data", "agy-context");
-}
-function cacheGuardConfigPath(env = process.env) {
-  return join4(resolveSharedPluginDataDir(env), CONFIG_FILENAME);
-}
-function readCacheGuardSettingsSync(configFilePath) {
-  const p = configFilePath || cacheGuardConfigPath();
-  if (!existsSync2(p)) return { ...DEFAULT_CACHE_GUARD_SETTINGS };
-  try {
-    const parsed = JSON.parse(readFileSync2(p, "utf-8"));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return sanitizeCacheGuardSettings(parsed, DEFAULT_CACHE_GUARD_SETTINGS);
-    }
-  } catch {
-  }
-  return { ...DEFAULT_CACHE_GUARD_SETTINGS };
-}
-function statSignature(p) {
-  try {
-    const st = statSync3(p, { bigint: true });
-    return `${st.ino}:${st.mtimeNs}:${st.ctimeNs}:${st.size}`;
-  } catch {
-    return "missing";
-  }
-}
-function loadSettings() {
-  const p = cacheGuardConfigPath();
-  const sig = statSignature(p);
-  if (cachedSettings && loadedFromPath === p && loadedStatKey === sig) {
-    return cachedSettings;
-  }
-  loadedFromPath = p;
-  loadedStatKey = sig;
-  cachedSettings = readCacheGuardSettingsSync(p);
-  return cachedSettings;
-}
-async function writeConfigAtomically(path, payload) {
-  mkdirSync(dirname2(path), { recursive: true });
-  const tmp = `${path}.tmp.${process.pid}.${++writeSeq}`;
-  try {
-    await writeFile(tmp, JSON.stringify(payload, null, 2), "utf-8");
-    await rename(tmp, path);
-  } catch (err) {
-    try {
-      await unlink(tmp);
-    } catch {
-    }
-    throw err;
-  }
-}
-function getCacheGuardSettings() {
-  return { ...loadSettings() };
-}
-function updateCacheGuardSettings(patch) {
-  const run = writeChain.then(async () => {
-    const cur = loadSettings();
-    const next = sanitizeCacheGuardSettings(patch, cur);
-    const p = cacheGuardConfigPath();
-    await writeConfigAtomically(p, { version: 1, ...next });
-    cachedSettings = next;
-    loadedFromPath = p;
-    loadedStatKey = statSignature(p);
-    return { ...next };
-  });
-  writeChain = run.then(
-    () => void 0,
-    () => void 0
-  );
-  return run;
-}
-
-// src/server/compactionThresholds.ts
-var STORE_FILENAME = "compaction-thresholds.v1.json";
-var MAX_MODELS = 64;
-var MAX_CONVS_PER_MODEL = 40;
-var MAX_STEPS_PER_CONV = 20;
-var SAVE_DEBOUNCE_MS = 150;
-var STEP_KEY_RE = /^\d+$/;
-var ANON_CONV_KEY = "__anon__";
-var observedByModel = /* @__PURE__ */ new Map();
-var loadedPath = null;
-var saveTimer = null;
-var pendingSavePath = null;
-var writeInFlight = false;
-var writePendingPath = null;
-var writeSeq2 = 0;
-var writePromise = null;
-function isPlainObject(val) {
-  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
-}
-function medianOf(nums) {
-  const sorted = [...nums].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-function isValidAutoTokens(beforeTokens, contextWindow) {
-  if (!Number.isFinite(beforeTokens) || beforeTokens <= 0) return false;
-  if (!Number.isFinite(contextWindow) || contextWindow <= 0) return false;
-  const minAuto = Math.floor(contextWindow * 0.4);
-  return beforeTokens >= minAuto && beforeTokens <= contextWindow;
-}
-function addObservationToStore(store, modelKey, convKey, stepKey, beforeTokens) {
-  let convMap = store.get(modelKey);
-  let changed = false;
-  if (!convMap) {
-    convMap = /* @__PURE__ */ new Map();
-    store.set(modelKey, convMap);
-    changed = true;
-    if (store.size > MAX_MODELS) {
-      const oldestModel = store.keys().next().value;
-      if (oldestModel !== void 0) store.delete(oldestModel);
-    }
-  } else {
-    store.delete(modelKey);
-    store.set(modelKey, convMap);
-  }
-  let stepMap = convMap.get(convKey);
-  if (!stepMap) {
-    stepMap = /* @__PURE__ */ new Map();
-    convMap.set(convKey, stepMap);
-    changed = true;
-    if (convMap.size > MAX_CONVS_PER_MODEL) {
-      const oldestConv = convMap.keys().next().value;
-      if (oldestConv !== void 0) convMap.delete(oldestConv);
-    }
-  } else {
-    convMap.delete(convKey);
-    convMap.set(convKey, stepMap);
-  }
-  const rounded = Math.round(beforeTokens);
-  const prev = stepMap.get(stepKey);
-  if (prev !== rounded) {
-    stepMap.delete(stepKey);
-    stepMap.set(stepKey, rounded);
-    changed = true;
-    if (stepMap.size > MAX_STEPS_PER_CONV) {
-      const oldestStep = stepMap.keys().next().value;
-      if (oldestStep !== void 0) stepMap.delete(oldestStep);
-    }
-  }
-  return changed;
-}
-function resolveFromStore(store, model, contextWindow, maxOutputTokens) {
-  const key = normalizeCompactionModelKey(model);
-  const convMap = key ? store.get(key) : void 0;
-  if (convMap && convMap.size > 0) {
-    const convMedians = [];
-    for (const stepMap of convMap.values()) {
-      if (stepMap.size === 0) continue;
-      const validVals = [];
-      for (const tok of stepMap.values()) {
-        if (isValidAutoTokens(tok, contextWindow)) validVals.push(tok);
-      }
-      if (validVals.length > 0) {
-        convMedians.push(medianOf(validVals));
-      }
-    }
-    if (convMedians.length > 0) {
-      const globalMedian = medianOf(convMedians);
-      return {
-        threshold: Math.max(1e4, Math.round(globalMedian / 1e3) * 1e3),
-        source: "observed",
-        samples: convMedians.length
-      };
-    }
-  }
-  return {
-    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
-    source: "estimated",
-    samples: 0
-  };
-}
-function parseDiskStoreStrict(rawText) {
-  let parsed;
-  try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    return null;
-  }
-  if (!isPlainObject(parsed)) return null;
-  if (parsed.version !== 1) return null;
-  if (typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt) || parsed.updatedAt < 0) {
-    return null;
-  }
-  if (!isPlainObject(parsed.models)) return null;
-  const store = /* @__PURE__ */ new Map();
-  for (const [rawModel, rawConvs] of Object.entries(parsed.models)) {
-    if (isUnsafeObjectKey(rawModel)) continue;
-    if (!isPlainObject(rawConvs)) return null;
-    const modelKey = normalizeCompactionModelKey(rawModel);
-    if (!modelKey || isUnsafeObjectKey(modelKey)) continue;
-    const { contextWindow } = inferContextWindow(modelKey);
-    for (const [convId, rawSteps] of Object.entries(rawConvs)) {
-      if (isUnsafeObjectKey(convId)) continue;
-      if (!isPlainObject(rawSteps)) return null;
-      const trimmedConv = convId.trim();
-      if (!trimmedConv || trimmedConv === ANON_CONV_KEY || trimmedConv.length > 128 || isUnsafeObjectKey(trimmedConv)) {
-        continue;
-      }
-      for (const [stepKey, rawTok] of Object.entries(rawSteps)) {
-        if (isUnsafeObjectKey(stepKey)) continue;
-        if (!STEP_KEY_RE.test(stepKey)) return null;
-        if (typeof rawTok !== "number" || !Number.isFinite(rawTok) || rawTok <= 0) return null;
-        if (!isValidAutoTokens(rawTok, contextWindow)) continue;
-        addObservationToStore(store, modelKey, trimmedConv, stepKey, rawTok);
-      }
-    }
-  }
-  return store;
-}
-function serializeStore(store) {
-  const models = /* @__PURE__ */ Object.create(null);
-  for (const [modelKey, convMap] of store.entries()) {
-    if (!modelKey || isUnsafeObjectKey(modelKey)) continue;
-    const convObj = /* @__PURE__ */ Object.create(null);
-    let convCount = 0;
-    for (const [convId, stepMap] of convMap.entries()) {
-      if (!convId || convId === ANON_CONV_KEY || isUnsafeObjectKey(convId)) continue;
-      const stepObj = /* @__PURE__ */ Object.create(null);
-      let stepCount = 0;
-      for (const [stepKey, tok] of stepMap.entries()) {
-        if (!STEP_KEY_RE.test(stepKey) || isUnsafeObjectKey(stepKey)) continue;
-        stepObj[stepKey] = tok;
-        stepCount++;
-      }
-      if (stepCount > 0) {
-        convObj[convId] = stepObj;
-        convCount++;
-      }
-    }
-    if (convCount > 0) {
-      models[modelKey] = convObj;
-    }
-  }
-  return {
-    version: 1,
-    updatedAt: Date.now(),
-    models
-  };
-}
-function compactionThresholdsPath(env = process.env, explicitPluginDataDir) {
-  const baseDir = explicitPluginDataDir || resolveSharedPluginDataDir(env);
-  return join5(baseDir, STORE_FILENAME);
-}
-function ensureSidecarStoreLoaded(env = process.env) {
-  const p = compactionThresholdsPath(env);
-  if (loadedPath === p) return;
-  if (saveTimer) {
-    clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  pendingSavePath = null;
-  writePendingPath = null;
-  loadedPath = p;
-  observedByModel.clear();
-  if (!existsSync3(p)) return;
-  try {
-    const loaded = parseDiskStoreStrict(readFileSync3(p, "utf-8"));
-    if (!loaded) return;
-    for (const [mk, cm] of loaded.entries()) {
-      observedByModel.set(mk, cm);
-    }
-  } catch {
-  }
-}
-function flushStoreNow(targetPath) {
-  const p = targetPath || compactionThresholdsPath();
-  if (loadedPath && p !== loadedPath) return;
-  if (writeInFlight) {
-    writePendingPath = p;
-    return;
-  }
-  writeInFlight = true;
-  writePendingPath = null;
-  const tmp = `${p}.${process.pid}.${Date.now()}.${++writeSeq2}.tmp`;
-  try {
-    mkdirSync2(dirname3(p), { recursive: true, mode: 448 });
-    const payload = JSON.stringify(serializeStore(observedByModel));
-    const run = writeFile2(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename2(tmp, p)).catch(() => unlink2(tmp).catch(() => {
-    })).finally(() => {
-      writeInFlight = false;
-      if (writePromise === run) writePromise = null;
-      const nextPath = writePendingPath;
-      writePendingPath = null;
-      if (nextPath && nextPath === loadedPath) flushStoreNow(nextPath);
-    });
-    writePromise = run;
-  } catch {
-    writeInFlight = false;
-  }
-}
-function schedulePersistStore(delayMs = SAVE_DEBOUNCE_MS) {
-  pendingSavePath = compactionThresholdsPath();
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    const p = pendingSavePath || compactionThresholdsPath();
-    saveTimer = null;
-    pendingSavePath = null;
-    flushStoreNow(p);
-  }, delayMs);
-  saveTimer.unref?.();
-}
-function recordCompactionObservation(model, conversationId, stepIndex, beforeTokens, contextWindow, options = {}) {
-  const modelKey = normalizeCompactionModelKey(model);
-  if (!modelKey || isUnsafeObjectKey(modelKey)) return false;
-  if (!isValidAutoTokens(beforeTokens, contextWindow)) return false;
-  if (!Number.isFinite(stepIndex) || stepIndex < 0) return false;
-  ensureSidecarStoreLoaded();
-  const trimmedConv = String(conversationId || "").trim();
-  const convKey = trimmedConv && !isUnsafeObjectKey(trimmedConv) && trimmedConv.length <= 128 ? trimmedConv : ANON_CONV_KEY;
-  const stepKey = String(Math.floor(stepIndex));
-  const changed = addObservationToStore(observedByModel, modelKey, convKey, stepKey, beforeTokens);
-  if (changed && options.persist && convKey !== ANON_CONV_KEY) {
-    schedulePersistStore();
-  }
-  return changed;
-}
-function resolveCompactionThreshold(model, contextWindow, maxOutputTokens) {
-  ensureSidecarStoreLoaded();
-  return resolveFromStore(observedByModel, model, contextWindow, maxOutputTokens);
 }
 
 // src/server/workspaceConfig.ts
@@ -7214,17 +7233,24 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
   const discovered = allDiscovered.slice(0, MAX_CORPUS_SESSIONS);
   backfillState.total = discovered.length;
   const deletedChanged = reconcileDeletedSessions(appDataDirs, allDiskIds);
-  const stale = discovered.filter((d) => {
-    if (skipIds?.has(d.id)) return false;
-    if (force) return true;
-    if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
+  const needCompactionSeed = !isCompactionHistorySeeded() && discovered.length > 0 && areBrainsReadable(appDataDirs);
+  const workItems = [];
+  for (const d of discovered) {
+    if (skipIds?.has(d.id)) continue;
+    if (!force && isKnownFailedIndex(d.id, d.mtime, d.size)) continue;
     const hit = indexMap.get(d.id);
-    return !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
-  });
-  if (stale.length === 0) {
+    const isStale = force || !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
+    if (isStale) {
+      workItems.push({ item: d, seedOnly: false });
+    } else if (needCompactionSeed && hit && !hit.deletedAt && !hit.isSubagent && hit.compactions > 0) {
+      workItems.push({ item: d, seedOnly: true });
+    }
+  }
+  if (workItems.length === 0) {
     backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
     backfillState.lastUpdated = Date.now();
     if (deletedChanged) saveDiskCache();
+    if (needCompactionSeed) markCompactionHistorySeeded();
     return;
   }
   backfillState.running = true;
@@ -7234,31 +7260,41 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
     backfillTimer = null;
   }
   let cursor = 0;
+  let didMutateIndex = false;
   const step = () => {
     backfillTimer = null;
     if (myGen !== backfillGen) return;
     try {
-      const end = Math.min(cursor + SLICE_BATCH, stale.length);
+      const end = Math.min(cursor + SLICE_BATCH, workItems.length);
       for (let i = cursor; i < end; i++) {
         if (myGen !== backfillGen) return;
-        const item = stale[i];
-        try {
-          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
-          if (!indexed) recordFailedIndex(item.id, item.mtime, item.size);
-        } catch {
-          recordFailedIndex(item.id, item.mtime, item.size);
+        const { item, seedOnly } = workItems[i];
+        if (seedOnly) {
+          try {
+            analyzeConversation(item.appData, item.id, { includeLocalConfig: false, retainIncremental: false });
+          } catch {
+          }
+        } else {
+          try {
+            const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+            if (indexed) didMutateIndex = true;
+            else recordFailedIndex(item.id, item.mtime, item.size);
+          } catch {
+            recordFailedIndex(item.id, item.mtime, item.size);
+          }
         }
       }
       if (myGen !== backfillGen) return;
       cursor = end;
       backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
       backfillState.lastUpdated = Date.now();
-      if (cursor < stale.length) {
+      if (cursor < workItems.length) {
         backfillTimer = setTimeout(step, 30);
         backfillTimer.unref?.();
       } else {
         backfillState.running = false;
-        saveDiskCache();
+        if (didMutateIndex || deletedChanged) saveDiskCache();
+        if (needCompactionSeed) markCompactionHistorySeeded();
         const recheck = backfillPendingRecheck;
         backfillPendingRecheck = null;
         if (recheck) {

@@ -18,6 +18,7 @@ export interface CompactionThresholdResult {
 interface DiskCompactionStoreV1 {
   version: 1;
   updatedAt: number;
+  historySeeded?: boolean;
   models: Record<string, Record<string, Record<string, number>>>;
 }
 
@@ -34,6 +35,7 @@ type ObservationStore = Map<string, Map<string, Map<string, number>>>;
 
 const observedByModel: ObservationStore = new Map();
 let loadedPath: string | null = null;
+let historySeeded = false;
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingSavePath: string | null = null;
@@ -148,7 +150,7 @@ function resolveFromStore(
   };
 }
 
-function parseDiskStoreStrict(rawText: string): ObservationStore | null {
+function parseDiskStoreStrict(rawText: string): { store: ObservationStore; historySeeded: boolean } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -158,6 +160,9 @@ function parseDiskStoreStrict(rawText: string): ObservationStore | null {
   if (!isPlainObject(parsed)) return null;
   if (parsed.version !== 1) return null;
   if (typeof parsed.updatedAt !== 'number' || !Number.isFinite(parsed.updatedAt) || parsed.updatedAt < 0) {
+    return null;
+  }
+  if (parsed.historySeeded !== undefined && typeof parsed.historySeeded !== 'boolean') {
     return null;
   }
   if (!isPlainObject(parsed.models)) return null;
@@ -187,10 +192,10 @@ function parseDiskStoreStrict(rawText: string): ObservationStore | null {
       }
     }
   }
-  return store;
+  return { store, historySeeded: parsed.historySeeded === true };
 }
 
-function serializeStore(store: ObservationStore): DiskCompactionStoreV1 {
+function serializeStore(store: ObservationStore, seeded: boolean): DiskCompactionStoreV1 {
   const models = Object.create(null) as Record<string, Record<string, Record<string, number>>>;
   for (const [modelKey, convMap] of store.entries()) {
     if (!modelKey || isUnsafeObjectKey(modelKey)) continue;
@@ -217,6 +222,7 @@ function serializeStore(store: ObservationStore): DiskCompactionStoreV1 {
   return {
     version: 1,
     updatedAt: Date.now(),
+    ...(seeded ? { historySeeded: true } : {}),
     models,
   };
 }
@@ -249,11 +255,13 @@ function ensureSidecarStoreLoaded(env: NodeJS.ProcessEnv = process.env): void {
   writePendingPath = null;
   loadedPath = p;
   observedByModel.clear();
+  historySeeded = false;
   if (!existsSync(p)) return;
   try {
     const loaded = parseDiskStoreStrict(readFileSync(p, 'utf-8'));
     if (!loaded) return;
-    for (const [mk, cm] of loaded.entries()) {
+    historySeeded = loaded.historySeeded;
+    for (const [mk, cm] of loaded.store.entries()) {
       observedByModel.set(mk, cm);
     }
   } catch {
@@ -273,7 +281,7 @@ function flushStoreNow(targetPath?: string): void {
   const tmp = `${p}.${process.pid}.${Date.now()}.${++writeSeq}.tmp`;
   try {
     mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
-    const payload = JSON.stringify(serializeStore(observedByModel));
+    const payload = JSON.stringify(serializeStore(observedByModel, historySeeded));
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -329,6 +337,18 @@ export function recordCompactionObservation(
   return changed;
 }
 
+export function isCompactionHistorySeeded(): boolean {
+  ensureSidecarStoreLoaded();
+  return historySeeded;
+}
+
+export function markCompactionHistorySeeded(): void {
+  ensureSidecarStoreLoaded();
+  if (historySeeded) return;
+  historySeeded = true;
+  schedulePersistStore();
+}
+
 export function resolveCompactionThreshold(
   model: string,
   contextWindow: number,
@@ -356,7 +376,7 @@ export function readCompactionThresholdFromDiskSync(
     if (sig !== 'missing') {
       try {
         const parsed = parseDiskStoreStrict(readFileSync(p, 'utf-8'));
-        if (parsed) store = parsed;
+        if (parsed) store = parsed.store;
       } catch {
         // Ignore unreadable/corrupt file and fall back to defaults
       }
@@ -388,5 +408,6 @@ export function resetCompactionThresholdsForTests(): void {
   writePendingPath = null;
   observedByModel.clear();
   loadedPath = null;
+  historySeeded = false;
   diskReadCache = null;
 }

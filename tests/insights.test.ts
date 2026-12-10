@@ -16,9 +16,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   analyzeConversation,
+  compactionThresholdsPath,
   invalidateConversationDirCache,
   listRecentConversations,
   projectNameFromWorkspaceRoot,
+  resolveCompactionThreshold,
   shortModelName,
 } from '../src/server/transcript/index.ts';
 import {
@@ -2996,6 +2998,156 @@ test('sibling Git worktree merges into main repo project and survives removal wh
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
     if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
     else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('upgrading with existing v12 index seeds historical auto-compaction thresholds once in background', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-upgrade-seed-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  try {
+    const appData1 = join(root, 'app1');
+    const appData2 = join(root, 'app2');
+    const cacheDir = join(root, 'cache');
+    const pluginDataDir = join(root, 'plugin-data');
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
+    process.env.PLUGIN_DATA = pluginDataDir;
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    const nowIso = new Date().toISOString();
+    const convAuto = '11111111-1111-4111-8111-111111111111';
+    const convManual = '22222222-2222-4222-8222-222222222222';
+    const convPlain = '33333333-3333-4333-8333-333333333333';
+    const convActive = '44444444-4444-4444-8444-444444444444';
+
+    const writeConv = (base: string, id: string, lines: string[], mtimeSec: number) => {
+      const dir = join(base, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'transcript_full.jsonl');
+      writeFileSync(file, lines.join('\n') + '\n', 'utf-8');
+      utimesSync(file, mtimeSec, mtimeSec);
+    };
+
+    const autoLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Auto compact session' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-neon-high', input_tokens: 16_000, cache_read_tokens: 500_000, output_tokens: 400, content: 'working',
+      }),
+      JSON.stringify({
+        step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-neon-high', input_tokens: 516_000, output_tokens: 300, content: 'summary',
+      }),
+      JSON.stringify({
+        step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-neon-high', input_tokens: 4_000, cache_read_tokens: 80_000, output_tokens: 200, content: 'after',
+      }),
+    ];
+    const manualLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Manual compact session' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-neon', input_tokens: 10_000, cache_read_tokens: 440_000, output_tokens: 300, content: 'working',
+      }),
+      JSON.stringify({
+        step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: nowIso,
+        content: '<USER_REQUEST>\n/compact \n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 3, type: 'CHECKPOINT', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-neon', input_tokens: 450_000, output_tokens: 200, content: 'manual summary',
+      }),
+    ];
+    const plainLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Plain session' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-neon', input_tokens: 2_000, cache_read_tokens: 20_000, output_tokens: 100, content: 'done',
+      }),
+    ];
+    const activeLines = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Active other model' }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-carbon', input_tokens: 15_000, cache_read_tokens: 500_000, output_tokens: 300, content: 'working',
+      }),
+      JSON.stringify({
+        step_index: 2, type: 'CHECKPOINT', status: 'DONE', created_at: nowIso,
+        model: 'gemini-4-carbon', input_tokens: 515_000, output_tokens: 200, content: 'summary',
+      }),
+    ];
+
+    const t0 = Math.floor(Date.now() / 1000) - 60;
+    for (const base of [appData1, appData2]) {
+      writeConv(base, convAuto, autoLines, t0);
+      writeConv(base, convManual, manualLines, t0 + 1);
+      writeConv(base, convPlain, plainLines, t0 + 2);
+      writeConv(base, convActive, activeLines, t0 + 3);
+    }
+
+    // Step 1: Build a complete v12 disk index (simulating pre-Phase-2 version)
+    let prep = buildInsightsSnapshot([appData1], { preset: '7d' });
+    for (let i = 0; i < 30 && prep.backfill.running; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      prep = buildInsightsSnapshot([appData1], { preset: '7d' });
+    }
+    await flushInsightsDiskCacheForTests();
+
+    // Step 2: Simulate upgrade restart (cold parseCache via appData2 with identical mtime/size),
+    // and also simulate an active session writing 1 unseeded observation before Insights warmup runs.
+    const storePath = compactionThresholdsPath();
+    if (existsSync(storePath)) rmSync(storePath, { force: true });
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+
+    // Active session writes one model without historySeeded=true
+    const activeSnap = analyzeConversation(appData2, convActive, { includeLocalConfig: false });
+    assert.ok(activeSnap);
+    await flushInsightsDiskCacheForTests();
+    assert.equal(resolveCompactionThreshold('gemini-4-carbon', 1_000_000, 65_536).source, 'observed');
+    assert.equal(resolveCompactionThreshold('gemini-4-neon', 1_000_000, 65_536).source, 'estimated');
+
+    // Reload from disk (still unseeded) and open Insights WITHOUT forceRefresh
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    let snap = buildInsightsSnapshot([appData2], { preset: '7d', forceRefresh: false });
+    for (let i = 0; i < 30 && snap.backfill.running; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      snap = buildInsightsSnapshot([appData2], { preset: '7d', forceRefresh: false });
+    }
+    await flushInsightsDiskCacheForTests();
+
+    const neon = resolveCompactionThreshold('gemini-4-neon', 1_000_000, 65_536);
+    assert.equal(neon.source, 'observed', 'background upgrade seed must calibrate indexed compaction sessions');
+    assert.equal(neon.threshold, 516_000);
+    assert.equal(neon.samples, 1, 'manual /compact session must still be excluded');
+
+    const carbon = resolveCompactionThreshold('gemini-4-carbon', 1_000_000, 65_536);
+    assert.equal(carbon.source, 'observed');
+    assert.equal(carbon.threshold, 515_000);
+
+    const diskPayload = JSON.parse(readFileSync(storePath, 'utf-8')) as { historySeeded?: boolean };
+    assert.equal(diskPayload.historySeeded, true, 'completed upgrade seed must persist historySeeded marker');
+
+    // Step 3: Next restart must NOT re-trigger background seeding when files are unchanged
+    resetInsightsStateForTests();
+    invalidateConversationDirCache();
+    const afterRestart = buildInsightsSnapshot([appData2], { preset: '7d', forceRefresh: false });
+    assert.equal(afterRestart.backfill.running, false, 'subsequent restart must skip already-seeded history');
+    assert.equal(resolveCompactionThreshold('gemini-4-neon', 1_000_000, 65_536).threshold, 516_000);
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -9,6 +9,12 @@ import type {
 } from '../../shared/types.ts';
 import { toLocalDateKey } from '../../shared/format.ts';
 import {
+  flushCompactionThresholdsForTests,
+  isCompactionHistorySeeded,
+  markCompactionHistorySeeded,
+  resetCompactionThresholdsForTests,
+} from '../compactionThresholds.ts';
+import {
   getAllCachedConvMeta,
   ID_RE,
   isKnownTopLevelConversation,
@@ -290,6 +296,7 @@ export async function flushInsightsDiskCacheForTests(): Promise<void> {
   while (diskWritePromise) {
     await diskWritePromise;
   }
+  await flushCompactionThresholdsForTests();
 }
 
 function saveDiskCache(delayMs = 50): void {
@@ -341,6 +348,7 @@ export function resetInsightsStateForTests(): void {
   backfillState.running = false;
   backfillState.lastUpdated = 0;
   backfillState.loadedDisk = false;
+  resetCompactionThresholdsForTests();
 }
 
 function setIndexMapEntry(id: string, summary: IndexedSessionSummary): void {
@@ -558,19 +566,27 @@ export function triggerInsightsBackfill(
   backfillState.total = discovered.length;
 
   const deletedChanged = reconcileDeletedSessions(appDataDirs, allDiskIds);
+  const needCompactionSeed =
+    !isCompactionHistorySeeded() && discovered.length > 0 && areBrainsReadable(appDataDirs);
 
-  const stale = discovered.filter((d) => {
-    if (skipIds?.has(d.id)) return false;
-    if (force) return true;
-    if (isKnownFailedIndex(d.id, d.mtime, d.size)) return false;
+  const workItems: Array<{ item: (typeof discovered)[number]; seedOnly: boolean }> = [];
+  for (const d of discovered) {
+    if (skipIds?.has(d.id)) continue;
+    if (!force && isKnownFailedIndex(d.id, d.mtime, d.size)) continue;
     const hit = indexMap.get(d.id);
-    return !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
-  });
+    const isStale = force || !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
+    if (isStale) {
+      workItems.push({ item: d, seedOnly: false });
+    } else if (needCompactionSeed && hit && !hit.deletedAt && !hit.isSubagent && hit.compactions > 0) {
+      workItems.push({ item: d, seedOnly: true });
+    }
+  }
 
-  if (stale.length === 0) {
+  if (workItems.length === 0) {
     backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
     backfillState.lastUpdated = Date.now();
     if (deletedChanged) saveDiskCache();
+    if (needCompactionSeed) markCompactionHistorySeeded();
     return;
   }
 
@@ -581,21 +597,31 @@ export function triggerInsightsBackfill(
     backfillTimer = null;
   }
   let cursor = 0;
+  let didMutateIndex = false;
 
   const step = () => {
     backfillTimer = null;
     if (myGen !== backfillGen) return;
     try {
-      const end = Math.min(cursor + SLICE_BATCH, stale.length);
+      const end = Math.min(cursor + SLICE_BATCH, workItems.length);
       for (let i = cursor; i < end; i++) {
         if (myGen !== backfillGen) return;
-        const item = stale[i];
-        try {
-          const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
-          if (!indexed) recordFailedIndex(item.id, item.mtime, item.size);
-        } catch {
-          // skip corrupt session instead of wedging backfill
-          recordFailedIndex(item.id, item.mtime, item.size);
+        const { item, seedOnly } = workItems[i];
+        if (seedOnly) {
+          try {
+            analyzeConversation(item.appData, item.id, { includeLocalConfig: false, retainIncremental: false });
+          } catch {
+            // skip unreadable session during one-time compaction calibration
+          }
+        } else {
+          try {
+            const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
+            if (indexed) didMutateIndex = true;
+            else recordFailedIndex(item.id, item.mtime, item.size);
+          } catch {
+            // skip corrupt session instead of wedging backfill
+            recordFailedIndex(item.id, item.mtime, item.size);
+          }
         }
       }
       if (myGen !== backfillGen) return;
@@ -603,12 +629,13 @@ export function triggerInsightsBackfill(
       backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
       backfillState.lastUpdated = Date.now();
 
-      if (cursor < stale.length) {
+      if (cursor < workItems.length) {
         backfillTimer = setTimeout(step, 30);
         backfillTimer.unref?.();
       } else {
         backfillState.running = false;
-        saveDiskCache();
+        if (didMutateIndex || deletedChanged) saveDiskCache();
+        if (needCompactionSeed) markCompactionHistorySeeded();
         const recheck = backfillPendingRecheck;
         backfillPendingRecheck = null;
         if (recheck) {

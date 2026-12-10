@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1419,6 +1419,50 @@ test('Phase 2.2: incremental transcript reader appends by byte offset, handles p
     const detail5 = loadStepDetail(root, convId, 5);
     assert.ok(detail5);
     assert.equal(detail5.step.content, '精确定位详情内容-UTF8');
+
+    // Fallback 0: unchanged file stays on 0-byte fast path, while equal-length in-place middle rewrite
+    // (same inode, same size, same 256B head/tail, newer mtime) falls back to full read so snapshot & detail agree.
+    const eqConvId = '55555555-5555-4555-8555-555555555555';
+    const eqLogsDir = join(root, 'brain', eqConvId, '.system_generated', 'logs');
+    mkdirSync(eqLogsDir, { recursive: true });
+    const eqFile = join(eqLogsDir, 'transcript_full.jsonl');
+    const eqLinesBefore = [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: `HEAD ${'H'.repeat(300)}` }),
+      JSON.stringify({
+        step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+        model: 'gemini-3-pro', input_tokens: 60000, cache_read_tokens: 0, output_tokens: 100,
+        content: 'middle payload',
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: `TAIL ${'T'.repeat(300)}` }),
+    ];
+    const eqTextBefore = eqLinesBefore.join('\n') + '\n';
+    const eqTextAfter = eqTextBefore.replace('"input_tokens":60000', '"input_tokens":80000');
+    assert.equal(Buffer.byteLength(eqTextAfter, 'utf-8'), Buffer.byteLength(eqTextBefore, 'utf-8'));
+    writeFileSync(eqFile, eqTextBefore, 'utf-8');
+
+    const eqSnapBefore = analyzeConversation(root, eqConvId, { includeLocalConfig: false });
+    assert.equal(eqSnapBefore?.summary.currentPromptTokens, 60_000);
+    const eqReadBefore = readTranscriptIncremental(eqFile, null);
+    assert.ok(eqReadBefore);
+
+    const eqReadSame = readTranscriptIncremental(eqFile, eqReadBefore.state);
+    assert.ok(eqReadSame);
+    assert.equal(eqReadSame.mode, 'incremental');
+    assert.equal(eqReadSame.bytesRead, 0);
+
+    const oldMtimeSec = Math.floor(statSync(eqFile).mtimeMs / 1000);
+    writeFileSync(eqFile, eqTextAfter, 'utf-8');
+    utimesSync(eqFile, oldMtimeSec + 5, oldMtimeSec + 5);
+
+    const eqReadAfter = readTranscriptIncremental(eqFile, eqReadBefore.state);
+    assert.ok(eqReadAfter);
+    assert.equal(eqReadAfter.mode, 'full', 'same-size mtime change must fall back to full read');
+
+    const eqSnapAfter = analyzeConversation(root, eqConvId, { includeLocalConfig: false });
+    const eqDetailAfter = loadStepDetail(root, eqConvId, 1);
+    assert.equal(eqSnapAfter?.summary.currentPromptTokens, 80_000);
+    assert.equal(eqDetailAfter?.step.input_tokens, 80_000);
+    assert.notEqual(eqSnapAfter?.etag, eqSnapBefore?.etag);
 
     // Fallback 1: in-place head rewrite with >= size (same inode) -> head signature mismatch forces full read
     const rewrittenText =
