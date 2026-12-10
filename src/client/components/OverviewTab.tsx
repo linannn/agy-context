@@ -7,12 +7,12 @@ import {
   CONTEXT_SPIKE_THRESHOLD,
   defaultCompactionThreshold,
 } from '../../shared/categories.ts';
-import { fmtCompact, fmtDuration } from '../../shared/format.ts';
+import { fmtCompact, fmtDuration, fmtPct } from '../../shared/format.ts';
 import { OverviewHeroCard } from './OverviewHeroCard.tsx';
 import { OverviewResourcesCard, SCOPE_LABEL } from './OverviewResourcesCard.tsx';
 import { Donut, SliceList } from './Primitives.tsx';
 import { SessionConsumptionCard } from './SessionConsumptionCard.tsx';
-import { useTip } from './Tooltip.tsx';
+import { type TipSpec, useTip } from './Tooltip.tsx';
 
 export { SCOPE_LABEL };
 
@@ -67,7 +67,6 @@ const BUCKET_SHORT: Record<OverviewBucketKey, string> = {
 };
 
 const RULES_COLOR = 'var(--cat-rules)';
-const MODEL_PALETTE = ['#3b82f6', '#f59e0b', '#10b981', '#8b5cf6', '#ec4899'];
 
 export function OverviewTab(props: {
   snap: SessionSnapshot;
@@ -104,7 +103,6 @@ export function OverviewTab(props: {
   const [hoverFree, setHoverFree] = useState(false);
   const [hoverBase, setHoverBase] = useState<'line' | 'stat' | null>(null);
   const [dismissedAlerts, setDismissedAlerts] = useState<Set<string>>(() => loadDismissedAlerts());
-  const [modelsOpen, setModelsOpen] = useState(true);
 
   useEffect(() => {
     setBreakdownScope('active');
@@ -261,6 +259,23 @@ export function OverviewTab(props: {
     setHoverCat(bucket);
   };
 
+  const sortedModels = useMemo(
+    () =>
+      [...snap.models].sort((a, b) => {
+        const aBilled = a.inputTokens + a.cacheReadTokens + a.outputTokens;
+        const bBilled = b.inputTokens + b.cacheReadTokens + b.outputTokens;
+        return bBilled - aBilled || b.turns - a.turns;
+      }),
+    [snap.models],
+  );
+  const modelShortNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of snap.models) {
+      counts.set(m.shortName, (counts.get(m.shortName) || 0) + 1);
+    }
+    return counts;
+  }, [snap.models]);
+
   const cumHitRate = s.sessionCacheHitRate ?? 0;
   const cumHit = (cumHitRate * 100).toFixed(1);
   const lastHit = ((s.latestCacheHitRate ?? 0) * 100).toFixed(1);
@@ -331,7 +346,7 @@ export function OverviewTab(props: {
             head: `累计缓存命中率 · ${cumHit}%`,
             rows: [
               { label: '缓存命中读取', value: fmtCompact(s.sessionCacheReadTokens), color: 'var(--color-green-500)' },
-              { label: '未命中新输入', value: fmtCompact(s.sessionInputTokens), color: 'var(--color-blue-500)' },
+              { label: '新输入', value: fmtCompact(s.sessionInputTokens), color: 'var(--color-blue-500)' },
               { label: '累计总输入', value: fmtCompact(s.sessionTotalPromptTokens) },
             ],
             foot: `最近一次请求命中 ${lastHit}%`,
@@ -389,7 +404,102 @@ export function OverviewTab(props: {
         </div>
       </section>
 
-      {/* 3. Context Category Breakdown Donut + Sorted Share List (Active Window / Session Cumulative Prompt) */}
+      {/* 3. Session Cumulative Token Consumption Card (Input / Cache / Output breakdown) */}
+      <SessionConsumptionCard conversationId={snap.conversationId} summary={s} />
+
+      {/* 4. Multi-Model Breakdown (static card, unified 3-color composition bar) */}
+      {s.isMultiModel && sortedModels.length > 1 ? (
+        <section className="ci-card">
+          <div className="ci-card-head">
+            <h2 className="ci-card-title">多模型开销</h2>
+            <span className="ci-card-sub">
+              切换 {s.modelSwitches} 次
+              {s.switchColdPrefillTokens > 0 ? ` · 冷启动 ~${fmtCompact(s.switchColdPrefillTokens)}` : ''}
+            </span>
+          </div>
+          <div className="ci-models-body">
+            {sortedModels.map((m) => {
+              const billed = m.inputTokens + m.cacheReadTokens + m.outputTokens;
+              const safeBilled = Math.max(1, billed);
+              const hasPrompt = m.totalPromptTokens > 0;
+              const hitText = hasPrompt ? fmtPct(m.cacheHitRate * 100) : '-';
+              const isCur = m.model === s.model;
+              const hasCollision = (modelShortNameCounts.get(m.shortName) || 0) > 1;
+              const displayName = hasCollision && m.model !== m.shortName ? m.model : m.shortName;
+              const thinking = m.thinkingTokens || 0;
+              const safeOut = Math.max(1, m.outputTokens);
+              const ioParts = [
+                { key: 'input', label: '输入', value: m.inputTokens, color: 'var(--color-blue-500)' },
+                { key: 'cache', label: 'Cache', value: m.cacheReadTokens, color: 'var(--color-green-500)' },
+                { key: 'output', label: '输出', value: m.outputTokens, color: 'var(--color-amber-500)' },
+              ];
+              const modelTip: TipSpec = {
+                head: displayName,
+                rows: [
+                  { label: '缓存命中率', value: hitText },
+                  { label: '请求次数', value: m.turns > 0 ? `${fmtCompact(m.turns)} 次` : '压缩调用' },
+                  ...(m.switchInCount > 0
+                    ? [
+                        {
+                          label: '切入次数',
+                          value: `${m.switchInCount} 次`,
+                          ...(m.switchColdPrefillTokens > 0
+                            ? { sub: `冷启动 ~${fmtCompact(m.switchColdPrefillTokens)}` }
+                            : {}),
+                        },
+                      ]
+                    : []),
+                  ...(thinking > 0
+                    ? [
+                        {
+                          label: '其中思考',
+                          value: fmtCompact(thinking),
+                          sub: `占输出 ${fmtPct((thinking / safeOut) * 100, 0)}`,
+                        },
+                      ]
+                    : []),
+                ],
+              };
+              return (
+                <div key={m.model} className="ci-model-row" {...tip<HTMLDivElement>(modelTip)}>
+                  <div className="ci-model-head">
+                    <span className="ci-model-name">
+                      <span className="ci-model-name-txt">{displayName}</span>
+                      {isCur ? <span className="ci-tag-primary">当前</span> : null}
+                    </span>
+                    <strong className="ci-model-total">{fmtCompact(billed)}</strong>
+                  </div>
+                  <div className="ci-model-bar" role="img" aria-label={`${displayName} 输入、Cache 与输出占比条`}>
+                    {ioParts
+                      .filter((p) => p.value > 0)
+                      .map((p) => (
+                        <span
+                          key={p.key}
+                          style={{
+                            flex: `${p.value} 1 0%`,
+                            background: p.color,
+                          }}
+                        />
+                      ))}
+                  </div>
+                  <div className="ci-io-legend">
+                    {ioParts.map((p) => (
+                      <span key={p.key} className="ci-io-item">
+                        <i style={{ background: p.color }} />
+                        <span>{p.label}</span>
+                        <strong>{fmtCompact(p.value)}</strong>
+                        <em>{fmtPct((p.value / safeBilled) * 100, 1)}</em>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      {/* 5. Context Category Breakdown Donut + Sorted Share List (Active Window / Session Cumulative Prompt) */}
       <section className="ci-card">
         <div className="ci-card-head ci-card-head-center">
           <h2 className="ci-card-title">上下文分类占比</h2>
@@ -476,78 +586,6 @@ export function OverviewTab(props: {
           </div>
         )}
       </section>
-
-      {/* 4. Session Cumulative Token Consumption Card (Input / Cache / Output breakdown) */}
-      <SessionConsumptionCard conversationId={snap.conversationId} summary={s} />
-
-      {/* 5. Multi-Model Orchestrator Comparison (collapsible) */}
-      {s.isMultiModel && snap.models.length > 1 ? (
-        <section className="ci-card">
-          <button
-            type="button"
-            className="ci-fold-head"
-            aria-expanded={modelsOpen}
-            onClick={() => setModelsOpen((v) => !v)}
-          >
-            <span className={`ci-chevron ${modelsOpen ? 'open' : ''}`}>▸</span>
-            <h2 className="ci-card-title">多模型开销对比 (Orchestrator)</h2>
-            <span className="spacer" />
-            <span className="ci-card-sub">
-              切换 {s.modelSwitches} 次 · 冷启动 ~{fmtCompact(s.switchColdPrefillTokens)}
-            </span>
-          </button>
-          {modelsOpen ? (
-            <div className="ci-models-body">
-              {snap.models.map((m, idx) => {
-                const color = MODEL_PALETTE[idx % MODEL_PALETTE.length];
-                const hitPct = (m.cacheHitRate * 100).toFixed(1);
-                const isCur = m.model === s.model;
-                return (
-                  <div key={m.model} className="ci-model-row">
-                    <div className="ci-model-head">
-                      <span className="ci-model-name" title={m.model}>
-                        <span className="ci-dot round" style={{ background: color }} />
-                        <span>{m.shortName}</span>
-                        {isCur ? <span className="ci-tag-primary">当前</span> : null}
-                      </span>
-                      <span>
-                        缓存命中 <strong>{hitPct}%</strong> · {m.turns} 次请求
-                      </span>
-                    </div>
-                    <div className="ci-model-hit-row">
-                      <div className="ci-model-hit-bar">
-                        <div
-                          className="ci-model-hit-fill"
-                          style={{ width: `${Math.min(100, m.cacheHitRate * 100).toFixed(1)}%`, background: color }}
-                        />
-                      </div>
-                      <span className="ci-card-sub">
-                        {fmtCompact(m.cacheReadTokens)} / {fmtCompact(m.totalPromptTokens)}
-                      </span>
-                    </div>
-                    <div className="ci-model-stats">
-                      <span>
-                        最新上下文: <strong>{fmtCompact(m.latestPromptTokens)}</strong>
-                      </span>
-                      <span>
-                        未命中缓存: <strong>{fmtCompact(m.inputTokens)}</strong>
-                      </span>
-                      <span>
-                        输出: <strong>{fmtCompact(m.outputTokens)}</strong>
-                      </span>
-                      {m.switchInCount > 0 ? (
-                        <span>
-                          切入 {m.switchInCount} 次 · 冷启动 ~<strong>{fmtCompact(m.switchColdPrefillTokens)}</strong>
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
 
       {/* 6. Active Window Tracked Resources (Reordered: Rules -> Skills -> Checkpoints -> MCP -> Subagents -> Commands -> Files) */}
       <OverviewResourcesCard

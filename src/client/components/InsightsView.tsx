@@ -256,6 +256,7 @@ export function InsightsView(props: {
             const delBilled = k.deletedBilledTokens || 0;
             const unattrBilled = k.unattributedSubagentBilledTokens || 0;
             const billedSafe = Math.max(1, k.billedTokens);
+            const thinkingTotal = data.tokenBreakdown.find((b) => b.key === 'thinking')?.value || 0;
             const hiddenParts = [
               delBilled > 0 ? `已删会话 ${fmtCompact(delBilled)}` : '',
               unattrBilled > 0 ? `未归属子代理 ${fmtCompact(unattrBilled)}` : '',
@@ -276,7 +277,7 @@ export function InsightsView(props: {
                   color: 'var(--color-green-500)',
                 },
                 {
-                  label: '生成输出',
+                  label: thinkingTotal > 0 ? `生成输出 (含思考 ${fmtCompact(thinkingTotal)})` : '生成输出',
                   value: fmtCompact(k.outputTokens),
                   sub: fmtPct((k.outputTokens / billedSafe) * 100),
                   color: 'var(--color-amber-500)',
@@ -422,7 +423,6 @@ export function InsightsView(props: {
         locale={locale}
         preset={preset}
         resetTick={resetTick}
-        selectedModel={selectedPick?.kind === 'model' ? selectedPick.name : null}
         onSelectPick={(pick) => {
           updateListState((prev) => ({
             selectedPick:

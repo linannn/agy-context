@@ -44,9 +44,20 @@ function resolveRgb255(cssColor: string): [number, number, number] | null {
  */
 export function initHostThemeSync(): () => void {
   const sync = () => {
+    const root = document.documentElement;
+    const rawBg = getComputedStyle(root).getPropertyValue('--background').trim();
+    if (!rawBg) {
+      if (root.dataset.theme === 'dark' || root.dataset.theme === 'light') return;
+      const prefersDark =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+      root.dataset.theme = prefersDark ? 'dark' : 'light';
+      return;
+    }
     const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
-    document.documentElement.appendChild(probe);
+    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background)';
+    root.appendChild(probe);
     const c = getComputedStyle(probe).color;
     probe.remove();
     const rgb = resolveRgb255(c);
@@ -54,8 +65,8 @@ export function initHostThemeSync(): () => void {
     const [r, g, b] = rgb.map((v) => v / 255);
     const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     const theme = lum < 0.5 ? 'dark' : 'light';
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
+    if (root.dataset.theme !== theme) {
+      root.dataset.theme = theme;
     }
   };
   sync();

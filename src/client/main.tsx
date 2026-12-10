@@ -1,6 +1,9 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.tsx';
+import { restoreReloadTheme } from './hotReload.ts';
+
+restoreReloadTheme();
 
 interface BoundaryState {
   error: Error | null;

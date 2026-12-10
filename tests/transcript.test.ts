@@ -193,6 +193,43 @@ test('multi-model orchestrator tracks switches and cold prefill without distorti
   assert.ok(snap.events.some((e) => e.kind === 'model'));
 });
 
+test('ModelAggregate tracks per-model thinkingTokens conservatively with generatedReasoning', () => {
+  const rawSteps = [
+    { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: 'Analyze' },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'claude-opus-4-6-thinking',
+      input_tokens: 20_000,
+      cache_read_tokens: 0,
+      output_tokens: 1_000,
+      thinking: 'T'.repeat(3000),
+      content: 'A'.repeat(1000),
+    },
+    {
+      step_index: 2,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      model: 'gemini-2.5-flash',
+      input_tokens: 21_000,
+      cache_read_tokens: 0,
+      output_tokens: 500,
+      content: 'Fast reply without thinking.',
+    },
+  ];
+  const snap = buildContextSnapshot(rawSteps, { conversationId: 'conv-mm-think', includeLocalConfig: false });
+  const opus = snap.models.find((m) => m.model === 'claude-opus-4-6-thinking');
+  const flash = snap.models.find((m) => m.model === 'gemini-2.5-flash');
+  assert.ok(opus && flash);
+  assert.ok(opus.thinkingTokens > 600 && opus.thinkingTokens < 1_000);
+  assert.equal(flash.thinkingTokens, 0);
+  assert.equal(
+    snap.models.reduce((sum, m) => sum + m.thinkingTokens, 0),
+    snap.summary.generatedReasoning,
+  );
+});
+
 test('parseTranscriptBuffer skips torn final line and readStepDetail truncates oversized payload', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ctx-test-'));
   try {

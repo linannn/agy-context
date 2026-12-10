@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { BilledCategory, InsightsPreset, InsightsSnapshot } from '../../shared/types.ts';
 import { RING_COLOR, TIMING_COLOR } from '../../shared/categories.ts';
-import { fmtCompact, fmtDuration, fmtNum, fmtPct } from '../../shared/format.ts';
+import { fmtCompact, fmtDuration, fmtPct } from '../../shared/format.ts';
 import { makeT, ringLabelOf, type Locale } from '../i18n.ts';
 import { Card, Donut, IconClock, IconPie, SliceList } from './Primitives.tsx';
 import { type TipSpec, useTip } from './Tooltip.tsx';
@@ -23,27 +23,15 @@ const TIMING_SHORT_ZH = {
   other: '调度开销',
 } as const;
 
-const MODEL_RANK_COLORS = [
-  'var(--color-blue-500)',
-  'var(--color-purple-500)',
-  'var(--color-teal-500)',
-  'var(--color-amber-500)',
-  'var(--color-pink-500)',
-  'var(--color-indigo-500)',
-  'var(--color-orange-500)',
-  'var(--color-green-500)',
-] as const;
-
 export function InsightsStatsBand(props: {
   data: InsightsSnapshot;
   locale: Locale;
   preset: InsightsPreset;
   resetTick: number;
-  selectedModel?: string | null;
-  onSelectPick: (pick: { kind: 'model' | 'skill' | 'tool' | 'cmd'; name: string; label?: string }) => void;
+  onSelectPick: (pick: { kind: 'skill' | 'tool' | 'cmd'; name: string }) => void;
   onInspectSession: (convId: string) => void;
 }) {
-  const { data, locale, preset, resetTick, selectedModel = null, onSelectPick, onInspectSession } = props;
+  const { data, locale, preset, resetTick, onSelectPick, onInspectSession } = props;
   const t = useMemo(() => makeT(locale), [locale]);
   const tip = useTip();
 
@@ -66,12 +54,28 @@ export function InsightsStatsBand(props: {
     .sort((a, b) => b.value - a.value);
   const tokenTotal = sortedTokenSlices.reduce((a, b) => a + b.value, 0);
 
-  const ioTotal = Math.max(1, (k.inputTokens || 0) + (k.cacheReadTokens || 0) + (k.outputTokens || 0));
+  const ioSum = (k.inputTokens || 0) + (k.cacheReadTokens || 0) + (k.outputTokens || 0);
+  const ioTotal = Math.max(1, ioSum);
+  const thinkingTotal = data.tokenBreakdown.find((b) => b.key === 'thinking')?.value || 0;
+  const outputTotal = k.outputTokens || 0;
   const ioParts = [
-    { key: 'input', label: '输入', detail: '新输入（未命中缓存）', value: k.inputTokens || 0, color: 'var(--color-blue-500)' },
-    { key: 'cache', label: 'Cache', detail: '缓存命中读取', value: k.cacheReadTokens || 0, color: 'var(--color-green-500)' },
-    { key: 'output', label: '输出', detail: '模型生成输出', value: k.outputTokens || 0, color: 'var(--color-amber-500)' },
+    { key: 'input', label: '输入', value: k.inputTokens || 0, color: 'var(--color-blue-500)' },
+    { key: 'cache', label: 'Cache', value: k.cacheReadTokens || 0, color: 'var(--color-green-500)' },
+    { key: 'output', label: '输出', value: outputTotal, color: 'var(--color-amber-500)' },
   ];
+  const outputThinkingTip: TipSpec | null =
+    thinkingTotal > 0 && outputTotal > 0
+      ? {
+          rows: [
+            {
+              label: '其中思考',
+              value: fmtCompact(thinkingTotal),
+              sub: `占输出 ${fmtPct((thinkingTotal / Math.max(1, outputTotal)) * 100, 0)}`,
+              color: 'var(--color-amber-500)',
+            },
+          ],
+        }
+      : null;
 
   const sortedTimingSlices = [
     { key: 'llm' as const, label: t('timing.llm'), shortLabel: locale === 'zh' ? TIMING_SHORT_ZH.llm : 'Model', color: TIMING_COLOR.llm, value: data.timing.llmMs },
@@ -90,8 +94,6 @@ export function InsightsStatsBand(props: {
     data.skillTokenTotal || (data.skillTokenTally || []).reduce((a, b) => a + (b.tokens || 0), 0),
   );
   const modelList = data.models || [];
-  const modelTokenTotal = Math.max(1, modelList.reduce((a, b) => a + b.tokens, 0));
-  const anyModelHasThinking = modelList.some((m) => m.thinkingTokens > 0);
   const shortNameCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of modelList) {
@@ -280,11 +282,12 @@ export function InsightsStatsBand(props: {
                     key={p.key}
                     className={ioHover !== null && ioHover !== p.key ? 'dim' : ioHover === p.key ? 'on' : ''}
                     style={{
-                      width: `${Math.max(1, (p.value / ioTotal) * 100).toFixed(2)}%`,
+                      flex: `${p.value} 1 0%`,
                       background: p.color,
                     }}
-                    title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / ioTotal) * 100)})`}
-                    onMouseEnter={() => setIoHover(p.key)}
+                    {...(p.key === 'output'
+                      ? tip<HTMLSpanElement>(outputThinkingTip, { onMouseEnter: () => setIoHover(p.key) })
+                      : { onMouseEnter: () => setIoHover(p.key) })}
                   />
                 ))}
             </div>
@@ -296,8 +299,9 @@ export function InsightsStatsBand(props: {
                   <span
                     key={p.key}
                     className={`lc-io-item ${on ? 'on' : ''} ${dim ? 'dim' : ''}`}
-                    title={`${p.detail}: ${fmtNum(p.value)} tokens (${fmtPct((p.value / ioTotal) * 100)})`}
-                    onMouseEnter={() => setIoHover(p.key)}
+                    {...(p.key === 'output'
+                      ? tip<HTMLSpanElement>(outputThinkingTip, { onMouseEnter: () => setIoHover(p.key) })
+                      : { onMouseEnter: () => setIoHover(p.key) })}
                   >
                     <i style={{ background: p.color }} />
                     <span>{p.label}</span>
@@ -313,111 +317,75 @@ export function InsightsStatsBand(props: {
         {modelList.length > 0 ? (
           <Card title="模型分布">
             <div className="lc-model-list">
-              {(modelsExpanded ? modelList : modelList.slice(0, 5)).map((m, idx) => {
-                const share = (m.tokens / modelTokenTotal) * 100;
-                const barW = Math.max(2, share);
-                const color = MODEL_RANK_COLORS[idx % MODEL_RANK_COLORS.length];
-                const safeTok = Math.max(1, m.tokens);
+              {(modelsExpanded ? modelList : modelList.slice(0, 5)).map((m) => {
+                const mIoSum = m.inputTokens + m.cacheReadTokens + m.outputTokens;
+                const safeIo = Math.max(1, mIoSum);
                 const safeOut = Math.max(1, m.outputTokens);
                 const hasPrompt = m.inputTokens + m.cacheReadTokens > 0;
-                const active = selectedModel === m.model;
+                const hitText = hasPrompt ? fmtPct(m.cacheHitRate * 100) : '-';
                 const hasCollision = (shortNameCounts.get(m.shortName) || 0) > 1;
                 const displayName = hasCollision && m.model !== m.shortName ? m.model : m.shortName;
+                const mIoParts = [
+                  { key: 'input', label: '输入', value: m.inputTokens, color: 'var(--color-blue-500)' },
+                  { key: 'cache', label: 'Cache', value: m.cacheReadTokens, color: 'var(--color-green-500)' },
+                  { key: 'output', label: '输出', value: m.outputTokens, color: 'var(--color-amber-500)' },
+                ];
                 const modelTip: TipSpec = {
-                  head: `${displayName} · ${fmtCompact(m.tokens)} (${fmtPct(share)})`,
+                  head: displayName,
                   rows: [
-                    {
-                      label: '新输入',
-                      value: fmtCompact(m.inputTokens),
-                      sub: fmtPct((m.inputTokens / safeTok) * 100),
-                      color: 'var(--color-blue-500)',
-                    },
-                    {
-                      label: 'Cache 读取',
-                      value: fmtCompact(m.cacheReadTokens),
-                      sub: fmtPct((m.cacheReadTokens / safeTok) * 100),
-                      color: 'var(--color-green-500)',
-                    },
-                    {
-                      label: '生成输出',
-                      value: fmtCompact(m.outputTokens),
-                      sub: fmtPct((m.outputTokens / safeTok) * 100),
-                      color: 'var(--color-amber-500)',
-                    },
+                    { label: '缓存命中率', value: hitText },
+                    { label: '请求次数', value: m.calls > 0 ? `${fmtCompact(m.calls)} 次` : '压缩调用' },
+                    ...(m.llmMs > 0 ? [{ label: '推理耗时', value: fmtDuration(m.llmMs) }] : []),
+                    ...(m.tps > 0 ? [{ label: '输出速率', value: `${m.tps} tok/s` }] : []),
                     ...(m.thinkingTokens > 0
                       ? [
                           {
                             label: '其中思考',
                             value: fmtCompact(m.thinkingTokens),
                             sub: `占输出 ${fmtPct((m.thinkingTokens / safeOut) * 100, 0)}`,
-                            color: 'var(--color-violet-500)',
                           },
                         ]
                       : []),
-                    {
-                      label: '缓存命中率',
-                      value: fmtPct(m.cacheHitRate * 100),
-                    },
                   ],
-                  ...(m.model !== displayName ? { note: m.model } : {}),
-                  foot: `${fmtCompact(m.calls)} 次请求 · ${fmtDuration(m.llmMs)}${m.tps > 0 ? ` · ${m.tps} tok/s` : ''}`,
                 };
                 return (
-                  <button
-                    key={m.model}
-                    type="button"
-                    className={`lc-model-row ${active ? 'on' : ''}`}
-                    aria-pressed={active}
-                    {...tip<HTMLButtonElement>(modelTip)}
-                    onClick={() => onSelectPick({ kind: 'model', name: m.model, label: displayName })}
-                  >
+                  <div key={m.model} className="lc-model-row" {...tip<HTMLDivElement>(modelTip)}>
                     <div className="lc-model-top">
                       <span className="lc-model-name">
-                        <i className="lc-model-dot" style={{ background: color }} aria-hidden="true" />
                         <span>{displayName}</span>
                       </span>
                       <span className="lc-model-val">
                         <b>{fmtCompact(m.tokens)}</b>
-                        <span className="lc-model-pct">{fmtPct(share, 0)}</span>
                       </span>
                     </div>
-                    <div className="lc-model-track" aria-hidden="true">
-                      <span className="lc-model-fill" style={{ width: `${barW.toFixed(1)}%`, background: color }} />
+                    <div
+                      className="lc-model-bar"
+                      role="img"
+                      aria-label={`${displayName} 输入、Cache 与输出占比条`}
+                    >
+                      {mIoParts
+                        .filter((p) => p.value > 0)
+                        .map((p) => (
+                          <span
+                            key={p.key}
+                            style={{
+                              flex: `${p.value} 1 0%`,
+                              background: p.color,
+                            }}
+                          />
+                        ))}
                     </div>
-                    <div className={`lc-model-stats ${anyModelHasThinking ? '' : 'cols-3'}`}>
-                      <div className="lc-model-stat">
-                        <span className="lc-model-stat-lbl">请求次数</span>
-                        <span className="lc-model-stat-val">{fmtCompact(m.calls)}</span>
-                      </div>
-                      <div className="lc-model-stat">
-                        <span className="lc-model-stat-lbl">缓存命中</span>
-                        <span className={`lc-model-stat-val ${hasPrompt ? '' : 'empty'}`}>
-                          {hasPrompt ? fmtPct(m.cacheHitRate * 100) : '-'}
+                    <div className="lc-io-legend">
+                      {mIoParts.map((p) => (
+                        <span key={p.key} className="lc-io-item">
+                          <i style={{ background: p.color }} />
+                          <span>{p.label}</span>
+                          <b>{fmtCompact(p.value)}</b>
+                          <em>{fmtPct((p.value / safeIo) * 100, 1)}</em>
                         </span>
-                      </div>
-                      {anyModelHasThinking ? (
-                        <div className="lc-model-stat">
-                          <span className="lc-model-stat-lbl">思考消耗</span>
-                          <span className={`lc-model-stat-val ${m.thinkingTokens > 0 ? '' : 'empty'}`}>
-                            {m.thinkingTokens > 0 ? fmtCompact(m.thinkingTokens) : '-'}
-                          </span>
-                        </div>
-                      ) : null}
-                      <div className="lc-model-stat">
-                        <span className="lc-model-stat-lbl">输出速率</span>
-                        <span className={`lc-model-stat-val ${m.tps > 0 ? '' : 'empty'}`}>
-                          {m.tps > 0 ? (
-                            <>
-                              {m.tps}
-                              <span className="lc-model-unit">tok/s</span>
-                            </>
-                          ) : (
-                            '-'
-                          )}
-                        </span>
-                      </div>
+                      ))}
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>

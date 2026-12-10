@@ -17,7 +17,7 @@ export interface InsightsListState {
   search: string;
   selectedDay: string | null;
   selectedProject: string | null;
-  selectedPick: { kind: 'model' | 'skill' | 'tool' | 'cmd'; name: string; label?: string } | null;
+  selectedPick: { kind: 'skill' | 'tool' | 'cmd'; name: string } | null;
 }
 
 export const DEFAULT_INSIGHTS_LIST_STATE: InsightsListState = {
@@ -60,12 +60,6 @@ export function InsightsSessionList(props: {
       if (selectedDay && !s.days.includes(selectedDay)) return false;
       if (selectedProject && sessionProjectKey(s) !== selectedProject) return false;
       if (selectedPick) {
-        if (selectedPick.kind === 'model') {
-          const matched = Array.isArray(s.modelNames)
-            ? s.modelNames.includes(selectedPick.name)
-            : s.model === selectedPick.name;
-          if (!matched) return false;
-        }
         if (selectedPick.kind === 'skill' && !s.skillNames.includes(selectedPick.name)) return false;
         if (selectedPick.kind === 'tool' && !s.toolNames.includes(selectedPick.name)) return false;
         if (selectedPick.kind === 'cmd' && !s.cmdNames.includes(selectedPick.name)) return false;
@@ -254,20 +248,18 @@ export function InsightsSessionList(props: {
                   <button
                     type="button"
                     className="lc-ov-day-chip"
-                    title={`${selectedPick.kind === 'model' ? '模型' : selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
+                    title={`${selectedPick.kind === 'skill' ? 'Skill' : selectedPick.kind === 'tool' ? '工具' : '命令'} ${selectedPick.name}`}
                     onClick={() => {
                       updateListState({ selectedPick: null, page: 1 });
                     }}
                   >
                     <span className="lc-chip-text">
-                      {selectedPick.kind === 'model'
-                        ? '模型'
-                        : selectedPick.kind === 'skill'
-                          ? 'Skill'
-                          : selectedPick.kind === 'tool'
-                            ? '工具'
-                            : '命令'}{' '}
-                      {selectedPick.label || selectedPick.name}
+                      {selectedPick.kind === 'skill'
+                        ? 'Skill'
+                        : selectedPick.kind === 'tool'
+                          ? '工具'
+                          : '命令'}{' '}
+                      {selectedPick.name}
                     </span>
                     <span className="lc-chip-tail" aria-hidden="true">×</span>
                   </button>

@@ -20,12 +20,28 @@ export function SessionConsumptionCard(props: {
     setSubUsageOpen(false);
   }, [conversationId]);
 
-  const billedTotal = Math.max(1, s.totalBilledTokens || 0);
+  const ioSum = (s.sessionInputTokens || 0) + (s.sessionCacheReadTokens || 0) + (s.totalOutputTokens || 0);
+  const billedTotal = Math.max(1, ioSum);
+  const thinkingTokens = s.generatedReasoning || 0;
+  const outputTokens = s.totalOutputTokens || 0;
   const billedIoParts = [
-    { key: 'input', label: '输入', detail: '新输入（未命中缓存）', value: s.sessionInputTokens || 0, color: 'var(--color-blue-500)' },
-    { key: 'cache', label: 'Cache', detail: '缓存命中读取', value: s.sessionCacheReadTokens || 0, color: 'var(--color-green-500)' },
-    { key: 'output', label: '输出', detail: '模型生成输出', value: s.totalOutputTokens || 0, color: 'var(--color-amber-500)' },
+    { key: 'input', label: '输入', value: s.sessionInputTokens || 0, color: 'var(--color-blue-500)' },
+    { key: 'cache', label: 'Cache', value: s.sessionCacheReadTokens || 0, color: 'var(--color-green-500)' },
+    { key: 'output', label: '输出', value: outputTokens, color: 'var(--color-amber-500)' },
   ];
+  const outputThinkingTip: TipSpec | null =
+    thinkingTokens > 0 && outputTokens > 0
+      ? {
+          rows: [
+            {
+              label: '其中思考',
+              value: fmtCompact(thinkingTokens),
+              sub: `占输出 ${fmtPct((thinkingTokens / Math.max(1, outputTokens)) * 100, 0)}`,
+              color: 'var(--color-amber-500)',
+            },
+          ],
+        }
+      : null;
 
   return (
     <section className="ci-card">
@@ -47,10 +63,12 @@ export function SessionConsumptionCard(props: {
               key={p.key}
               className={hoverIo !== null && hoverIo !== p.key ? 'dim' : hoverIo === p.key ? 'on' : ''}
               style={{
-                width: `${Math.max(0.8, (p.value / billedTotal) * 100).toFixed(2)}%`,
+                flex: `${p.value} 1 0%`,
                 background: p.color,
               }}
-              onMouseEnter={() => setHoverIo(p.key)}
+              {...(p.key === 'output'
+                ? tip<HTMLSpanElement>(outputThinkingTip, { onMouseEnter: () => setHoverIo(p.key) })
+                : { onMouseEnter: () => setHoverIo(p.key) })}
             />
           ))}
       </div>
@@ -63,7 +81,9 @@ export function SessionConsumptionCard(props: {
             <span
               key={p.key}
               className={`ci-io-item ${on ? 'on' : ''} ${dim ? 'dim' : ''}`}
-              onMouseEnter={() => setHoverIo(p.key)}
+              {...(p.key === 'output'
+                ? tip<HTMLSpanElement>(outputThinkingTip, { onMouseEnter: () => setHoverIo(p.key) })
+                : { onMouseEnter: () => setHoverIo(p.key) })}
             >
               <i style={{ background: p.color }} />
               <span>{p.label}</span>

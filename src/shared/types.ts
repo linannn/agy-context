@@ -287,6 +287,7 @@ export interface ModelAggregate {
   latestPromptTokens: number;
   latestCacheHitRate: number;
   outputTokens: number;
+  thinkingTokens: number;
   switchInCount: number;
   switchColdPrefillTokens: number;
 }

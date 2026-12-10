@@ -208,6 +208,7 @@
 }
 .lc-io-bar {
   display: flex;
+  gap: 1.5px;
   width: 100%;
   height: 9px;
   border-radius: 999px;
@@ -216,6 +217,8 @@
 }
 .lc-io-bar > span {
   height: 100%;
+  min-width: 2px;
+  border-radius: 2px;
   transition: opacity 0.14s ease, filter 0.14s ease;
 }
 .lc-io-bar > span.dim { opacity: 0.28; }
@@ -246,51 +249,27 @@
 .lc-io-item b { color: var(--lc-fg); font-weight: 600; }
 .lc-io-item em { font-style: normal; color: var(--lc-fg-3); font-size: 10px; }
 
-/* Model Distribution Card */
+/* Model Distribution Card (flat rows matching UsageQuotaCard & Overview, no box-in-a-box) */
 .lc-model-list {
   display: flex;
   flex-direction: column;
+  gap: 4px;
   margin: -4px 0;
 }
 .lc-model-row {
-  position: relative;
-  width: calc(100% + 12px);
-  margin: 0 -6px;
-  border: 0;
-  background: transparent;
-  padding: 9px 6px;
-  border-radius: 7px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  text-align: left;
+  gap: 5px;
+  padding: 5px 6px;
+  margin: 0 -6px;
+  border-radius: 6px;
+  background: transparent;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  transition: background-color 0.14s ease, box-shadow 0.14s ease;
-}
-.lc-model-row + .lc-model-row::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 6px;
-  right: 6px;
-  height: 1px;
-  background: var(--lc-control-border);
-  pointer-events: none;
-  transition: opacity 0.14s ease;
+  transition: background-color 0.14s ease;
 }
 .lc-model-row:hover {
   background: var(--lc-hover);
-}
-.lc-model-row.on {
-  background: color-mix(in srgb, var(--lc-brand) 10%, transparent);
-  box-shadow: inset 2.5px 0 0 var(--lc-brand);
-}
-.lc-model-row:hover::before,
-.lc-model-row.on::before,
-.lc-model-row:hover + .lc-model-row::before,
-.lc-model-row.on + .lc-model-row::before {
-  opacity: 0;
 }
 .lc-model-top {
   display: flex;
@@ -302,7 +281,6 @@
 .lc-model-name {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
   min-width: 0;
   font-weight: 600;
   color: var(--lc-fg);
@@ -312,87 +290,28 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.lc-model-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
-}
 .lc-model-val {
   flex: none;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
   white-space: nowrap;
 }
 .lc-model-val b {
   font-weight: 700;
   color: var(--lc-fg);
 }
-.lc-model-pct {
-  min-width: 26px;
-  text-align: right;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--lc-fg-2);
-}
-.lc-model-track {
+.lc-model-bar {
+  display: flex;
+  gap: 1.5px;
   width: 100%;
-  height: 5px;
+  height: 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--color-neutral-500) 20%, transparent);
   overflow: hidden;
+  background: color-mix(in srgb, var(--color-neutral-500) 18%, transparent);
 }
-.lc-model-fill {
+.lc-model-bar > span {
   display: block;
   height: 100%;
-  border-radius: 999px;
-  transition: width 0.22s ease;
-}
-.lc-model-stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px 8px;
-  margin-top: 2px;
-}
-.lc-model-stats.cols-3 {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-.lc-model-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-.lc-model-stat-lbl {
-  font-size: 10px;
-  line-height: 1.2;
-  color: var(--lc-fg-3);
-  white-space: nowrap;
-}
-.lc-model-stat-val {
-  font-size: 11.5px;
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--lc-fg);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.lc-model-stat-val.empty {
-  color: var(--lc-fg-3);
-  font-weight: 500;
-}
-.lc-model-unit {
-  font-size: 9.5px;
-  font-weight: 400;
-  color: var(--lc-fg-2);
-  margin-left: 2px;
-}
-@container lc-card (max-width: 290px) {
-  .lc-model-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  min-width: 2px;
+  border-radius: 2px;
 }
 .lc-model-more {
   margin-top: 8px;

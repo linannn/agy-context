@@ -3181,6 +3181,7 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
             latestPromptTokens: 0,
             latestCacheHitRate: 0,
             outputTokens: 0,
+            thinkingTokens: 0,
             switchInCount: 0,
             switchColdPrefillTokens: 0
           };
@@ -3218,6 +3219,7 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
     turnStepCounters.set(s.turn, stepInTurn);
     stepToTurnStep.set(s.stepIndex, { turn: s.turn, step: stepInTurn });
     totalOutputTokens += s.outputTokens;
+    let stepThinkingTokens = 0;
     const rawOutSum = s.rawThinkingTokens + s.rawAnswerTokens + s.rawCallTokens;
     if (s.outputTokens > 0 && rawOutSum > 0) {
       const [tG, aG, cG] = distributeInteger(s.outputTokens, [
@@ -3225,6 +3227,7 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
         s.rawAnswerTokens,
         s.rawCallTokens
       ]);
+      stepThinkingTokens = tG;
       generatedReasoning += tG;
       generatedAnswerTokens += aG;
       generatedCallTokens += cG;
@@ -3316,6 +3319,7 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
         latestPromptTokens: 0,
         latestCacheHitRate: 0,
         outputTokens: 0,
+        thinkingTokens: 0,
         switchInCount: 0,
         switchColdPrefillTokens: 0
       };
@@ -3326,6 +3330,7 @@ function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
     agg.cacheReadTokens += s.cacheReadTokens;
     agg.totalPromptTokens += s.promptTokens;
     agg.outputTokens += s.outputTokens;
+    agg.thinkingTokens += stepThinkingTokens;
     agg.latestPromptTokens = s.promptTokens;
     agg.latestCacheHitRate = turnCacheHitRate;
     if (s.inActiveWindow) {
