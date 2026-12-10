@@ -486,6 +486,1183 @@ function toLocalDateKey(ts) {
 // src/server/transcript.ts
 import { readFileSync as readFileSync3 } from "node:fs";
 
+// src/server/transcriptIO.ts
+import { closeSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync2 } from "node:fs";
+import { basename as basename2, join as join3 } from "node:path";
+var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+var MAX_DISPLAY_BYTES = 512 * 1024;
+function isUnsafeObjectKey(key) {
+  return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+var observedCompactionByModel = /* @__PURE__ */ new Map();
+function recordCompactionObservation(model, sampleKey, beforeTokens, contextWindow) {
+  const m = String(model || "").trim().toLowerCase();
+  if (!m || !Number.isFinite(beforeTokens) || beforeTokens <= 0) return;
+  const minAuto = Math.floor(contextWindow * 0.4);
+  if (beforeTokens < minAuto || beforeTokens > contextWindow) return;
+  let bucket = observedCompactionByModel.get(m);
+  if (!bucket) {
+    bucket = /* @__PURE__ */ new Map();
+    observedCompactionByModel.set(m, bucket);
+    if (observedCompactionByModel.size > 64) {
+      const oldestModel = observedCompactionByModel.keys().next().value;
+      if (oldestModel !== void 0) observedCompactionByModel.delete(oldestModel);
+    }
+  }
+  bucket.set(sampleKey, beforeTokens);
+  if (bucket.size > 40) {
+    const oldest = bucket.keys().next().value;
+    if (oldest !== void 0) bucket.delete(oldest);
+  }
+}
+function resolveCompactionThreshold(model, contextWindow, maxOutputTokens) {
+  const m = String(model || "").trim().toLowerCase();
+  const bucket = m ? observedCompactionByModel.get(m) : void 0;
+  if (bucket && bucket.size > 0) {
+    const vals = [...bucket.values()].sort((a, b) => a - b);
+    const mid = Math.floor(vals.length / 2);
+    const median = vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+    return {
+      threshold: Math.max(1e4, Math.round(median / 1e3) * 1e3),
+      source: "observed",
+      samples: vals.length
+    };
+  }
+  return {
+    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
+    source: "estimated",
+    samples: 0
+  };
+}
+function statOf(path) {
+  try {
+    const st = statSync2(path);
+    if (!st.isFile()) return { size: -1, mtime: 0, ino: 0 };
+    return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
+  } catch {
+    return { size: -1, mtime: 0, ino: 0 };
+  }
+}
+function resolveTranscriptPath(appData, convId) {
+  if (!appData || !convId || !ID_RE.test(convId)) return null;
+  const logsDir = join3(appData, "brain", convId, ".system_generated", "logs");
+  const fullPath = join3(logsDir, "transcript_full.jsonl");
+  const compactPath = join3(logsDir, "transcript.jsonl");
+  const fullStat = statOf(fullPath);
+  if (fullStat.size >= 0) {
+    return { path: fullPath, sourceFile: "transcript_full.jsonl", stat: fullStat };
+  }
+  const compactStat = statOf(compactPath);
+  if (compactStat.size >= 0) {
+    return { path: compactPath, sourceFile: "transcript.jsonl", stat: compactStat };
+  }
+  return null;
+}
+function unquote(val) {
+  if (val == null) return "";
+  if (typeof val !== "string") {
+    if (typeof val === "object") return JSON.stringify(val);
+    return String(val);
+  }
+  const s = val.trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s);
+      return typeof parsed === "string" ? parsed : JSON.stringify(parsed);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+function oneLine(s, maxLen = 110) {
+  const raw = String(s || "");
+  const cap = Math.max(maxLen * 8, 2048);
+  const head = raw.length > cap ? raw.slice(0, cap) : raw;
+  const out = head.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\s+/g, " ").trim();
+  return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}\u2026` : out;
+}
+function estimateTextTokens(text) {
+  if (!text || typeof text !== "string") return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 127) ascii++;
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii * 1.1);
+}
+function inferContextWindow(model) {
+  const m = String(model || "").toLowerCase();
+  if (!m) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+  if (m.includes("claude")) return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
+    return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
+  }
+  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
+  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
+    return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
+  }
+  return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
+}
+function shortModelName(model) {
+  const raw = String(model || "").trim();
+  if (!raw) return "Unknown";
+  const low = raw.toLowerCase();
+  if (low === "gemini-flash-worker-agy") return "Flash Worker";
+  const orchMatch = low.match(/^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/);
+  if (orchMatch) {
+    return orchMatch[1] ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}` : "Pro Orchestrator";
+  }
+  const gemMatch = low.match(
+    /^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|minimal|lite))?(?:-1m)?$/
+  );
+  if (gemMatch) {
+    const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
+    return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
+  }
+  const claudeMatch = low.match(
+    /^claude-(opus|sonnet|haiku)(?:-(\d+)(?:[.-](\d+))?)?(-thinking)?(?:-(xhigh|high|medium|low|minimal))?(?:-1m)?$/
+  );
+  if (claudeMatch) {
+    const fam = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
+    const ver = claudeMatch[2] ? ` ${claudeMatch[2]}${claudeMatch[3] ? `.${claudeMatch[3]}` : ""}` : "";
+    const effort = claudeMatch[5] ? ` (${claudeMatch[5]})` : claudeMatch[4] ? " (thinking)" : "";
+    return `Claude ${fam}${ver}${effort}`;
+  }
+  const gptMatch = low.match(
+    /^gpt-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro))?(?:-(xhigh|high|medium|low|minimal))?$/
+  );
+  if (gptMatch) {
+    const sub = gptMatch[2] ? ` ${gptMatch[2].charAt(0).toUpperCase() + gptMatch[2].slice(1)}` : "";
+    const effort = gptMatch[3] ? ` (${gptMatch[3]})` : "";
+    return `GPT-${gptMatch[1]}${sub}${effort}`;
+  }
+  const genericEffort = raw.match(/^(.+?)-(xhigh|high|medium|low|minimal)$/i);
+  if (genericEffort) {
+    return `${genericEffort[1]} (${genericEffort[2].toLowerCase()})`;
+  }
+  return raw;
+}
+function parseToolCalls(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+var RAW_TEXT_ARG_KEYS = /* @__PURE__ */ new Set([
+  "Content",
+  "CodeContent",
+  "ReplacementContent",
+  "TargetContent",
+  "Target",
+  "Replacement",
+  "target",
+  "replacement",
+  "create",
+  "CommandLine",
+  "command",
+  "Prompt",
+  "Message",
+  "Query",
+  "Pattern",
+  "pattern",
+  "Script",
+  "Input",
+  "Summary",
+  "Description",
+  "SystemPrompt"
+]);
+function normalizeArgs(rawArgs) {
+  let obj = rawArgs;
+  if (typeof rawArgs === "string") {
+    const trimmed = rawArgs.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        obj = null;
+      }
+    } else {
+      obj = null;
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return /* @__PURE__ */ Object.create(null);
+  const out = /* @__PURE__ */ Object.create(null);
+  for (const [k, v] of Object.entries(obj)) {
+    if (isUnsafeObjectKey(k)) continue;
+    if (typeof v === "string") {
+      if (!RAW_TEXT_ARG_KEYS.has(k)) {
+        const trimmed = v.trim();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") || trimmed.startsWith("{") && trimmed.endsWith("}")) {
+          try {
+            out[k] = JSON.parse(trimmed);
+            continue;
+          } catch {
+          }
+        }
+      }
+      out[k] = unquote(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+function describeToolCall(tc) {
+  const name = tc?.name || "";
+  if (!name) return "";
+  const args = normalizeArgs(tc.args);
+  if (name === "read_file" || name === "view_file" || name === "edit_file" || name === "write_file") {
+    const filePath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
+    if (filePath) return `${name} ${basename2(filePath)}`;
+  }
+  if (name === "run_command") {
+    const summary = args.toolSummary || args.toolAction;
+    if (summary) return `run_command ${oneLine(summary, 52)}`;
+    if (args.CommandLine) return `run_command ${oneLine(args.CommandLine, 48)}`;
+  }
+  if (name === "call_mcp_tool") {
+    const srv = String(args.ServerName || "");
+    const tool = String(args.ToolName || "");
+    if (srv || tool) return `call_mcp_tool ${srv}${srv && tool ? "/" : ""}${tool}`;
+  }
+  if (name === "invoke_subagent") {
+    const label = String(args.Role || args.TypeName || "");
+    if (label) return `invoke_subagent ${oneLine(label, 48)}`;
+  }
+  if (name === "update_focus" && args.focus) {
+    return `update_focus ${oneLine(args.focus, 52)}`;
+  }
+  if (name === "search_web" && args.query) {
+    return `search_web ${oneLine(args.query, 48)}`;
+  }
+  if (name === "search_marketplace" && args.queries) {
+    return `search_marketplace ${oneLine(Array.isArray(args.queries) ? args.queries.join(", ") : args.queries, 48)}`;
+  }
+  const fallbackSummary = args.toolSummary || args.toolAction;
+  if (fallbackSummary) return `${name} ${oneLine(fallbackSummary, 48)}`;
+  return name;
+}
+function extractUserPreview(content) {
+  const text = String(content || "");
+  const openMatch = /<USER_REQUEST>/i.exec(text);
+  if (openMatch) {
+    const start = openMatch.index + openMatch[0].length;
+    const closeRe = /<\/USER_REQUEST>/gi;
+    closeRe.lastIndex = start;
+    const closeMatch = closeRe.exec(text);
+    if (closeMatch) {
+      return oneLine(text.slice(start, closeMatch.index), 240);
+    }
+  }
+  return oneLine(text, 240);
+}
+function parseTranscriptBuffer(buf) {
+  const rawSteps = [];
+  const offsets = [];
+  let pos = buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191 ? 3 : 0;
+  let lineIndex = 0;
+  let maxSeenStepIndex = -1;
+  while (pos < buf.length) {
+    let nl = buf.indexOf(10, pos);
+    if (nl === -1) nl = buf.length;
+    let end = nl;
+    if (end > pos && buf[end - 1] === 13) end--;
+    if (end > pos) {
+      const slice = buf.subarray(pos, end).toString("utf-8");
+      if (slice.trim()) {
+        try {
+          const obj = JSON.parse(slice);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            const rec = obj;
+            const stepIndex = typeof rec.step_index === "number" && Number.isFinite(rec.step_index) && rec.step_index >= 0 ? Math.floor(rec.step_index) : Math.max(lineIndex, maxSeenStepIndex + 1);
+            if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
+            const offsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
+            rawSteps.push({ obj: rec, offsetEntry });
+            offsets.push(offsetEntry);
+          }
+        } catch {
+        }
+      }
+    }
+    lineIndex++;
+    pos = nl + 1;
+  }
+  return { rawSteps, offsets };
+}
+function truncateString(str, maxBytes) {
+  if (typeof str !== "string") return { value: str, truncated: false };
+  if (str.length <= maxBytes) return { value: str, truncated: false };
+  return {
+    value: `${str.slice(0, maxBytes)}
+
+... [Truncated at ${maxBytes} chars for display; full file on disk]`,
+    truncated: true
+  };
+}
+function truncateValue(val, maxBytes, state, unquoteStrings, depth = 0) {
+  if (typeof val === "string") {
+    const s = unquoteStrings ? unquote(val) : val;
+    const res = truncateString(s, maxBytes);
+    if (res.truncated) state.truncated = true;
+    return res.value;
+  }
+  if (Array.isArray(val)) {
+    if (depth >= 8) {
+      state.truncated = true;
+      return "[Truncated nested array]";
+    }
+    return val.map((item) => truncateValue(item, maxBytes, state, false, depth + 1));
+  }
+  if (val && typeof val === "object") {
+    if (depth >= 8) {
+      state.truncated = true;
+      return "[Truncated nested object]";
+    }
+    const out = /* @__PURE__ */ Object.create(null);
+    for (const [k, v] of Object.entries(val)) {
+      if (isUnsafeObjectKey(k)) continue;
+      out[k] = truncateValue(v, maxBytes, state, unquoteStrings && depth === 0, depth + 1);
+    }
+    return out;
+  }
+  return val;
+}
+function truncateArgsForDisplay(args, maxBytes = MAX_DISPLAY_BYTES) {
+  const state = { truncated: false };
+  const truncatedArgs = truncateValue(args, maxBytes, state, false, 0);
+  return { args: truncatedArgs, truncated: state.truncated };
+}
+function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPLAY_BYTES) {
+  if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
+  let fd;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const buf = Buffer.allocUnsafe(offsetEntry.length);
+    let bytesRead = 0;
+    while (bytesRead < offsetEntry.length) {
+      const n = readSync(fd, buf, bytesRead, offsetEntry.length - bytesRead, offsetEntry.start + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+    const slice = buf.subarray(0, bytesRead).toString("utf-8");
+    const parsed = JSON.parse(slice);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const step = /* @__PURE__ */ Object.create(null);
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!isUnsafeObjectKey(k)) step[k] = v;
+    }
+    const truncState = { truncated: false };
+    for (const field of ["content", "thinking", "error"]) {
+      if (typeof step[field] === "string") {
+        const res = truncateString(step[field], maxDisplayBytes);
+        step[field] = res.value;
+        if (res.truncated) truncState.truncated = true;
+      } else if (step[field] && typeof step[field] === "object") {
+        step[field] = truncateValue(step[field], maxDisplayBytes, truncState, false, 0);
+      }
+    }
+    const rawToolCalls = typeof step.tool_calls === "string" ? parseToolCalls(step.tool_calls) : step.tool_calls;
+    if (Array.isArray(rawToolCalls)) {
+      step.tool_calls = rawToolCalls.map((tc) => {
+        if (!tc || typeof tc !== "object") return tc;
+        const copy = { ...tc };
+        if (copy.args && typeof copy.args === "object") {
+          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, !Array.isArray(copy.args), 0);
+        } else if (typeof copy.args === "string") {
+          const res = truncateString(copy.args, maxDisplayBytes);
+          copy.args = res.value;
+          if (res.truncated) truncState.truncated = true;
+        }
+        return copy;
+      });
+    }
+    if (Array.isArray(step.media)) {
+      const mediaMax = Math.min(maxDisplayBytes, 4096);
+      step.media = truncateValue(step.media, mediaMax, truncState, false, 0);
+    }
+    const handledKeys = /* @__PURE__ */ new Set(["content", "thinking", "error", "tool_calls", "media"]);
+    for (const [k, v] of Object.entries(step)) {
+      if (handledKeys.has(k)) continue;
+      if (typeof v === "string" || v && typeof v === "object") {
+        step[k] = truncateValue(v, maxDisplayBytes, truncState, false, 0);
+      }
+    }
+    return { step, truncatedDisplay: truncState.truncated };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function peekConversationPromptSnippet(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return "";
+  let fd;
+  try {
+    fd = openSync(resolved.path, "r");
+    const maxBytes = Math.min(resolved.stat.size, 65536);
+    if (maxBytes <= 0) return "";
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
+    const lines = text.split("\n");
+    let scanned = 0;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      scanned++;
+      if (scanned > 32) break;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj?.type === "USER_INPUT") {
+          return extractUserPreview(obj.content);
+        }
+      } catch {
+      }
+    }
+    return "";
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+var SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
+var SUBAGENT_DISPATCH_SENDER_RE = /\[Message\][^\n]*?\bsender=(coordinator|swarm|[0-9a-f-]{8,})(?=[\s\]"'\\]|$)/i;
+var TRUNCATED_USER_INPUT_RE = /"type"\s*:\s*"USER_INPUT"/;
+var TRUNCATED_SYSTEM_MSG_RE = /"type"\s*:\s*"SYSTEM_MESSAGE"/;
+function extractSubagentDispatchSender(text, selfId) {
+  const m = SUBAGENT_DISPATCH_SENDER_RE.exec(text);
+  if (!m) return "";
+  const sender = m[1];
+  if (!sender || /^(?:coordinator|swarm)$/i.test(sender) || !ID_RE.test(sender) || isUnsafeObjectKey(sender)) {
+    return "";
+  }
+  if (selfId && sender === selfId) return "";
+  return sender;
+}
+function peekConversationSubagentInfo(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return { isSubagent: false, parentId: "" };
+  let fd;
+  try {
+    fd = openSync(resolved.path, "r");
+    const maxBytes = Math.min(resolved.stat.size, 131072);
+    if (maxBytes <= 0) return { isSubagent: false, parentId: "" };
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    const truncated = bytesRead < resolved.stat.size;
+    const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
+    const lines = text.split("\n");
+    let scanned = 0;
+    let sawSubagentDispatch = false;
+    let parentId = "";
+    for (let idx = 0; idx < lines.length; idx++) {
+      const trimmed = lines[idx].trim();
+      if (!trimmed) continue;
+      scanned++;
+      if (scanned > 32) break;
+      try {
+        const obj = JSON.parse(trimmed);
+        if (obj?.type === "USER_INPUT") {
+          return { isSubagent: false, parentId: "" };
+        }
+        if (obj?.type === "SYSTEM_MESSAGE" && typeof obj.content === "string" && SUBAGENT_DISPATCH_MSG_RE.test(obj.content)) {
+          sawSubagentDispatch = true;
+          if (!parentId) parentId = extractSubagentDispatchSender(obj.content, convId);
+        }
+      } catch {
+        if (truncated && idx === lines.length - 1 && trimmed.startsWith("{")) {
+          const headProbe = trimmed.slice(0, 512);
+          if (TRUNCATED_USER_INPUT_RE.test(headProbe)) return { isSubagent: false, parentId: "" };
+          if (TRUNCATED_SYSTEM_MSG_RE.test(headProbe) && SUBAGENT_DISPATCH_MSG_RE.test(trimmed)) {
+            sawSubagentDispatch = true;
+            if (!parentId) parentId = extractSubagentDispatchSender(trimmed, convId);
+          }
+        }
+      }
+    }
+    return { isSubagent: sawSubagentDispatch, parentId: sawSubagentDispatch ? parentId : "" };
+  } catch {
+    return { isSubagent: false, parentId: "" };
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+var RECENT_DIR_CACHE_TTL_MS = 6e3;
+var recentDirCache = null;
+function invalidateConversationDirCache() {
+  recentDirCache = null;
+}
+function listRecentConversations(appDataDirs, limit = 25) {
+  const key = appDataDirs.join("|");
+  const now = Date.now();
+  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
+    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries.slice();
+  }
+  const entries = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const appData of appDataDirs) {
+    const brainDir = join3(appData, "brain");
+    let ids = [];
+    try {
+      ids = readdirSync2(brainDir);
+    } catch {
+      continue;
+    }
+    for (const id of ids) {
+      if (seen.has(id) || !ID_RE.test(id)) continue;
+      const resolved = resolveTranscriptPath(appData, id);
+      if (!resolved) continue;
+      seen.add(id);
+      entries.push({
+        id,
+        appData,
+        mtime: resolved.stat.mtime,
+        size: resolved.stat.size
+      });
+    }
+  }
+  entries.sort((a, b) => b.mtime - a.mtime);
+  recentDirCache = { key, fetchedAt: now, entries };
+  return limit > 0 ? entries.slice(0, limit) : entries.slice();
+}
+
+// src/server/workspaceConfig.ts
+import { closeSync as closeSync2, existsSync as existsSync2, openSync as openSync2, readdirSync as readdirSync3, readFileSync as readFileSync2, readSync as readSync2, realpathSync, statSync as statSync3 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { basename as basename3, dirname as dirname2, isAbsolute, join as join4, relative } from "node:path";
+import { pathToFileURL } from "node:url";
+var LOCAL_CONFIG_TTL_MS = 3e4;
+var HOST_RULE_MAX_INLINE_BYTES = 24e3;
+var HOST_RULES_AGGREGATE_BUDGET_TOKENS = 2e4;
+var PROJECT_REGISTRY_MAX = 500;
+var REPO_ROOT_MARKERS = [".git"];
+var CONFIG_ROOT_MARKERS = [".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
+var PROJECT_WEAK_MARKERS = [
+  "package.json",
+  "pyproject.toml",
+  "go.mod",
+  "Cargo.toml",
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts"
+];
+var ABS_PATH_RE = /(?:(?<![A-Za-z0-9._:-])|(?<=(?<!\\)\\[nrt]))(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:?&#)\]}]+/g;
+var IS_DARWIN = process.platform === "darwin";
+var localConfigCache = /* @__PURE__ */ new Map();
+var projectRegistry = /* @__PURE__ */ new Map();
+var convWorkspaceCache = /* @__PURE__ */ new Map();
+var skillCatalogCache = {
+  builtAt: 0,
+  data: /* @__PURE__ */ new Map()
+};
+function getLocalSkillCatalog() {
+  const now = Date.now();
+  if (skillCatalogCache.builtAt > 0 && now - skillCatalogCache.builtAt < LOCAL_CONFIG_TTL_MS) {
+    return skillCatalogCache.data;
+  }
+  const catalog = /* @__PURE__ */ new Map();
+  const home = homedir2();
+  const dirs = [
+    join4(home, ".gemini", "config", "skills"),
+    join4(home, ".gemini", "antigravity", "builtin", "skills")
+  ];
+  for (const base of dirs) {
+    const baseReal = resolveRealDir(base);
+    if (!baseReal) continue;
+    let names = [];
+    try {
+      names = readdirSync3(baseReal);
+    } catch {
+      continue;
+    }
+    for (const dir of names) {
+      const p = join4(base, dir, "SKILL.md");
+      let fd;
+      try {
+        const real = realpathSync(p);
+        if (!isPathWithinRoot(real, baseReal) || !real.toLowerCase().endsWith(".md")) continue;
+        const st = statSync3(real);
+        if (!st.isFile() || st.size <= 0) continue;
+        const readLen = Math.min(st.size, 4096);
+        fd = openSync2(real, "r");
+        const buf = Buffer.allocUnsafe(readLen);
+        const bytesRead = readSync2(fd, buf, 0, readLen, 0);
+        const text = buf.subarray(0, bytesRead).toString("utf-8").slice(0, 2048);
+        const nameMatch = /^name:\s*(.+)$/m.exec(text);
+        const descMatch = /^description:\s*(?:>-\s*\n\s*)?(.+)$/m.exec(text);
+        const name = (nameMatch?.[1] || dir).trim().replace(/^['"]|['"]$/g, "");
+        const description = (descMatch?.[1] || "").trim().replace(/^['"]|['"]$/g, "");
+        if (!catalog.has(name)) {
+          catalog.set(name, { name, description, path: p });
+        }
+        if (!catalog.has(dir)) {
+          catalog.set(dir, { name, description, path: p });
+        }
+      } catch {
+      } finally {
+        if (fd !== void 0) {
+          try {
+            closeSync2(fd);
+          } catch {
+          }
+        }
+      }
+    }
+  }
+  skillCatalogCache = { builtAt: now, data: catalog };
+  return catalog;
+}
+function isUnderDir(path, prefix) {
+  return path === prefix || path.startsWith(`${prefix}/`);
+}
+function isExcludedWorkspacePath(startDir, home, geminiDir) {
+  if (!startDir || startDir === home || isUnderDir(startDir, geminiDir) || isUnderDir(startDir, "/tmp") || isUnderDir(startDir, "/private/tmp") || isUnderDir(startDir, "/var")) {
+    return true;
+  }
+  if (IS_DARWIN && !isUnderDir(home, "/home") && (isUnderDir(startDir, "/home") || isUnderDir(startDir, "/net"))) {
+    return true;
+  }
+  return false;
+}
+function isDirectorySafe(p) {
+  try {
+    return statSync3(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function canonicalProjectPathFromWorkspaceRoot(rootPath) {
+  const clean = rootPath.replace(/\/+$/, "");
+  if (!clean) return "";
+  if (isDirectorySafe(join4(clean, ".git"))) return clean;
+  const home = homedir2().replace(/\/+$/, "");
+  const segs = clean.split("/");
+  for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
+    const seg = segs[wtIdx];
+    if (seg !== ".worktrees" && seg !== "worktrees") continue;
+    const repoPath = segs.slice(0, wtIdx).join("/");
+    if (!repoPath || repoPath === home || !segs[wtIdx - 1]) continue;
+    if (existsSync2(repoPath)) {
+      if (!existsSync2(join4(repoPath, ".git"))) continue;
+    } else if (seg !== ".worktrees") {
+      continue;
+    }
+    return repoPath;
+  }
+  return clean;
+}
+function projectNameFromWorkspaceRoot(rootPath) {
+  const canon = canonicalProjectPathFromWorkspaceRoot(rootPath);
+  if (!canon) return "";
+  return basename3(canon) || canon;
+}
+var MAX_DIR_ASCEND_DEPTH = 24;
+function registerProjectName(projectId, workspaceRoot, authoritative = false) {
+  if (!projectId || !workspaceRoot) return;
+  const name = projectNameFromWorkspaceRoot(workspaceRoot);
+  if (!name) return;
+  const prev = projectRegistry.get(projectId);
+  const promotesToAncestorRoot = Boolean(prev?.path) && prev.path !== workspaceRoot && isUnderDir(prev.path, workspaceRoot);
+  if (!prev || promotesToAncestorRoot || authoritative && !prev.authoritative) {
+    projectRegistry.delete(projectId);
+    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative: authoritative || Boolean(prev?.authoritative) });
+    if (projectRegistry.size > PROJECT_REGISTRY_MAX) {
+      const oldest = projectRegistry.keys().next().value;
+      if (oldest !== void 0) projectRegistry.delete(oldest);
+    }
+  }
+}
+function resolveProjectDisplay(projectId, workspaceRoot, authoritative = false) {
+  const pid = (projectId || "").trim();
+  const root = (workspaceRoot || "").trim();
+  if (root) {
+    const name = projectNameFromWorkspaceRoot(root);
+    if (pid) registerProjectName(pid, root, authoritative);
+    if (name) return { id: pid || root, name, path: root };
+  }
+  if (pid) {
+    const hit = projectRegistry.get(pid);
+    if (hit) return { id: pid, name: hit.name, path: hit.path };
+    if (!UUID_RE.test(pid)) return { id: pid, name: pid };
+  }
+  return { id: "__unlinked__", name: "\u672A\u5173\u8054\u5DE5\u4F5C\u533A" };
+}
+function inferWorkspaceRootsFromPaths(candidates) {
+  const home = homedir2().replace(/\/+$/, "");
+  const geminiDir = join4(home, ".gemini");
+  const repoScore = /* @__PURE__ */ new Map();
+  const configScore = /* @__PURE__ */ new Map();
+  const weakScore = /* @__PURE__ */ new Map();
+  const dirState = /* @__PURE__ */ new Map();
+  const probeDir = (dir) => {
+    const hit = dirState.get(dir);
+    if (hit !== void 0) return hit;
+    try {
+      if (!statSync3(dir).isDirectory()) {
+        dirState.set(dir, "none");
+        return "none";
+      }
+    } catch {
+      dirState.set(dir, "missing");
+      return "missing";
+    }
+    if (REPO_ROOT_MARKERS.some((m) => existsSync2(join4(dir, m)))) {
+      dirState.set(dir, "repo");
+      return "repo";
+    }
+    if (CONFIG_ROOT_MARKERS.some((m) => existsSync2(join4(dir, m)))) {
+      dirState.set(dir, "config");
+      return "config";
+    }
+    if (PROJECT_WEAK_MARKERS.some((m) => existsSync2(join4(dir, m)))) {
+      dirState.set(dir, "weak");
+      return "weak";
+    }
+    dirState.set(dir, "none");
+    return "none";
+  };
+  for (const rawDir of candidates) {
+    const startDir = rawDir.replace(/\/+$/, "");
+    if (isExcludedWorkspacePath(startDir, home, geminiDir)) continue;
+    let cur = startDir;
+    let foundRepo = false;
+    let firstConfig = "";
+    let firstWeak = "";
+    for (let depth = 0; depth < MAX_DIR_ASCEND_DEPTH; depth++) {
+      if (!cur || cur === "/" || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
+      const st = probeDir(cur);
+      if (st === "repo") {
+        repoScore.set(cur, (repoScore.get(cur) || 0) + 1);
+        foundRepo = true;
+        break;
+      }
+      if (!firstConfig && st === "config") {
+        firstConfig = cur;
+      }
+      if (!firstWeak && st === "weak") {
+        firstWeak = cur;
+      }
+      const parent = dirname2(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (!foundRepo) {
+      if (firstConfig) {
+        configScore.set(firstConfig, (configScore.get(firstConfig) || 0) + 1);
+      } else if (firstWeak) {
+        weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
+      }
+    }
+  }
+  const chosen = repoScore.size > 0 ? repoScore : configScore.size > 0 ? configScore : weakScore;
+  return [...chosen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([root]) => root);
+}
+function resolveFileOpDir(op, home, geminiDir) {
+  if (op.kind === "search") {
+    const norm = op.path.replace(/\/+$/, "");
+    if (!isExcludedWorkspacePath(norm, home, geminiDir)) {
+      try {
+        if (statSync3(op.path).isDirectory()) return op.path;
+      } catch {
+      }
+    }
+  }
+  return dirname2(op.path);
+}
+function collectWorkspaceDirs(fileOps, commands) {
+  const home = homedir2().replace(/\/+$/, "");
+  const geminiDir = join4(home, ".gemini");
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  const push = (dir) => {
+    if (!dir || !isAbsolute(dir)) return;
+    const norm = dir.replace(/\/+$/, "") || "/";
+    if (isExcludedWorkspacePath(norm, home, geminiDir)) return;
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+  for (const activeOnly of [true, false]) {
+    for (let i = fileOps.length - 1; i >= 0 && out.length < 60; i--) {
+      const op = fileOps[i];
+      if (Boolean(op.inActiveWindow) !== activeOnly) continue;
+      if (op.path && isAbsolute(op.path)) push(resolveFileOpDir(op, home, geminiDir));
+    }
+    for (let i = commands.length - 1; i >= 0 && out.length < 60; i--) {
+      const cmd = commands[i];
+      if (Boolean(cmd.inActiveWindow) !== activeOnly) continue;
+      if (cmd.cwd && isAbsolute(cmd.cwd)) push(cmd.cwd);
+    }
+  }
+  return out;
+}
+function inferWorkspaceRoots(fileOps, commands) {
+  const home = homedir2().replace(/\/+$/, "");
+  const geminiDir = join4(home, ".gemini");
+  const candidates = [];
+  for (const op of fileOps) {
+    if (op.path && isAbsolute(op.path)) candidates.push(resolveFileOpDir(op, home, geminiDir));
+  }
+  for (const cmd of commands) {
+    if (cmd.cwd && isAbsolute(cmd.cwd)) candidates.push(cmd.cwd);
+  }
+  return inferWorkspaceRootsFromPaths(candidates);
+}
+function peekWorkspaceRootFromResolved(convId, resolved, parsedRoot) {
+  if (parsedRoot) {
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root: parsedRoot });
+    if (convWorkspaceCache.size > 300) {
+      const first = convWorkspaceCache.keys().next().value;
+      if (first !== void 0) convWorkspaceCache.delete(first);
+    }
+    return parsedRoot;
+  }
+  const cached = convWorkspaceCache.get(convId);
+  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
+    return cached.root;
+  }
+  let fd;
+  try {
+    fd = openSync2(resolved.path, "r");
+    const maxBytes = Math.min(resolved.stat.size, 256 * 1024);
+    if (maxBytes <= 0) return "";
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync2(fd, buf, 0, maxBytes, 0);
+    const text = buf.subarray(0, bytesRead).toString("utf-8");
+    const matches = text.match(ABS_PATH_RE);
+    const home = homedir2().replace(/\/+$/, "");
+    const geminiDir = join4(home, ".gemini");
+    const candidates = [];
+    const seen = /* @__PURE__ */ new Set();
+    if (matches) {
+      for (let i = 0; i < matches.length && candidates.length < 60; i++) {
+        const cleaned = matches[i].replace(/[.,;:]+$/, "");
+        if (!cleaned || isExcludedWorkspacePath(cleaned, home, geminiDir) || seen.has(cleaned)) continue;
+        seen.add(cleaned);
+        candidates.push(cleaned);
+      }
+    }
+    const root = inferWorkspaceRootsFromPaths(candidates)[0] || "";
+    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
+    if (convWorkspaceCache.size > 300) {
+      const first = convWorkspaceCache.keys().next().value;
+      if (first !== void 0) convWorkspaceCache.delete(first);
+    }
+    return root;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync2(fd);
+      } catch {
+      }
+    }
+  }
+}
+function resolveRealDir(dir) {
+  try {
+    const real = realpathSync(dir);
+    return statSync3(real).isDirectory() ? real.replace(/\/+$/, "") : null;
+  } catch {
+    return null;
+  }
+}
+function isPathWithinRoot(realTarget, allowedRootReal) {
+  if (!allowedRootReal) return false;
+  return realTarget === allowedRootReal || realTarget.startsWith(`${allowedRootReal}/`);
+}
+function readCappedInlineText(realPath, fileSize, maxBytes) {
+  if (fileSize <= 0 || maxBytes <= 0) return "";
+  const readLen = Math.min(fileSize, maxBytes);
+  let fd;
+  try {
+    fd = openSync2(realPath, "r");
+    const buf = Buffer.allocUnsafe(readLen);
+    const bytesRead = readSync2(fd, buf, 0, readLen, 0);
+    let slice = buf.subarray(0, bytesRead);
+    if (fileSize > maxBytes) {
+      const lastNl = slice.lastIndexOf(10);
+      if (lastNl > 0) slice = slice.subarray(0, lastNl + 1);
+    }
+    return slice.toString("utf-8");
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync2(fd);
+      } catch {
+      }
+    }
+  }
+}
+function readUserPluginEnabledMap(home) {
+  const out = /* @__PURE__ */ new Map();
+  try {
+    const raw = JSON.parse(readFileSync2(join4(home, ".gemini", "config", "config.json"), "utf-8"));
+    if (!raw?.plugins || typeof raw.plugins !== "object" || Array.isArray(raw.plugins)) return out;
+    for (const [dirName, entry] of Object.entries(raw.plugins)) {
+      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+        const enabled = entry.enabled;
+        if (typeof enabled === "boolean") out.set(dirName, enabled);
+      }
+    }
+  } catch {
+  }
+  return out;
+}
+function isPluginEnabled(dirName, pDirReal, userPluginEnabled) {
+  const override = userPluginEnabled.get(dirName);
+  if (override !== void 0) return override;
+  try {
+    const pj = JSON.parse(readFileSync2(join4(pDirReal, "plugin.json"), "utf-8"));
+    return pj?.disabled !== true;
+  } catch {
+    return true;
+  }
+}
+function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], cacheResult = true) {
+  const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute(r)).map((r) => r.replace(/\/+$/, "") || "/"))].sort();
+  const cleanActiveDirs = [...new Set(activeDirs.filter((d) => d && isAbsolute(d)).map((d) => d.replace(/\/+$/, "") || "/"))].sort();
+  const cacheKey = `${cleanRoots.join("|")}::${cleanActiveDirs.join("|")}`;
+  const now = Date.now();
+  const cached = localConfigCache.get(cacheKey);
+  if (!force && cached && now - cached.builtAt < LOCAL_CONFIG_TTL_MS) {
+    return cached.data;
+  }
+  const home = homedir2();
+  const geminiReal = resolveRealDir(join4(home, ".gemini"));
+  const ruleFiles = [];
+  const skillFiles = [];
+  const seenRealPaths = /* @__PURE__ */ new Set();
+  const readStatEst = (p, scope, allowedRootReal, label, capInlineBytes) => {
+    if (!allowedRootReal) return null;
+    try {
+      const real = realpathSync(p);
+      if (!isPathWithinRoot(real, allowedRootReal) || !real.toLowerCase().endsWith(".md")) return null;
+      const st = statSync3(real);
+      if (!st.isFile()) return null;
+      if (seenRealPaths.has(real)) return null;
+      seenRealPaths.add(real);
+      let estTokens;
+      if (capInlineBytes && capInlineBytes > 0) {
+        const text = readCappedInlineText(real, st.size, capInlineBytes);
+        estTokens = text ? estimateTextTokens(text) : Math.ceil(Math.min(st.size, capInlineBytes) / 4);
+      } else {
+        const text = st.size <= MAX_DISPLAY_BYTES ? readFileSync2(real, "utf-8") : "";
+        estTokens = text ? estimateTextTokens(text) : Math.ceil(st.size / 4);
+      }
+      let uri = null;
+      try {
+        uri = pathToFileURL(real).href;
+      } catch {
+        uri = null;
+      }
+      return { path: p, label: label || basename3(p), bytes: st.size, estTokens, mtimeMs: st.mtimeMs, scope, uri };
+    } catch {
+      return null;
+    }
+  };
+  for (const p of [join4(home, ".gemini", "GEMINI.md"), join4(home, ".gemini", "AGENTS.md")]) {
+    const info = readStatEst(p, "global", geminiReal, basename3(p), HOST_RULE_MAX_INLINE_BYTES);
+    if (info) ruleFiles.push(info);
+  }
+  const globalRulesDir = join4(home, ".gemini", "config", "rules");
+  try {
+    for (const name of readdirSync3(globalRulesDir)) {
+      if (!name.toLowerCase().endsWith(".md")) continue;
+      const info = readStatEst(join4(globalRulesDir, name), "global", geminiReal, name, HOST_RULE_MAX_INLINE_BYTES);
+      if (info) ruleFiles.push(info);
+    }
+  } catch {
+  }
+  const globalPluginsDir = join4(home, ".gemini", "config", "plugins");
+  const userPluginEnabled = readUserPluginEnabledMap(home);
+  try {
+    for (const dir of readdirSync3(globalPluginsDir)) {
+      const pDir = join4(globalPluginsDir, dir);
+      const pDirReal = resolveRealDir(pDir);
+      if (!pDirReal) continue;
+      if (!isPluginEnabled(dir, pDirReal, userPluginEnabled)) continue;
+      const rDir = join4(pDir, "rules");
+      try {
+        for (const name of readdirSync3(rDir)) {
+          if (!name.toLowerCase().endsWith(".md")) continue;
+          const info = readStatEst(join4(rDir, name), "plugin", pDirReal, `${dir}/rules/${name}`, HOST_RULE_MAX_INLINE_BYTES);
+          if (info) ruleFiles.push(info);
+        }
+      } catch {
+      }
+    }
+  } catch {
+  }
+  const scanWorkspaceRuleDir = (dirPath, wsReal, labelPrefix) => {
+    for (const fname of ["AGENTS.md", "GEMINI.md"]) {
+      const info = readStatEst(join4(dirPath, fname), "workspace", wsReal, `${labelPrefix}/${fname}`, HOST_RULE_MAX_INLINE_BYTES);
+      if (info) ruleFiles.push(info);
+    }
+    for (const sub of [join4(dirPath, ".agent", "rules"), join4(dirPath, ".gemini", "rules")]) {
+      try {
+        for (const name of readdirSync3(sub)) {
+          if (!name.toLowerCase().endsWith(".md")) continue;
+          const info = readStatEst(join4(sub, name), "workspace", wsReal, `${labelPrefix}/${name}`, HOST_RULE_MAX_INLINE_BYTES);
+          if (info) ruleFiles.push(info);
+        }
+      } catch {
+      }
+    }
+  };
+  for (const ws of cleanRoots) {
+    const wsReal = resolveRealDir(ws);
+    if (!wsReal) continue;
+    const wsName = basename3(ws) || ws;
+    scanWorkspaceRuleDir(ws, wsReal, wsName);
+    const scannedSubDirs = /* @__PURE__ */ new Set([wsReal]);
+    for (const activeDir of cleanActiveDirs) {
+      let curReal = resolveRealDir(activeDir);
+      let depth = 0;
+      while (curReal && depth < MAX_DIR_ASCEND_DEPTH && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
+        if (!scannedSubDirs.has(curReal)) {
+          scannedSubDirs.add(curReal);
+          const relDir = relative(wsReal, curReal).replace(/\\/g, "/");
+          const labelPrefix = relDir ? `${wsName}/${relDir}` : wsName;
+          scanWorkspaceRuleDir(curReal, wsReal, labelPrefix);
+        }
+        const parent = dirname2(curReal);
+        if (parent === curReal) break;
+        curReal = parent;
+        depth++;
+      }
+    }
+  }
+  const globalSkillsDir = join4(home, ".gemini", "config", "skills");
+  try {
+    for (const name of readdirSync3(globalSkillsDir)) {
+      const info = readStatEst(join4(globalSkillsDir, name, "SKILL.md"), "global", geminiReal, name);
+      if (info) skillFiles.push(info);
+    }
+  } catch {
+  }
+  ruleFiles.sort((a, b) => b.estTokens - a.estTokens || a.label.localeCompare(b.label));
+  const rawRulesEstTokens = ruleFiles.reduce((acc, f) => acc + f.estTokens, 0);
+  const data = {
+    ruleCount: ruleFiles.length,
+    rulesEstTokens: Math.min(rawRulesEstTokens, HOST_RULES_AGGREGATE_BUDGET_TOKENS),
+    skillCount: skillFiles.length,
+    skillsEstTokens: skillFiles.reduce((acc, f) => acc + f.estTokens, 0),
+    rules: ruleFiles.slice(0, 40),
+    workspaceRoots: cleanRoots
+  };
+  if (cacheResult) {
+    localConfigCache.set(cacheKey, { builtAt: now, data });
+    if (localConfigCache.size > 16) {
+      const first = localConfigCache.keys().next().value;
+      if (first !== void 0) localConfigCache.delete(first);
+    }
+  }
+  return data;
+}
+function loadRuleDetail(rulePath, workspaceRoots = [], activeDirs = []) {
+  if (!rulePath || !isAbsolute(rulePath)) return null;
+  let targetReal;
+  try {
+    targetReal = realpathSync(rulePath);
+  } catch {
+    return null;
+  }
+  if (!targetReal.toLowerCase().endsWith(".md")) return null;
+  const ref = getLocalConfigRef(workspaceRoots, true, activeDirs, false);
+  const matched = ref.rules.find((r) => {
+    try {
+      return realpathSync(r.path) === targetReal;
+    } catch {
+      return false;
+    }
+  });
+  if (!matched) return null;
+  const home = homedir2();
+  const allowedRoots = [];
+  if (matched.scope === "global") {
+    const geminiReal = resolveRealDir(join4(home, ".gemini"));
+    if (geminiReal) allowedRoots.push(geminiReal);
+  } else if (matched.scope === "plugin") {
+    const globalPluginsDir = join4(home, ".gemini", "config", "plugins");
+    const ownerDirName = matched.label.split("/")[0];
+    if (ownerDirName && ownerDirName !== "." && ownerDirName !== ".." && !ownerDirName.includes("/")) {
+      const ownerPath = join4(globalPluginsDir, ownerDirName);
+      if (isUnderDir(matched.path, ownerPath)) {
+        const pReal = resolveRealDir(ownerPath);
+        if (pReal && isPluginEnabled(ownerDirName, pReal, readUserPluginEnabledMap(home))) {
+          allowedRoots.push(pReal);
+        }
+      }
+    }
+  } else {
+    for (const ws of workspaceRoots) {
+      if (ws && isAbsolute(ws)) {
+        const wsReal = resolveRealDir(ws);
+        if (wsReal) allowedRoots.push(wsReal);
+      }
+    }
+  }
+  if (!allowedRoots.some((root) => isPathWithinRoot(targetReal, root))) {
+    return null;
+  }
+  try {
+    const st = statSync3(targetReal);
+    if (!st.isFile()) return null;
+    const truncatedDisplay = st.size > MAX_DISPLAY_BYTES;
+    const fd = openSync2(targetReal, "r");
+    let content = "";
+    try {
+      const len = Math.min(st.size, MAX_DISPLAY_BYTES);
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = readSync2(fd, buf, 0, len, 0);
+      content = buf.toString("utf-8", 0, bytesRead);
+    } finally {
+      closeSync2(fd);
+    }
+    return {
+      found: true,
+      path: matched.path,
+      label: matched.label,
+      scope: matched.scope,
+      uri: matched.uri,
+      bytes: st.size,
+      estTokens: matched.estTokens,
+      mtimeMs: st.mtimeMs,
+      content,
+      truncatedDisplay
+    };
+  } catch {
+    return null;
+  }
+}
+
 // src/shared/cacheSurvival.ts
 var CACHE_GUARD_PREFIX = "[Cache Guard]";
 var CACHE_GUARD_MIN_IDLE_MINUTES = 5;
@@ -1056,1450 +2233,9 @@ ${error}`) || /\bterminated\b/i.test(error));
   return [];
 }
 
-// src/server/fileOpsParser.ts
-import { realpathSync, statSync as statSync2 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import { basename as basename2, isAbsolute, join as join3, normalize, relative } from "node:path";
-import { pathToFileURL } from "node:url";
-var IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
-var IS_DARWIN = process.platform === "darwin";
-var HOME_IS_UNDER_HOME = homedir2().startsWith("/home/");
-function linesOf(text) {
-  if (typeof text !== "string" || !text) return 0;
-  let n = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\n") n++;
-  }
-  return text.endsWith("\n") ? n : n + 1;
-}
-function canonicalExistingFileUri(target, uriCache) {
-  if (!target || typeof target !== "string" || target.length > 4096 || !isAbsolute(target)) return null;
-  if (/[\0\\]/.test(target)) return null;
-  if (target.split("/").some((seg) => seg === "." || seg === "..")) return null;
-  if (IS_DARWIN && !HOME_IS_UNDER_HOME && (target === "/home" || target.startsWith("/home/") || target === "/net" || target.startsWith("/net/"))) {
-    return null;
-  }
-  if (uriCache && uriCache.has(target)) return uriCache.get(target);
-  let result = null;
-  try {
-    const real = realpathSync(target);
-    result = statSync2(real).isFile() ? pathToFileURL(real).href : null;
-  } catch {
-    result = null;
-  }
-  uriCache?.set(target, result);
-  return result;
-}
-function resolveMaybeRelative(p, cwd) {
-  if (!p) return "";
-  if (isAbsolute(p)) return p;
-  return cwd && isAbsolute(cwd) ? join3(cwd, p) : p;
-}
-function resolveLazyMcpFastTool(toolName, args) {
-  if (toolName === "call_mcp_tool" && typeof args.ToolName === "string") {
-    const tn = args.ToolName;
-    const mapped = tn === "fast_apply_edits" || tn === "apply_edits" ? "mcp_agy-fast_fast_apply_edits" : tn === "fast_quick_outline" || tn === "quick_outline" ? "mcp_agy-fast_fast_quick_outline" : tn === "fast_read_slices" || tn === "read_slices" ? "mcp_agy-fast_fast_read_slices" : tn === "fast_batch_search" || tn === "batch_search" ? "mcp_agy-fast_fast_batch_search" : "";
-    if (mapped) {
-      let inner = args.Arguments;
-      if (typeof inner === "string") {
-        try {
-          inner = JSON.parse(inner);
-        } catch {
-          inner = void 0;
-        }
-      }
-      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
-        return { effToolName: mapped, effArgs: inner };
-      }
-    }
-  }
-  return { effToolName: toolName, effArgs: args };
-}
-function parsePartialApplyStatus(output, candidates) {
-  if (!output || !output.slice(0, 320).includes("Partial edit applied")) return null;
-  const sorted = [...candidates].sort((a, b) => b.token.length - a.token.length);
-  const applied = /* @__PURE__ */ new Set();
-  const failed = /* @__PURE__ */ new Set();
-  let section = "";
-  for (const rawLine of output.split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (/^Failed(?:\s*\(|:)/i.test(line)) {
-      section = "failed";
-      continue;
-    }
-    if (/^Applied(?:\s*\(|:)/i.test(line)) {
-      section = "applied";
-      continue;
-    }
-    if (/^(?:Verify|Checks|```)/i.test(line)) {
-      section = "";
-      continue;
-    }
-    if (!section || !line.startsWith("- ")) continue;
-    const body = line.slice(2);
-    for (const cand of sorted) {
-      if (body.startsWith(`${cand.token}:`) || section === "failed" && body.startsWith(`${cand.token} hunk #`)) {
-        if (section === "failed") failed.add(cand.fullPath);
-        else applied.add(cand.fullPath);
-        break;
-      }
-    }
-  }
-  return applied.size > 0 || failed.size > 0 ? { applied, failed } : null;
-}
-function extractFileOps(input) {
-  const { seq, turn, step, time, output, err, tokens, inActiveWindow, uriCache } = input;
-  const { effToolName: toolName, effArgs: args } = resolveLazyMcpFastTool(input.toolName, input.args);
-  const out = [];
-  const pushOp = (path, kind, opts = {}) => {
-    const clean = path.trim();
-    if (!clean) return;
-    const effKind = kind === "read" && IMAGE_EXT_RE.test(clean) ? "image" : kind;
-    out.push({
-      seq,
-      turn,
-      step,
-      time,
-      kind: effKind,
-      tool: toolName,
-      path: clean,
-      name: basename2(clean) || clean,
-      uri: effKind === "search" ? null : canonicalExistingFileUri(clean, uriCache),
-      added: opts.added || 0,
-      removed: opts.removed || 0,
-      readRange: opts.readRange,
-      detail: opts.detail,
-      err: opts.err ?? err,
-      tokens: opts.tok ?? tokens,
-      inActiveWindow
-    });
-  };
-  if (toolName === "read_file" || toolName === "view_file") {
-    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
-    const start = Number(args.StartLine);
-    const end = Number(args.EndLine);
-    const readRange = Number.isFinite(start) && start > 0 ? Number.isFinite(end) && end >= start ? `L${start}-L${end}` : `L${start}+` : void 0;
-    pushOp(fPath, "read", { readRange });
-    return out;
-  }
-  if (toolName === "edit_file") {
-    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
-    let added = linesOf(args.Replacement);
-    let removed = linesOf(args.Target);
-    if (Array.isArray(args.Edits)) {
-      for (const e of args.Edits) {
-        if (!e || typeof e !== "object") continue;
-        added += linesOf(e.Replacement);
-        removed += linesOf(e.Target);
-      }
-    }
-    pushOp(fPath, "write", { added, removed });
-    return out;
-  }
-  if (toolName === "write_file") {
-    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
-    const added = linesOf(args.Content);
-    pushOp(fPath, "write", { added, removed: 0 });
-    return out;
-  }
-  if (toolName === "mcp_agy-fast_fast_apply_edits" && Array.isArray(args.edits)) {
-    if (args.dryRun === true) return out;
-    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
-    const edits = args.edits;
-    const candidates = [];
-    const seenTokens = /* @__PURE__ */ new Set();
-    const addCandidate = (token, fullPath) => {
-      const clean = token.trim();
-      if (!clean) return;
-      const key = `${clean}\0${fullPath}`;
-      if (seenTokens.has(key)) return;
-      seenTokens.add(key);
-      candidates.push({ token: clean, fullPath });
-    };
-    const normCwd = cwd && isAbsolute(cwd) ? normalize(cwd) : void 0;
-    for (const e of edits) {
-      if (typeof e?.path !== "string" || !e.path.trim()) continue;
-      const rawPath = e.path.trim();
-      const fullPath = normalize(resolveMaybeRelative(rawPath, normCwd));
-      addCandidate(rawPath, fullPath);
-      const cleanRel = normalize(rawPath).replace(/^\.\//, "");
-      if (cleanRel) addCandidate(cleanRel, fullPath);
-      addCandidate(fullPath, fullPath);
-      if (normCwd && isAbsolute(fullPath)) {
-        const rel = relative(normCwd, fullPath).replace(/\\/g, "/");
-        addCandidate(rel || basename2(fullPath), fullPath);
-      }
-    }
-    const partialStatus = parsePartialApplyStatus(output, candidates);
-    const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
-    for (const e of edits) {
-      if (typeof e?.path !== "string" || !e.path.trim()) continue;
-      const fullPath = normalize(resolveMaybeRelative(e.path.trim(), normCwd));
-      let added = 0;
-      let removed = 0;
-      if (typeof e.create === "string") {
-        added += linesOf(e.create);
-      } else if (Array.isArray(e.hunks)) {
-        for (const h of e.hunks) {
-          added += linesOf(h?.replacement);
-          removed += linesOf(h?.target);
-        }
-      }
-      const fileErr = partialStatus ? partialStatus.failed.has(fullPath) ? true : partialStatus.applied.has(fullPath) ? false : err : err;
-      pushOp(fullPath, "write", { added, removed, tok: perTok, err: fileErr });
-    }
-    return out;
-  }
-  if (toolName === "mcp_agy-fast_fast_quick_outline" && Array.isArray(args.paths)) {
-    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
-    const paths = args.paths;
-    const perTok = paths.length > 0 ? Math.round(tokens / paths.length) : tokens;
-    for (const p of paths) {
-      if (typeof p === "string") pushOp(resolveMaybeRelative(p, cwd), "read", { detail: "outline", tok: perTok });
-    }
-    return out;
-  }
-  if (toolName === "mcp_agy-fast_fast_read_slices") {
-    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
-    const items = [];
-    if (Array.isArray(args.outlines)) {
-      for (const p of args.outlines) {
-        if (typeof p === "string") items.push({ path: resolveMaybeRelative(p, cwd), detail: "outline" });
-      }
-    }
-    if (Array.isArray(args.slices)) {
-      for (const s of args.slices) {
-        if (typeof s?.path === "string") {
-          const rangeStr = Array.isArray(s.ranges) ? s.ranges.map((r) => Array.isArray(r) && r.length >= 2 ? `L${r[0]}-L${r[1]}` : "").filter(Boolean).join(",") : void 0;
-          items.push({ path: resolveMaybeRelative(s.path, cwd), readRange: rangeStr });
-        }
-      }
-    }
-    if (Array.isArray(args.lineRanges)) {
-      for (const spec of args.lineRanges) {
-        if (typeof spec !== "string") continue;
-        const m = /^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/.exec(spec.trim());
-        if (m) {
-          const rangeStr = m[2].split(",").map((seg) => {
-            const [a, b] = seg.split("-");
-            return b ? `L${a}-L${b}` : `L${a}`;
-          }).join(",");
-          items.push({ path: resolveMaybeRelative(m[1], cwd), readRange: rangeStr });
-        } else if (spec.trim()) {
-          items.push({ path: resolveMaybeRelative(spec.trim(), cwd) });
-        }
-      }
-    }
-    const perTok = items.length > 0 ? Math.round(tokens / items.length) : tokens;
-    for (const it of items) {
-      pushOp(it.path, "read", { readRange: it.readRange, detail: it.detail, tok: perTok });
-    }
-    return out;
-  }
-  if (toolName === "mcp_agy-fast_fast_batch_search" && Array.isArray(args.queries)) {
-    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
-    const queries = args.queries;
-    const perTok = queries.length > 0 ? Math.round(tokens / queries.length) : tokens;
-    for (const q of queries) {
-      if (typeof q?.pattern !== "string" || !q.pattern.trim() || q.type === "git") continue;
-      const target = typeof q.path === "string" && q.path.trim() ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
-      pushOp(target, "search", { detail: `${q.type || "search"}: ${q.pattern}`, tok: perTok });
-    }
-    return out;
-  }
-  if (toolName === "grep_search" || toolName === "find_by_name" || toolName === "code_search" || toolName === "list_dir") {
-    const target = String(args.SearchPath || args.DirectoryPath || args.Path || args.Query || args.Pattern || "");
-    const detail = String(args.Query || args.Pattern || "");
-    pushOp(target, "search", { detail: detail && detail !== target ? detail : void 0 });
-    return out;
-  }
-  return out;
-}
-
-// src/server/transcriptIO.ts
-import { closeSync, openSync, readdirSync as readdirSync2, readSync, statSync as statSync3 } from "node:fs";
-import { basename as basename3, join as join4 } from "node:path";
-var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-var MAX_DISPLAY_BYTES = 512 * 1024;
-function isUnsafeObjectKey(key) {
-  return key === "__proto__" || key === "constructor" || key === "prototype";
-}
-var observedCompactionByModel = /* @__PURE__ */ new Map();
-function recordCompactionObservation(model, sampleKey, beforeTokens, contextWindow) {
-  const m = String(model || "").trim().toLowerCase();
-  if (!m || !Number.isFinite(beforeTokens) || beforeTokens <= 0) return;
-  const minAuto = Math.floor(contextWindow * 0.4);
-  if (beforeTokens < minAuto || beforeTokens > contextWindow) return;
-  let bucket = observedCompactionByModel.get(m);
-  if (!bucket) {
-    bucket = /* @__PURE__ */ new Map();
-    observedCompactionByModel.set(m, bucket);
-    if (observedCompactionByModel.size > 64) {
-      const oldestModel = observedCompactionByModel.keys().next().value;
-      if (oldestModel !== void 0) observedCompactionByModel.delete(oldestModel);
-    }
-  }
-  bucket.set(sampleKey, beforeTokens);
-  if (bucket.size > 40) {
-    const oldest = bucket.keys().next().value;
-    if (oldest !== void 0) bucket.delete(oldest);
-  }
-}
-function resolveCompactionThreshold(model, contextWindow, maxOutputTokens) {
-  const m = String(model || "").trim().toLowerCase();
-  const bucket = m ? observedCompactionByModel.get(m) : void 0;
-  if (bucket && bucket.size > 0) {
-    const vals = [...bucket.values()].sort((a, b) => a - b);
-    const mid = Math.floor(vals.length / 2);
-    const median = vals.length % 2 === 1 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
-    return {
-      threshold: Math.max(1e4, Math.round(median / 1e3) * 1e3),
-      source: "observed",
-      samples: vals.length
-    };
-  }
-  return {
-    threshold: defaultCompactionThreshold(contextWindow, maxOutputTokens),
-    source: "estimated",
-    samples: 0
-  };
-}
-function statOf(path) {
-  try {
-    const st = statSync3(path);
-    if (!st.isFile()) return { size: -1, mtime: 0, ino: 0 };
-    return { size: st.size, mtime: st.mtimeMs, ino: st.ino };
-  } catch {
-    return { size: -1, mtime: 0, ino: 0 };
-  }
-}
-function resolveTranscriptPath(appData, convId) {
-  if (!appData || !convId || !ID_RE.test(convId)) return null;
-  const logsDir = join4(appData, "brain", convId, ".system_generated", "logs");
-  const fullPath = join4(logsDir, "transcript_full.jsonl");
-  const compactPath = join4(logsDir, "transcript.jsonl");
-  const fullStat = statOf(fullPath);
-  if (fullStat.size >= 0) {
-    return { path: fullPath, sourceFile: "transcript_full.jsonl", stat: fullStat };
-  }
-  const compactStat = statOf(compactPath);
-  if (compactStat.size >= 0) {
-    return { path: compactPath, sourceFile: "transcript.jsonl", stat: compactStat };
-  }
-  return null;
-}
-function unquote(val) {
-  if (val == null) return "";
-  if (typeof val !== "string") {
-    if (typeof val === "object") return JSON.stringify(val);
-    return String(val);
-  }
-  const s = val.trim();
-  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(s);
-      return typeof parsed === "string" ? parsed : JSON.stringify(parsed);
-    } catch {
-      return val;
-    }
-  }
-  return val;
-}
-function oneLine(s, maxLen = 110) {
-  const raw = String(s || "");
-  const cap = Math.max(maxLen * 8, 2048);
-  const head = raw.length > cap ? raw.slice(0, cap) : raw;
-  const out = head.replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\s+/g, " ").trim();
-  return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}\u2026` : out;
-}
-function estimateTextTokens(text) {
-  if (!text || typeof text !== "string") return 0;
-  let ascii = 0;
-  let nonAscii = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) <= 127) ascii++;
-    else nonAscii++;
-  }
-  return Math.ceil(ascii / 4 + nonAscii * 1.1);
-}
-function inferContextWindow(model) {
-  const m = String(model || "").toLowerCase();
-  if (!m) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
-  if (m.includes("claude")) return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
-  if (m.includes("gpt-4.1") || m.includes("gpt-5")) {
-    return { contextWindow: 1e6, maxOutputTokens: 32768, windowSource: "mapped" };
-  }
-  if (m.includes("gemini")) return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "mapped" };
-  if (m.includes("gpt-4") || /(?:^|[-_/])o[134](?:$|[-_.])/.test(m)) {
-    return { contextWindow: 2e5, maxOutputTokens: 32768, windowSource: "mapped" };
-  }
-  return { contextWindow: 1e6, maxOutputTokens: 65536, windowSource: "default" };
-}
-function shortModelName(model) {
-  const raw = String(model || "").trim();
-  if (!raw) return "Unknown";
-  const low = raw.toLowerCase();
-  if (low === "gemini-flash-worker-agy") return "Flash Worker";
-  const orchMatch = low.match(/^gemini-pro-orchestrator(?:-([a-z0-9]+))?$/);
-  if (orchMatch) {
-    return orchMatch[1] ? `Pro ${orchMatch[1].charAt(0).toUpperCase() + orchMatch[1].slice(1)}` : "Pro Orchestrator";
-  }
-  const gemMatch = low.match(
-    /^gemini-(?:\d+(?:\.\d+)?-)?([a-z]+)(?:-(xhigh|high|medium|low|minimal|lite))?(?:-1m)?$/
-  );
-  if (gemMatch) {
-    const family = gemMatch[1].charAt(0).toUpperCase() + gemMatch[1].slice(1);
-    return gemMatch[2] ? `${family} (${gemMatch[2]})` : family;
-  }
-  const claudeMatch = low.match(
-    /^claude-(opus|sonnet|haiku)(?:-(\d+)(?:[.-](\d+))?)?(-thinking)?(?:-(xhigh|high|medium|low|minimal))?(?:-1m)?$/
-  );
-  if (claudeMatch) {
-    const fam = claudeMatch[1].charAt(0).toUpperCase() + claudeMatch[1].slice(1);
-    const ver = claudeMatch[2] ? ` ${claudeMatch[2]}${claudeMatch[3] ? `.${claudeMatch[3]}` : ""}` : "";
-    const effort = claudeMatch[5] ? ` (${claudeMatch[5]})` : claudeMatch[4] ? " (thinking)" : "";
-    return `Claude ${fam}${ver}${effort}`;
-  }
-  const gptMatch = low.match(
-    /^gpt-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro))?(?:-(xhigh|high|medium|low|minimal))?$/
-  );
-  if (gptMatch) {
-    const sub = gptMatch[2] ? ` ${gptMatch[2].charAt(0).toUpperCase() + gptMatch[2].slice(1)}` : "";
-    const effort = gptMatch[3] ? ` (${gptMatch[3]})` : "";
-    return `GPT-${gptMatch[1]}${sub}${effort}`;
-  }
-  const genericEffort = raw.match(/^(.+?)-(xhigh|high|medium|low|minimal)$/i);
-  if (genericEffort) {
-    return `${genericEffort[1]} (${genericEffort[2].toLowerCase()})`;
-  }
-  return raw;
-}
-function parseToolCalls(raw) {
-  if (Array.isArray(raw)) return raw;
-  if (typeof raw === "string" && raw.trim()) {
-    try {
-      const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
-}
-var RAW_TEXT_ARG_KEYS = /* @__PURE__ */ new Set([
-  "Content",
-  "CodeContent",
-  "ReplacementContent",
-  "TargetContent",
-  "Target",
-  "Replacement",
-  "target",
-  "replacement",
-  "create",
-  "CommandLine",
-  "command",
-  "Prompt",
-  "Message",
-  "Query",
-  "Pattern",
-  "pattern",
-  "Script",
-  "Input",
-  "Summary",
-  "Description",
-  "SystemPrompt"
-]);
-function normalizeArgs(rawArgs) {
-  let obj = rawArgs;
-  if (typeof rawArgs === "string") {
-    const trimmed = rawArgs.trim();
-    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-      try {
-        obj = JSON.parse(trimmed);
-      } catch {
-        obj = null;
-      }
-    } else {
-      obj = null;
-    }
-  }
-  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return /* @__PURE__ */ Object.create(null);
-  const out = /* @__PURE__ */ Object.create(null);
-  for (const [k, v] of Object.entries(obj)) {
-    if (isUnsafeObjectKey(k)) continue;
-    if (typeof v === "string") {
-      if (!RAW_TEXT_ARG_KEYS.has(k)) {
-        const trimmed = v.trim();
-        if (trimmed.startsWith("[") && trimmed.endsWith("]") || trimmed.startsWith("{") && trimmed.endsWith("}")) {
-          try {
-            out[k] = JSON.parse(trimmed);
-            continue;
-          } catch {
-          }
-        }
-      }
-      out[k] = unquote(v);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
-}
-function describeToolCall(tc) {
-  const name = tc?.name || "";
-  if (!name) return "";
-  const args = normalizeArgs(tc.args);
-  if (name === "read_file" || name === "view_file" || name === "edit_file" || name === "write_file") {
-    const filePath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
-    if (filePath) return `${name} ${basename3(filePath)}`;
-  }
-  if (name === "run_command") {
-    const summary = args.toolSummary || args.toolAction;
-    if (summary) return `run_command ${oneLine(summary, 52)}`;
-    if (args.CommandLine) return `run_command ${oneLine(args.CommandLine, 48)}`;
-  }
-  if (name === "call_mcp_tool") {
-    const srv = String(args.ServerName || "");
-    const tool = String(args.ToolName || "");
-    if (srv || tool) return `call_mcp_tool ${srv}${srv && tool ? "/" : ""}${tool}`;
-  }
-  if (name === "invoke_subagent") {
-    const label = String(args.Role || args.TypeName || "");
-    if (label) return `invoke_subagent ${oneLine(label, 48)}`;
-  }
-  if (name === "update_focus" && args.focus) {
-    return `update_focus ${oneLine(args.focus, 52)}`;
-  }
-  if (name === "search_web" && args.query) {
-    return `search_web ${oneLine(args.query, 48)}`;
-  }
-  if (name === "search_marketplace" && args.queries) {
-    return `search_marketplace ${oneLine(Array.isArray(args.queries) ? args.queries.join(", ") : args.queries, 48)}`;
-  }
-  const fallbackSummary = args.toolSummary || args.toolAction;
-  if (fallbackSummary) return `${name} ${oneLine(fallbackSummary, 48)}`;
-  return name;
-}
-function extractUserPreview(content) {
-  const text = String(content || "");
-  const openMatch = /<USER_REQUEST>/i.exec(text);
-  if (openMatch) {
-    const start = openMatch.index + openMatch[0].length;
-    const closeRe = /<\/USER_REQUEST>/gi;
-    closeRe.lastIndex = start;
-    const closeMatch = closeRe.exec(text);
-    if (closeMatch) {
-      return oneLine(text.slice(start, closeMatch.index), 240);
-    }
-  }
-  return oneLine(text, 240);
-}
-function parseTranscriptBuffer(buf) {
-  const rawSteps = [];
-  const offsets = [];
-  let pos = buf.length >= 3 && buf[0] === 239 && buf[1] === 187 && buf[2] === 191 ? 3 : 0;
-  let lineIndex = 0;
-  let maxSeenStepIndex = -1;
-  while (pos < buf.length) {
-    let nl = buf.indexOf(10, pos);
-    if (nl === -1) nl = buf.length;
-    let end = nl;
-    if (end > pos && buf[end - 1] === 13) end--;
-    if (end > pos) {
-      const slice = buf.subarray(pos, end).toString("utf-8");
-      if (slice.trim()) {
-        try {
-          const obj = JSON.parse(slice);
-          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-            const rec = obj;
-            const stepIndex = typeof rec.step_index === "number" && Number.isFinite(rec.step_index) && rec.step_index >= 0 ? Math.floor(rec.step_index) : Math.max(lineIndex, maxSeenStepIndex + 1);
-            if (stepIndex > maxSeenStepIndex) maxSeenStepIndex = stepIndex;
-            const offsetEntry = { stepIndex, lineIndex, start: pos, length: end - pos };
-            rawSteps.push({ obj: rec, offsetEntry });
-            offsets.push(offsetEntry);
-          }
-        } catch {
-        }
-      }
-    }
-    lineIndex++;
-    pos = nl + 1;
-  }
-  return { rawSteps, offsets };
-}
-function truncateString(str, maxBytes) {
-  if (typeof str !== "string") return { value: str, truncated: false };
-  if (str.length <= maxBytes) return { value: str, truncated: false };
-  return {
-    value: `${str.slice(0, maxBytes)}
-
-... [Truncated at ${maxBytes} chars for display; full file on disk]`,
-    truncated: true
-  };
-}
-function truncateValue(val, maxBytes, state, unquoteStrings, depth = 0) {
-  if (typeof val === "string") {
-    const s = unquoteStrings ? unquote(val) : val;
-    const res = truncateString(s, maxBytes);
-    if (res.truncated) state.truncated = true;
-    return res.value;
-  }
-  if (Array.isArray(val)) {
-    if (depth >= 8) {
-      state.truncated = true;
-      return "[Truncated nested array]";
-    }
-    return val.map((item) => truncateValue(item, maxBytes, state, false, depth + 1));
-  }
-  if (val && typeof val === "object") {
-    if (depth >= 8) {
-      state.truncated = true;
-      return "[Truncated nested object]";
-    }
-    const out = /* @__PURE__ */ Object.create(null);
-    for (const [k, v] of Object.entries(val)) {
-      if (isUnsafeObjectKey(k)) continue;
-      out[k] = truncateValue(v, maxBytes, state, unquoteStrings && depth === 0, depth + 1);
-    }
-    return out;
-  }
-  return val;
-}
-function truncateArgsForDisplay(args, maxBytes = MAX_DISPLAY_BYTES) {
-  const state = { truncated: false };
-  const truncatedArgs = truncateValue(args, maxBytes, state, false, 0);
-  return { args: truncatedArgs, truncated: state.truncated };
-}
-function readStepDetail(transcriptPath, offsetEntry, maxDisplayBytes = MAX_DISPLAY_BYTES) {
-  if (!transcriptPath || !offsetEntry || offsetEntry.length <= 0) return null;
-  let fd;
-  try {
-    fd = openSync(transcriptPath, "r");
-    const buf = Buffer.allocUnsafe(offsetEntry.length);
-    let bytesRead = 0;
-    while (bytesRead < offsetEntry.length) {
-      const n = readSync(fd, buf, bytesRead, offsetEntry.length - bytesRead, offsetEntry.start + bytesRead);
-      if (n <= 0) break;
-      bytesRead += n;
-    }
-    const slice = buf.subarray(0, bytesRead).toString("utf-8");
-    const parsed = JSON.parse(slice);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const step = /* @__PURE__ */ Object.create(null);
-    for (const [k, v] of Object.entries(parsed)) {
-      if (!isUnsafeObjectKey(k)) step[k] = v;
-    }
-    const truncState = { truncated: false };
-    for (const field of ["content", "thinking", "error"]) {
-      if (typeof step[field] === "string") {
-        const res = truncateString(step[field], maxDisplayBytes);
-        step[field] = res.value;
-        if (res.truncated) truncState.truncated = true;
-      } else if (step[field] && typeof step[field] === "object") {
-        step[field] = truncateValue(step[field], maxDisplayBytes, truncState, false, 0);
-      }
-    }
-    const rawToolCalls = typeof step.tool_calls === "string" ? parseToolCalls(step.tool_calls) : step.tool_calls;
-    if (Array.isArray(rawToolCalls)) {
-      step.tool_calls = rawToolCalls.map((tc) => {
-        if (!tc || typeof tc !== "object") return tc;
-        const copy = { ...tc };
-        if (copy.args && typeof copy.args === "object") {
-          copy.args = truncateValue(copy.args, maxDisplayBytes, truncState, !Array.isArray(copy.args), 0);
-        } else if (typeof copy.args === "string") {
-          const res = truncateString(copy.args, maxDisplayBytes);
-          copy.args = res.value;
-          if (res.truncated) truncState.truncated = true;
-        }
-        return copy;
-      });
-    }
-    if (Array.isArray(step.media)) {
-      const mediaMax = Math.min(maxDisplayBytes, 4096);
-      step.media = truncateValue(step.media, mediaMax, truncState, false, 0);
-    }
-    const handledKeys = /* @__PURE__ */ new Set(["content", "thinking", "error", "tool_calls", "media"]);
-    for (const [k, v] of Object.entries(step)) {
-      if (handledKeys.has(k)) continue;
-      if (typeof v === "string" || v && typeof v === "object") {
-        step[k] = truncateValue(v, maxDisplayBytes, truncState, false, 0);
-      }
-    }
-    return { step, truncatedDisplay: truncState.truncated };
-  } catch {
-    return null;
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
-function peekConversationPromptSnippet(appData, convId) {
-  const resolved = resolveTranscriptPath(appData, convId);
-  if (!resolved) return "";
-  let fd;
-  try {
-    fd = openSync(resolved.path, "r");
-    const maxBytes = Math.min(resolved.stat.size, 65536);
-    if (maxBytes <= 0) return "";
-    const buf = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-    const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
-    const lines = text.split("\n");
-    let scanned = 0;
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      scanned++;
-      if (scanned > 32) break;
-      try {
-        const obj = JSON.parse(trimmed);
-        if (obj?.type === "USER_INPUT") {
-          return extractUserPreview(obj.content);
-        }
-      } catch {
-      }
-    }
-    return "";
-  } catch {
-    return "";
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
-var SUBAGENT_DISPATCH_MSG_RE = /\[Message\][^\n]*\bsender=(?:[0-9a-f-]{8,}|coordinator|swarm)/i;
-var SUBAGENT_DISPATCH_SENDER_RE = /\[Message\][^\n]*?\bsender=(coordinator|swarm|[0-9a-f-]{8,})(?=[\s\]"'\\]|$)/i;
-var TRUNCATED_USER_INPUT_RE = /"type"\s*:\s*"USER_INPUT"/;
-var TRUNCATED_SYSTEM_MSG_RE = /"type"\s*:\s*"SYSTEM_MESSAGE"/;
-function extractSubagentDispatchSender(text, selfId) {
-  const m = SUBAGENT_DISPATCH_SENDER_RE.exec(text);
-  if (!m) return "";
-  const sender = m[1];
-  if (!sender || /^(?:coordinator|swarm)$/i.test(sender) || !ID_RE.test(sender) || isUnsafeObjectKey(sender)) {
-    return "";
-  }
-  if (selfId && sender === selfId) return "";
-  return sender;
-}
-function peekConversationSubagentInfo(appData, convId) {
-  const resolved = resolveTranscriptPath(appData, convId);
-  if (!resolved) return { isSubagent: false, parentId: "" };
-  let fd;
-  try {
-    fd = openSync(resolved.path, "r");
-    const maxBytes = Math.min(resolved.stat.size, 131072);
-    if (maxBytes <= 0) return { isSubagent: false, parentId: "" };
-    const buf = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-    const truncated = bytesRead < resolved.stat.size;
-    const text = buf.subarray(0, bytesRead).toString("utf-8").replace(/^\uFEFF/, "");
-    const lines = text.split("\n");
-    let scanned = 0;
-    let sawSubagentDispatch = false;
-    let parentId = "";
-    for (let idx = 0; idx < lines.length; idx++) {
-      const trimmed = lines[idx].trim();
-      if (!trimmed) continue;
-      scanned++;
-      if (scanned > 32) break;
-      try {
-        const obj = JSON.parse(trimmed);
-        if (obj?.type === "USER_INPUT") {
-          return { isSubagent: false, parentId: "" };
-        }
-        if (obj?.type === "SYSTEM_MESSAGE" && typeof obj.content === "string" && SUBAGENT_DISPATCH_MSG_RE.test(obj.content)) {
-          sawSubagentDispatch = true;
-          if (!parentId) parentId = extractSubagentDispatchSender(obj.content, convId);
-        }
-      } catch {
-        if (truncated && idx === lines.length - 1 && trimmed.startsWith("{")) {
-          const headProbe = trimmed.slice(0, 512);
-          if (TRUNCATED_USER_INPUT_RE.test(headProbe)) return { isSubagent: false, parentId: "" };
-          if (TRUNCATED_SYSTEM_MSG_RE.test(headProbe) && SUBAGENT_DISPATCH_MSG_RE.test(trimmed)) {
-            sawSubagentDispatch = true;
-            if (!parentId) parentId = extractSubagentDispatchSender(trimmed, convId);
-          }
-        }
-      }
-    }
-    return { isSubagent: sawSubagentDispatch, parentId: sawSubagentDispatch ? parentId : "" };
-  } catch {
-    return { isSubagent: false, parentId: "" };
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
-var RECENT_DIR_CACHE_TTL_MS = 6e3;
-var recentDirCache = null;
-function invalidateConversationDirCache() {
-  recentDirCache = null;
-}
-function listRecentConversations(appDataDirs, limit = 25) {
-  const key = appDataDirs.join("|");
-  const now = Date.now();
-  if (recentDirCache && recentDirCache.key === key && now - recentDirCache.fetchedAt < RECENT_DIR_CACHE_TTL_MS) {
-    return limit > 0 ? recentDirCache.entries.slice(0, limit) : recentDirCache.entries.slice();
-  }
-  const entries = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const appData of appDataDirs) {
-    const brainDir = join4(appData, "brain");
-    let ids = [];
-    try {
-      ids = readdirSync2(brainDir);
-    } catch {
-      continue;
-    }
-    for (const id of ids) {
-      if (seen.has(id) || !ID_RE.test(id)) continue;
-      const resolved = resolveTranscriptPath(appData, id);
-      if (!resolved) continue;
-      seen.add(id);
-      entries.push({
-        id,
-        appData,
-        mtime: resolved.stat.mtime,
-        size: resolved.stat.size
-      });
-    }
-  }
-  entries.sort((a, b) => b.mtime - a.mtime);
-  recentDirCache = { key, fetchedAt: now, entries };
-  return limit > 0 ? entries.slice(0, limit) : entries.slice();
-}
-
-// src/server/workspaceConfig.ts
-import { closeSync as closeSync2, existsSync as existsSync2, openSync as openSync2, readdirSync as readdirSync3, readFileSync as readFileSync2, readSync as readSync2, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
-import { basename as basename4, dirname as dirname2, isAbsolute as isAbsolute2, join as join5, relative as relative2 } from "node:path";
-import { pathToFileURL as pathToFileURL2 } from "node:url";
-var LOCAL_CONFIG_TTL_MS = 3e4;
-var HOST_RULE_MAX_INLINE_BYTES = 24e3;
-var HOST_RULES_AGGREGATE_BUDGET_TOKENS = 2e4;
-var PROJECT_REGISTRY_MAX = 500;
-var REPO_ROOT_MARKERS = [".git"];
-var CONFIG_ROOT_MARKERS = [".agent", ".gemini", "AGENTS.md", "GEMINI.md"];
-var PROJECT_WEAK_MARKERS = [
-  "package.json",
-  "pyproject.toml",
-  "go.mod",
-  "Cargo.toml",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts"
-];
-var ABS_PATH_RE = /(?:(?<![A-Za-z0-9._:-])|(?<=(?<!\\)\\[nrt]))(?:\/Users\/|\/home\/|\/workspace\/|\/Volumes\/)[^\s"'`<>|\\\n\r\t,;:?&#)\]}]+/g;
-var IS_DARWIN2 = process.platform === "darwin";
-var localConfigCache = /* @__PURE__ */ new Map();
-var projectRegistry = /* @__PURE__ */ new Map();
-var convWorkspaceCache = /* @__PURE__ */ new Map();
-var skillCatalogCache = {
-  builtAt: 0,
-  data: /* @__PURE__ */ new Map()
-};
-function getLocalSkillCatalog() {
-  const now = Date.now();
-  if (skillCatalogCache.builtAt > 0 && now - skillCatalogCache.builtAt < LOCAL_CONFIG_TTL_MS) {
-    return skillCatalogCache.data;
-  }
-  const catalog = /* @__PURE__ */ new Map();
-  const home = homedir3();
-  const dirs = [
-    join5(home, ".gemini", "config", "skills"),
-    join5(home, ".gemini", "antigravity", "builtin", "skills")
-  ];
-  for (const base of dirs) {
-    const baseReal = resolveRealDir(base);
-    if (!baseReal) continue;
-    let names = [];
-    try {
-      names = readdirSync3(baseReal);
-    } catch {
-      continue;
-    }
-    for (const dir of names) {
-      const p = join5(base, dir, "SKILL.md");
-      let fd;
-      try {
-        const real = realpathSync2(p);
-        if (!isPathWithinRoot(real, baseReal) || !real.toLowerCase().endsWith(".md")) continue;
-        const st = statSync4(real);
-        if (!st.isFile() || st.size <= 0) continue;
-        const readLen = Math.min(st.size, 4096);
-        fd = openSync2(real, "r");
-        const buf = Buffer.allocUnsafe(readLen);
-        const bytesRead = readSync2(fd, buf, 0, readLen, 0);
-        const text = buf.subarray(0, bytesRead).toString("utf-8").slice(0, 2048);
-        const nameMatch = /^name:\s*(.+)$/m.exec(text);
-        const descMatch = /^description:\s*(?:>-\s*\n\s*)?(.+)$/m.exec(text);
-        const name = (nameMatch?.[1] || dir).trim().replace(/^['"]|['"]$/g, "");
-        const description = (descMatch?.[1] || "").trim().replace(/^['"]|['"]$/g, "");
-        if (!catalog.has(name)) {
-          catalog.set(name, { name, description, path: p });
-        }
-        if (!catalog.has(dir)) {
-          catalog.set(dir, { name, description, path: p });
-        }
-      } catch {
-      } finally {
-        if (fd !== void 0) {
-          try {
-            closeSync2(fd);
-          } catch {
-          }
-        }
-      }
-    }
-  }
-  skillCatalogCache = { builtAt: now, data: catalog };
-  return catalog;
-}
-function isUnderDir(path, prefix) {
-  return path === prefix || path.startsWith(`${prefix}/`);
-}
-function isExcludedWorkspacePath(startDir, home, geminiDir) {
-  if (!startDir || startDir === home || isUnderDir(startDir, geminiDir) || isUnderDir(startDir, "/tmp") || isUnderDir(startDir, "/private/tmp") || isUnderDir(startDir, "/var")) {
-    return true;
-  }
-  if (IS_DARWIN2 && !isUnderDir(home, "/home") && (isUnderDir(startDir, "/home") || isUnderDir(startDir, "/net"))) {
-    return true;
-  }
-  return false;
-}
-function isDirectorySafe(p) {
-  try {
-    return statSync4(p).isDirectory();
-  } catch {
-    return false;
-  }
-}
-function canonicalProjectPathFromWorkspaceRoot(rootPath) {
-  const clean = rootPath.replace(/\/+$/, "");
-  if (!clean) return "";
-  if (isDirectorySafe(join5(clean, ".git"))) return clean;
-  const home = homedir3().replace(/\/+$/, "");
-  const segs = clean.split("/");
-  for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
-    const seg = segs[wtIdx];
-    if (seg !== ".worktrees" && seg !== "worktrees") continue;
-    const repoPath = segs.slice(0, wtIdx).join("/");
-    if (!repoPath || repoPath === home || !segs[wtIdx - 1]) continue;
-    if (existsSync2(repoPath)) {
-      if (!existsSync2(join5(repoPath, ".git"))) continue;
-    } else if (seg !== ".worktrees") {
-      continue;
-    }
-    return repoPath;
-  }
-  return clean;
-}
-function projectNameFromWorkspaceRoot(rootPath) {
-  const canon = canonicalProjectPathFromWorkspaceRoot(rootPath);
-  if (!canon) return "";
-  return basename4(canon) || canon;
-}
-var MAX_DIR_ASCEND_DEPTH = 24;
-function registerProjectName(projectId, workspaceRoot, authoritative = false) {
-  if (!projectId || !workspaceRoot) return;
-  const name = projectNameFromWorkspaceRoot(workspaceRoot);
-  if (!name) return;
-  const prev = projectRegistry.get(projectId);
-  const promotesToAncestorRoot = Boolean(prev?.path) && prev.path !== workspaceRoot && isUnderDir(prev.path, workspaceRoot);
-  if (!prev || promotesToAncestorRoot || authoritative && !prev.authoritative) {
-    projectRegistry.delete(projectId);
-    projectRegistry.set(projectId, { name, path: workspaceRoot, authoritative: authoritative || Boolean(prev?.authoritative) });
-    if (projectRegistry.size > PROJECT_REGISTRY_MAX) {
-      const oldest = projectRegistry.keys().next().value;
-      if (oldest !== void 0) projectRegistry.delete(oldest);
-    }
-  }
-}
-function resolveProjectDisplay(projectId, workspaceRoot, authoritative = false) {
-  const pid = (projectId || "").trim();
-  const root = (workspaceRoot || "").trim();
-  if (root) {
-    const name = projectNameFromWorkspaceRoot(root);
-    if (pid) registerProjectName(pid, root, authoritative);
-    if (name) return { id: pid || root, name, path: root };
-  }
-  if (pid) {
-    const hit = projectRegistry.get(pid);
-    if (hit) return { id: pid, name: hit.name, path: hit.path };
-    if (!UUID_RE.test(pid)) return { id: pid, name: pid };
-  }
-  return { id: "__unlinked__", name: "\u672A\u5173\u8054\u5DE5\u4F5C\u533A" };
-}
-function inferWorkspaceRootsFromPaths(candidates) {
-  const home = homedir3().replace(/\/+$/, "");
-  const geminiDir = join5(home, ".gemini");
-  const repoScore = /* @__PURE__ */ new Map();
-  const configScore = /* @__PURE__ */ new Map();
-  const weakScore = /* @__PURE__ */ new Map();
-  const dirState = /* @__PURE__ */ new Map();
-  const probeDir = (dir) => {
-    const hit = dirState.get(dir);
-    if (hit !== void 0) return hit;
-    try {
-      if (!statSync4(dir).isDirectory()) {
-        dirState.set(dir, "none");
-        return "none";
-      }
-    } catch {
-      dirState.set(dir, "missing");
-      return "missing";
-    }
-    if (REPO_ROOT_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
-      dirState.set(dir, "repo");
-      return "repo";
-    }
-    if (CONFIG_ROOT_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
-      dirState.set(dir, "config");
-      return "config";
-    }
-    if (PROJECT_WEAK_MARKERS.some((m) => existsSync2(join5(dir, m)))) {
-      dirState.set(dir, "weak");
-      return "weak";
-    }
-    dirState.set(dir, "none");
-    return "none";
-  };
-  for (const rawDir of candidates) {
-    const startDir = rawDir.replace(/\/+$/, "");
-    if (isExcludedWorkspacePath(startDir, home, geminiDir)) continue;
-    let cur = startDir;
-    let foundRepo = false;
-    let firstConfig = "";
-    let firstWeak = "";
-    for (let depth = 0; depth < MAX_DIR_ASCEND_DEPTH; depth++) {
-      if (!cur || cur === "/" || cur === home || isExcludedWorkspacePath(cur, home, geminiDir)) break;
-      const st = probeDir(cur);
-      if (st === "repo") {
-        repoScore.set(cur, (repoScore.get(cur) || 0) + 1);
-        foundRepo = true;
-        break;
-      }
-      if (!firstConfig && st === "config") {
-        firstConfig = cur;
-      }
-      if (!firstWeak && st === "weak") {
-        firstWeak = cur;
-      }
-      const parent = dirname2(cur);
-      if (parent === cur) break;
-      cur = parent;
-    }
-    if (!foundRepo) {
-      if (firstConfig) {
-        configScore.set(firstConfig, (configScore.get(firstConfig) || 0) + 1);
-      } else if (firstWeak) {
-        weakScore.set(firstWeak, (weakScore.get(firstWeak) || 0) + 1);
-      }
-    }
-  }
-  const chosen = repoScore.size > 0 ? repoScore : configScore.size > 0 ? configScore : weakScore;
-  return [...chosen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([root]) => root);
-}
-function resolveFileOpDir(op, home, geminiDir) {
-  if (op.kind === "search") {
-    const norm = op.path.replace(/\/+$/, "");
-    if (!isExcludedWorkspacePath(norm, home, geminiDir)) {
-      try {
-        if (statSync4(op.path).isDirectory()) return op.path;
-      } catch {
-      }
-    }
-  }
-  return dirname2(op.path);
-}
-function collectWorkspaceDirs(fileOps, commands) {
-  const home = homedir3().replace(/\/+$/, "");
-  const geminiDir = join5(home, ".gemini");
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  const push = (dir) => {
-    if (!dir || !isAbsolute2(dir)) return;
-    const norm = dir.replace(/\/+$/, "") || "/";
-    if (isExcludedWorkspacePath(norm, home, geminiDir)) return;
-    if (seen.has(norm)) return;
-    seen.add(norm);
-    out.push(norm);
-  };
-  for (const activeOnly of [true, false]) {
-    for (let i = fileOps.length - 1; i >= 0 && out.length < 60; i--) {
-      const op = fileOps[i];
-      if (Boolean(op.inActiveWindow) !== activeOnly) continue;
-      if (op.path && isAbsolute2(op.path)) push(resolveFileOpDir(op, home, geminiDir));
-    }
-    for (let i = commands.length - 1; i >= 0 && out.length < 60; i--) {
-      const cmd = commands[i];
-      if (Boolean(cmd.inActiveWindow) !== activeOnly) continue;
-      if (cmd.cwd && isAbsolute2(cmd.cwd)) push(cmd.cwd);
-    }
-  }
-  return out;
-}
-function inferWorkspaceRoots(fileOps, commands) {
-  const home = homedir3().replace(/\/+$/, "");
-  const geminiDir = join5(home, ".gemini");
-  const candidates = [];
-  for (const op of fileOps) {
-    if (op.path && isAbsolute2(op.path)) candidates.push(resolveFileOpDir(op, home, geminiDir));
-  }
-  for (const cmd of commands) {
-    if (cmd.cwd && isAbsolute2(cmd.cwd)) candidates.push(cmd.cwd);
-  }
-  return inferWorkspaceRootsFromPaths(candidates);
-}
-function peekWorkspaceRootFromResolved(convId, resolved, parsedRoot) {
-  if (parsedRoot) {
-    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root: parsedRoot });
-    if (convWorkspaceCache.size > 300) {
-      const first = convWorkspaceCache.keys().next().value;
-      if (first !== void 0) convWorkspaceCache.delete(first);
-    }
-    return parsedRoot;
-  }
-  const cached = convWorkspaceCache.get(convId);
-  if (cached && cached.mtime === resolved.stat.mtime && cached.size === resolved.stat.size) {
-    return cached.root;
-  }
-  let fd;
-  try {
-    fd = openSync2(resolved.path, "r");
-    const maxBytes = Math.min(resolved.stat.size, 256 * 1024);
-    if (maxBytes <= 0) return "";
-    const buf = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync2(fd, buf, 0, maxBytes, 0);
-    const text = buf.subarray(0, bytesRead).toString("utf-8");
-    const matches = text.match(ABS_PATH_RE);
-    const home = homedir3().replace(/\/+$/, "");
-    const geminiDir = join5(home, ".gemini");
-    const candidates = [];
-    const seen = /* @__PURE__ */ new Set();
-    if (matches) {
-      for (let i = 0; i < matches.length && candidates.length < 60; i++) {
-        const cleaned = matches[i].replace(/[.,;:]+$/, "");
-        if (!cleaned || isExcludedWorkspacePath(cleaned, home, geminiDir) || seen.has(cleaned)) continue;
-        seen.add(cleaned);
-        candidates.push(cleaned);
-      }
-    }
-    const root = inferWorkspaceRootsFromPaths(candidates)[0] || "";
-    convWorkspaceCache.set(convId, { mtime: resolved.stat.mtime, size: resolved.stat.size, root });
-    if (convWorkspaceCache.size > 300) {
-      const first = convWorkspaceCache.keys().next().value;
-      if (first !== void 0) convWorkspaceCache.delete(first);
-    }
-    return root;
-  } catch {
-    return "";
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync2(fd);
-      } catch {
-      }
-    }
-  }
-}
-function resolveRealDir(dir) {
-  try {
-    const real = realpathSync2(dir);
-    return statSync4(real).isDirectory() ? real.replace(/\/+$/, "") : null;
-  } catch {
-    return null;
-  }
-}
-function isPathWithinRoot(realTarget, allowedRootReal) {
-  if (!allowedRootReal) return false;
-  return realTarget === allowedRootReal || realTarget.startsWith(`${allowedRootReal}/`);
-}
-function readCappedInlineText(realPath, fileSize, maxBytes) {
-  if (fileSize <= 0 || maxBytes <= 0) return "";
-  const readLen = Math.min(fileSize, maxBytes);
-  let fd;
-  try {
-    fd = openSync2(realPath, "r");
-    const buf = Buffer.allocUnsafe(readLen);
-    const bytesRead = readSync2(fd, buf, 0, readLen, 0);
-    let slice = buf.subarray(0, bytesRead);
-    if (fileSize > maxBytes) {
-      const lastNl = slice.lastIndexOf(10);
-      if (lastNl > 0) slice = slice.subarray(0, lastNl + 1);
-    }
-    return slice.toString("utf-8");
-  } finally {
-    if (fd !== void 0) {
-      try {
-        closeSync2(fd);
-      } catch {
-      }
-    }
-  }
-}
-function readUserPluginEnabledMap(home) {
-  const out = /* @__PURE__ */ new Map();
-  try {
-    const raw = JSON.parse(readFileSync2(join5(home, ".gemini", "config", "config.json"), "utf-8"));
-    if (!raw?.plugins || typeof raw.plugins !== "object" || Array.isArray(raw.plugins)) return out;
-    for (const [dirName, entry] of Object.entries(raw.plugins)) {
-      if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        const enabled = entry.enabled;
-        if (typeof enabled === "boolean") out.set(dirName, enabled);
-      }
-    }
-  } catch {
-  }
-  return out;
-}
-function isPluginEnabled(dirName, pDirReal, userPluginEnabled) {
-  const override = userPluginEnabled.get(dirName);
-  if (override !== void 0) return override;
-  try {
-    const pj = JSON.parse(readFileSync2(join5(pDirReal, "plugin.json"), "utf-8"));
-    return pj?.disabled !== true;
-  } catch {
-    return true;
-  }
-}
-function getLocalConfigRef(workspaceRoots = [], force = false, activeDirs = [], cacheResult = true) {
-  const cleanRoots = [...new Set(workspaceRoots.filter((r) => r && isAbsolute2(r)).map((r) => r.replace(/\/+$/, "") || "/"))].sort();
-  const cleanActiveDirs = [...new Set(activeDirs.filter((d) => d && isAbsolute2(d)).map((d) => d.replace(/\/+$/, "") || "/"))].sort();
-  const cacheKey = `${cleanRoots.join("|")}::${cleanActiveDirs.join("|")}`;
-  const now = Date.now();
-  const cached = localConfigCache.get(cacheKey);
-  if (!force && cached && now - cached.builtAt < LOCAL_CONFIG_TTL_MS) {
-    return cached.data;
-  }
-  const home = homedir3();
-  const geminiReal = resolveRealDir(join5(home, ".gemini"));
-  const ruleFiles = [];
-  const skillFiles = [];
-  const seenRealPaths = /* @__PURE__ */ new Set();
-  const readStatEst = (p, scope, allowedRootReal, label, capInlineBytes) => {
-    if (!allowedRootReal) return null;
-    try {
-      const real = realpathSync2(p);
-      if (!isPathWithinRoot(real, allowedRootReal) || !real.toLowerCase().endsWith(".md")) return null;
-      const st = statSync4(real);
-      if (!st.isFile()) return null;
-      if (seenRealPaths.has(real)) return null;
-      seenRealPaths.add(real);
-      let estTokens;
-      if (capInlineBytes && capInlineBytes > 0) {
-        const text = readCappedInlineText(real, st.size, capInlineBytes);
-        estTokens = text ? estimateTextTokens(text) : Math.ceil(Math.min(st.size, capInlineBytes) / 4);
-      } else {
-        const text = st.size <= MAX_DISPLAY_BYTES ? readFileSync2(real, "utf-8") : "";
-        estTokens = text ? estimateTextTokens(text) : Math.ceil(st.size / 4);
-      }
-      let uri = null;
-      try {
-        uri = pathToFileURL2(real).href;
-      } catch {
-        uri = null;
-      }
-      return { path: p, label: label || basename4(p), bytes: st.size, estTokens, mtimeMs: st.mtimeMs, scope, uri };
-    } catch {
-      return null;
-    }
-  };
-  for (const p of [join5(home, ".gemini", "GEMINI.md"), join5(home, ".gemini", "AGENTS.md")]) {
-    const info = readStatEst(p, "global", geminiReal, basename4(p), HOST_RULE_MAX_INLINE_BYTES);
-    if (info) ruleFiles.push(info);
-  }
-  const globalRulesDir = join5(home, ".gemini", "config", "rules");
-  try {
-    for (const name of readdirSync3(globalRulesDir)) {
-      if (!name.toLowerCase().endsWith(".md")) continue;
-      const info = readStatEst(join5(globalRulesDir, name), "global", geminiReal, name, HOST_RULE_MAX_INLINE_BYTES);
-      if (info) ruleFiles.push(info);
-    }
-  } catch {
-  }
-  const globalPluginsDir = join5(home, ".gemini", "config", "plugins");
-  const userPluginEnabled = readUserPluginEnabledMap(home);
-  try {
-    for (const dir of readdirSync3(globalPluginsDir)) {
-      const pDir = join5(globalPluginsDir, dir);
-      const pDirReal = resolveRealDir(pDir);
-      if (!pDirReal) continue;
-      if (!isPluginEnabled(dir, pDirReal, userPluginEnabled)) continue;
-      const rDir = join5(pDir, "rules");
-      try {
-        for (const name of readdirSync3(rDir)) {
-          if (!name.toLowerCase().endsWith(".md")) continue;
-          const info = readStatEst(join5(rDir, name), "plugin", pDirReal, `${dir}/rules/${name}`, HOST_RULE_MAX_INLINE_BYTES);
-          if (info) ruleFiles.push(info);
-        }
-      } catch {
-      }
-    }
-  } catch {
-  }
-  const scanWorkspaceRuleDir = (dirPath, wsReal, labelPrefix) => {
-    for (const fname of ["AGENTS.md", "GEMINI.md"]) {
-      const info = readStatEst(join5(dirPath, fname), "workspace", wsReal, `${labelPrefix}/${fname}`, HOST_RULE_MAX_INLINE_BYTES);
-      if (info) ruleFiles.push(info);
-    }
-    for (const sub of [join5(dirPath, ".agent", "rules"), join5(dirPath, ".gemini", "rules")]) {
-      try {
-        for (const name of readdirSync3(sub)) {
-          if (!name.toLowerCase().endsWith(".md")) continue;
-          const info = readStatEst(join5(sub, name), "workspace", wsReal, `${labelPrefix}/${name}`, HOST_RULE_MAX_INLINE_BYTES);
-          if (info) ruleFiles.push(info);
-        }
-      } catch {
-      }
-    }
-  };
-  for (const ws of cleanRoots) {
-    const wsReal = resolveRealDir(ws);
-    if (!wsReal) continue;
-    const wsName = basename4(ws) || ws;
-    scanWorkspaceRuleDir(ws, wsReal, wsName);
-    const scannedSubDirs = /* @__PURE__ */ new Set([wsReal]);
-    for (const activeDir of cleanActiveDirs) {
-      let curReal = resolveRealDir(activeDir);
-      let depth = 0;
-      while (curReal && depth < MAX_DIR_ASCEND_DEPTH && curReal !== wsReal && isPathWithinRoot(curReal, wsReal)) {
-        if (!scannedSubDirs.has(curReal)) {
-          scannedSubDirs.add(curReal);
-          const relDir = relative2(wsReal, curReal).replace(/\\/g, "/");
-          const labelPrefix = relDir ? `${wsName}/${relDir}` : wsName;
-          scanWorkspaceRuleDir(curReal, wsReal, labelPrefix);
-        }
-        const parent = dirname2(curReal);
-        if (parent === curReal) break;
-        curReal = parent;
-        depth++;
-      }
-    }
-  }
-  const globalSkillsDir = join5(home, ".gemini", "config", "skills");
-  try {
-    for (const name of readdirSync3(globalSkillsDir)) {
-      const info = readStatEst(join5(globalSkillsDir, name, "SKILL.md"), "global", geminiReal, name);
-      if (info) skillFiles.push(info);
-    }
-  } catch {
-  }
-  ruleFiles.sort((a, b) => b.estTokens - a.estTokens || a.label.localeCompare(b.label));
-  const rawRulesEstTokens = ruleFiles.reduce((acc, f) => acc + f.estTokens, 0);
-  const data = {
-    ruleCount: ruleFiles.length,
-    rulesEstTokens: Math.min(rawRulesEstTokens, HOST_RULES_AGGREGATE_BUDGET_TOKENS),
-    skillCount: skillFiles.length,
-    skillsEstTokens: skillFiles.reduce((acc, f) => acc + f.estTokens, 0),
-    rules: ruleFiles.slice(0, 40),
-    workspaceRoots: cleanRoots
-  };
-  if (cacheResult) {
-    localConfigCache.set(cacheKey, { builtAt: now, data });
-    if (localConfigCache.size > 16) {
-      const first = localConfigCache.keys().next().value;
-      if (first !== void 0) localConfigCache.delete(first);
-    }
-  }
-  return data;
-}
-function loadRuleDetail(rulePath, workspaceRoots = [], activeDirs = []) {
-  if (!rulePath || !isAbsolute2(rulePath)) return null;
-  let targetReal;
-  try {
-    targetReal = realpathSync2(rulePath);
-  } catch {
-    return null;
-  }
-  if (!targetReal.toLowerCase().endsWith(".md")) return null;
-  const ref = getLocalConfigRef(workspaceRoots, true, activeDirs, false);
-  const matched = ref.rules.find((r) => {
-    try {
-      return realpathSync2(r.path) === targetReal;
-    } catch {
-      return false;
-    }
-  });
-  if (!matched) return null;
-  const home = homedir3();
-  const allowedRoots = [];
-  if (matched.scope === "global") {
-    const geminiReal = resolveRealDir(join5(home, ".gemini"));
-    if (geminiReal) allowedRoots.push(geminiReal);
-  } else if (matched.scope === "plugin") {
-    const globalPluginsDir = join5(home, ".gemini", "config", "plugins");
-    const ownerDirName = matched.label.split("/")[0];
-    if (ownerDirName && ownerDirName !== "." && ownerDirName !== ".." && !ownerDirName.includes("/")) {
-      const ownerPath = join5(globalPluginsDir, ownerDirName);
-      if (isUnderDir(matched.path, ownerPath)) {
-        const pReal = resolveRealDir(ownerPath);
-        if (pReal && isPluginEnabled(ownerDirName, pReal, readUserPluginEnabledMap(home))) {
-          allowedRoots.push(pReal);
-        }
-      }
-    }
-  } else {
-    for (const ws of workspaceRoots) {
-      if (ws && isAbsolute2(ws)) {
-        const wsReal = resolveRealDir(ws);
-        if (wsReal) allowedRoots.push(wsReal);
-      }
-    }
-  }
-  if (!allowedRoots.some((root) => isPathWithinRoot(targetReal, root))) {
-    return null;
-  }
-  try {
-    const st = statSync4(targetReal);
-    if (!st.isFile()) return null;
-    const truncatedDisplay = st.size > MAX_DISPLAY_BYTES;
-    const fd = openSync2(targetReal, "r");
-    let content = "";
-    try {
-      const len = Math.min(st.size, MAX_DISPLAY_BYTES);
-      const buf = Buffer.allocUnsafe(len);
-      const bytesRead = readSync2(fd, buf, 0, len, 0);
-      content = buf.toString("utf-8", 0, bytesRead);
-    } finally {
-      closeSync2(fd);
-    }
-    return {
-      found: true,
-      path: matched.path,
-      label: matched.label,
-      scope: matched.scope,
-      uri: matched.uri,
-      bytes: st.size,
-      estTokens: matched.estTokens,
-      mtimeMs: st.mtimeMs,
-      content,
-      truncatedDisplay
-    };
-  } catch {
-    return null;
-  }
-}
-
-// src/server/transcript.ts
+// src/server/transcriptSteps.ts
 var SKILL_PATH_RE = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/;
 var TOOL_OUTPUT_TS_HEADER_RE = /^(?:\s*(?:Created|Completed)\s+At:\s*\d{4}-\d{2}-\d{2}[T\s][^\r\n]*(?:\r?\n|$))+/;
-var SUBAGENT_CONV_ID_RE = /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
-var CACHE_MAX_ENTRIES = 64;
-var IDLE_GAP_MS = 12e4;
 var ERROR_STEP_STATUSES = /* @__PURE__ */ new Set(["ERROR", "FAILED"]);
 var CANCELED_STEP_STATUSES = /* @__PURE__ */ new Set(["CANCELED", "CANCELLED", "ABORTED"]);
 function isErrorStatus(status) {
@@ -2520,46 +2256,10 @@ function stripToolOutputTimestampHeader(text) {
   const stripped = text.replace(TOOL_OUTPUT_TS_HEADER_RE, "").trimStart();
   return stripped || text;
 }
-var parseCache = /* @__PURE__ */ new Map();
-function peekConversationWorkspaceRoot(appData, convId) {
-  const resolved = resolveTranscriptPath(appData, convId);
-  if (!resolved) return "";
-  const key = `${resolved.path}:${resolved.stat.mtime}:${resolved.stat.size}:${resolved.stat.ino}`;
-  const hit = parseCache.get(resolved.path);
-  const parsedRoot = hit && hit.key === key ? hit.snapshot.summary.workspaceRoot : void 0;
-  return peekWorkspaceRootFromResolved(convId, resolved, parsedRoot);
+function stepDisplayTokens(st) {
+  return st.pendingInNextPrompt ? st.estTokens : st.tokens;
 }
-function mergeBusyIntervals(intervals) {
-  if (intervals.length === 0) return 0;
-  const sorted = intervals.filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a).sort((x, y) => x[0] - y[0]);
-  if (sorted.length === 0) return 0;
-  let total = 0;
-  let [curS, curE] = sorted[0];
-  for (let i = 1; i < sorted.length; i++) {
-    const [s, e] = sorted[i];
-    if (s <= curE) {
-      if (e > curE) curE = e;
-    } else {
-      total += curE - curS;
-      curS = s;
-      curE = e;
-    }
-  }
-  total += curE - curS;
-  return total;
-}
-function buildContextSnapshot(rawStepsInput, meta = {}) {
-  const {
-    conversationId = "",
-    sourceFile = "transcript_full.jsonl",
-    etag = "",
-    title = "",
-    running = false,
-    project,
-    includeLocalConfig = true,
-    forceLocalConfig = false,
-    matchedToolOut
-  } = meta;
+function normalizeTranscriptSteps(rawStepsInput, matchedToolOut) {
   const steps = [];
   let pendingCalls = [];
   let pendingIdx = 0;
@@ -2754,6 +2454,1083 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       toolTiming
     });
   }
+  return steps;
+}
+function buildSurfaceNodes(steps) {
+  const nodes = steps.map((s) => ({
+    seq: s.stepIndex,
+    lineIndex: s.lineIndex,
+    type: s.type,
+    cat: s.cat,
+    status: s.status,
+    time: s.time,
+    createdAt: s.createdAt,
+    turn: s.turn,
+    inActiveWindow: s.inActiveWindow,
+    ...s.gone !== void 0 ? { gone: s.gone } : {},
+    ...s.pendingInNextPrompt ? { pending: true } : {},
+    ...s.excludeFromPrompt ? { excludeFromPrompt: true } : {},
+    tokens: s.tokens,
+    estTokens: s.estTokens,
+    chars: s.chars,
+    label: s.label,
+    preview: s.preview,
+    ...s.toolName ? { tool: s.toolName } : {},
+    ...s.skillName ? { skill: s.skillName } : {},
+    ...s.mcpServer ? { mcpServer: s.mcpServer } : {},
+    ...s.form ? { form: s.form } : {},
+    ...s.calls.length > 0 ? { calls: s.calls.map((c) => c.name), callCount: s.calls.length } : {},
+    ...s.assistantKind ? { assistantKind: s.assistantKind } : {},
+    ...s.rawThinkingTokens > 0 ? { reasoningTokens: s.rawThinkingTokens } : {},
+    ...s.rawAnswerTokens > 0 ? { answerTokens: s.rawAnswerTokens } : {},
+    ...s.rawCallTokens > 0 ? { callTokens: s.rawCallTokens } : {},
+    ...s.hasThinking ? { hasThinking: true } : {},
+    ...s.hasError ? { hasError: true } : {},
+    ...s.mediaCount > 0 ? { mediaCount: s.mediaCount } : {},
+    ...s.model ? { model: s.model } : {},
+    ...s.promptTokens > 0 ? {
+      promptTokens: s.promptTokens,
+      inputTokens: s.inputTokens,
+      cacheReadTokens: s.cacheReadTokens,
+      outputTokens: s.outputTokens
+    } : {}
+  }));
+  return nodes;
+}
+function computeStepTimeBounds(steps) {
+  let minTime = Infinity;
+  let maxTime = 0;
+  for (const s of steps) {
+    if (s.time > 0) {
+      if (s.time < minTime) minTime = s.time;
+      if (s.time > maxTime) maxTime = s.time;
+    }
+    if (s.toolTiming) {
+      if (s.toolTiming.startMs > 0 && s.toolTiming.startMs < minTime) minTime = s.toolTiming.startMs;
+      if (s.toolTiming.endMs > maxTime) maxTime = s.toolTiming.endMs;
+    }
+  }
+  const firstTime = Number.isFinite(minTime) ? minTime : 0;
+  const lastTime = maxTime > 0 ? maxTime : firstTime;
+  return { firstTime, lastTime };
+}
+
+// src/server/transcriptTimeline.ts
+var IDLE_GAP_MS = 12e4;
+function mergeBusyIntervals(intervals) {
+  if (intervals.length === 0) return 0;
+  const sorted = intervals.filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a).sort((x, y) => x[0] - y[0]);
+  if (sorted.length === 0) return 0;
+  let total = 0;
+  let [curS, curE] = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    const [s, e] = sorted[i];
+    if (s <= curE) {
+      if (e > curE) curE = e;
+    } else {
+      total += curE - curS;
+      curS = s;
+      curE = e;
+    }
+  }
+  total += curE - curS;
+  return total;
+}
+function buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx) {
+  const requests = [];
+  const events = [];
+  const milestones = [];
+  const timingSpans = [];
+  const modelAgg = /* @__PURE__ */ new Map();
+  let prevPromptAny = 0;
+  let prevTurnModel = "";
+  const lastPromptByModel = /* @__PURE__ */ new Map();
+  let globalStepCounter = 0;
+  const turnStepCounters = /* @__PURE__ */ new Map();
+  let postCheckpointPending = false;
+  let sessionInputTokens = 0;
+  let sessionCacheReadTokens = 0;
+  let activeInputTokens = 0;
+  let activeCacheReadTokens = 0;
+  let totalOutputTokens = 0;
+  let timedOutputTokens = 0;
+  let modelSwitches = 0;
+  let activeModelSwitches = 0;
+  let switchColdPrefillTokensTotal = 0;
+  let activeSwitchColdPrefillTokensTotal = 0;
+  let generatedReasoning = 0;
+  let generatedAnswerTokens = 0;
+  let generatedCallTokens = 0;
+  let totalLlmMs = 0;
+  let totalToolBusyMs = 0;
+  let totalOverheadMs = 0;
+  let totalIdleCarvedMs = 0;
+  const stepToTurnStep = /* @__PURE__ */ new Map();
+  let lastPlannerIdx = -1;
+  let prevActiveEnd = 0;
+  for (let i = 0; i < steps.length; i++) {
+    const s = steps[i];
+    if (s.type === "CHECKPOINT" && !s.hasError && !isCanceledStatus(s.status)) {
+      const cp = checkpoints.find((c) => c.stepIndex === s.stepIndex);
+      const observedSaved = cp && cp.savedTokens > 0 ? cp.savedTokens : 0;
+      const estSaved = observedSaved === 0 && cp?.estimatedSavedTokens && cp.estimatedSavedTokens > 0 ? cp.estimatedSavedTokens : 0;
+      const displaySaved = observedSaved || estSaved;
+      events.push({
+        id: `ev-cp-${s.stepIndex}`,
+        seq: s.stepIndex,
+        time: s.time,
+        createdAt: s.createdAt,
+        turn: s.turn,
+        step: turnStepCounters.get(s.turn) || 0,
+        kind: "compaction",
+        label: observedSaved > 0 ? `Context compacted (saved ${observedSaved.toLocaleString()} tok)` : estSaved > 0 ? `Context compacted (est. saved ~${estSaved.toLocaleString()} tok)` : "Context compacted",
+        detail: cp?.preview,
+        tokensDelta: displaySaved > 0 ? -displaySaved : void 0,
+        beforeTokens: cp?.beforeTokens,
+        afterTokens: cp?.afterTokens,
+        inActiveWindow: s.inActiveWindow
+      });
+      milestones.push({
+        id: `ms-cp-${s.stepIndex}`,
+        seq: s.stepIndex,
+        turn: s.turn,
+        kind: "compaction",
+        anchor: "boundary",
+        label: "Compaction",
+        detail: observedSaved > 0 ? `Saved ${observedSaved.toLocaleString()} tok` : estSaved > 0 ? `Est. saved ~${estSaved.toLocaleString()} tok` : "Compaction checkpoint",
+        value: displaySaved || void 0
+      });
+      const cpPrompt = s.inputTokens + s.cacheReadTokens;
+      const cpBilled = cpPrompt + s.outputTokens;
+      if (cpBilled > 0) {
+        sessionInputTokens += s.inputTokens;
+        sessionCacheReadTokens += s.cacheReadTokens;
+        totalOutputTokens += s.outputTokens;
+        generatedAnswerTokens += s.outputTokens;
+        const cpModelKey = cp?.model || prevTurnModel || "unknown";
+        let cpAgg = modelAgg.get(cpModelKey);
+        if (!cpAgg) {
+          cpAgg = {
+            model: cpModelKey,
+            shortName: shortModelName(cpModelKey),
+            turns: 0,
+            activeTurns: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            totalPromptTokens: 0,
+            cacheHitRate: 0,
+            activeInputTokens: 0,
+            activeCacheReadTokens: 0,
+            activeCacheHitRate: 0,
+            latestPromptTokens: 0,
+            latestCacheHitRate: 0,
+            outputTokens: 0,
+            switchInCount: 0,
+            switchColdPrefillTokens: 0
+          };
+          modelAgg.set(cpModelKey, cpAgg);
+        }
+        cpAgg.inputTokens += s.inputTokens;
+        cpAgg.cacheReadTokens += s.cacheReadTokens;
+        cpAgg.totalPromptTokens += cpPrompt;
+        cpAgg.outputTokens += s.outputTokens;
+      }
+      prevPromptAny = 0;
+      prevTurnModel = "";
+      lastPromptByModel.clear();
+      postCheckpointPending = true;
+      continue;
+    }
+    if (s.cat === "inject") {
+      events.push({
+        id: `ev-inj-${s.stepIndex}`,
+        seq: s.stepIndex,
+        time: s.time,
+        createdAt: s.createdAt,
+        turn: s.turn,
+        step: turnStepCounters.get(s.turn) || 0,
+        kind: s.hasError || s.form === "error" ? "error" : "inject",
+        label: s.label,
+        detail: s.preview,
+        tokensDelta: stepDisplayTokens(s),
+        inActiveWindow: s.inActiveWindow
+      });
+    }
+    if (s.type !== "PLANNER_RESPONSE" || s.promptTokens <= 0) continue;
+    globalStepCounter++;
+    const stepInTurn = (turnStepCounters.get(s.turn) || 0) + 1;
+    turnStepCounters.set(s.turn, stepInTurn);
+    stepToTurnStep.set(s.stepIndex, { turn: s.turn, step: stepInTurn });
+    totalOutputTokens += s.outputTokens;
+    const rawOutSum = s.rawThinkingTokens + s.rawAnswerTokens + s.rawCallTokens;
+    if (s.outputTokens > 0 && rawOutSum > 0) {
+      const [tG, aG, cG] = distributeInteger(s.outputTokens, [
+        s.rawThinkingTokens,
+        s.rawAnswerTokens,
+        s.rawCallTokens
+      ]);
+      generatedReasoning += tG;
+      generatedAnswerTokens += aG;
+      generatedCallTokens += cG;
+    } else if (s.outputTokens > 0) {
+      generatedAnswerTokens += s.outputTokens;
+    }
+    const isPostCheckpoint = postCheckpointPending;
+    postCheckpointPending = false;
+    const mKey = s.model || "unknown";
+    const shortM = shortModelName(s.model);
+    const deltaTokens = prevPromptAny > 0 ? s.promptTokens - prevPromptAny : s.promptTokens;
+    const modelSwitched = Boolean(prevTurnModel && mKey !== prevTurnModel);
+    const prevModel = modelSwitched ? prevTurnModel : "";
+    const prevShortModel = modelSwitched ? shortModelName(prevTurnModel) : "";
+    const prevOwnPrompt = lastPromptByModel.get(mKey) || 0;
+    const sameModelDeltaTokens = prevOwnPrompt > 0 ? s.promptTokens - prevOwnPrompt : null;
+    const expectedCacheBase = prevOwnPrompt > 0 ? prevOwnPrompt : modelSwitched ? prevPromptAny : 0;
+    const coldPrefillTokens = expectedCacheBase > 0 ? Math.min(s.inputTokens, Math.max(0, expectedCacheBase - s.cacheReadTokens)) : 0;
+    const switchColdPrefillTokens = modelSwitched ? coldPrefillTokens : 0;
+    const turnCacheHitRate = s.promptTokens > 0 ? s.cacheReadTokens / s.promptTokens : 0;
+    prevTurnModel = mKey;
+    prevPromptAny = s.promptTokens;
+    lastPromptByModel.set(mKey, s.promptTokens);
+    sessionInputTokens += s.inputTokens;
+    sessionCacheReadTokens += s.cacheReadTokens;
+    if (s.inActiveWindow) {
+      activeInputTokens += s.inputTokens;
+      activeCacheReadTokens += s.cacheReadTokens;
+    }
+    if (modelSwitched) {
+      modelSwitches++;
+      switchColdPrefillTokensTotal += switchColdPrefillTokens;
+      if (s.inActiveWindow) {
+        activeModelSwitches++;
+        activeSwitchColdPrefillTokensTotal += switchColdPrefillTokens;
+      }
+      events.push({
+        id: `ev-model-${s.stepIndex}`,
+        seq: s.stepIndex,
+        time: s.time,
+        createdAt: s.createdAt,
+        turn: s.turn,
+        step: stepInTurn,
+        kind: "model",
+        label: `Model switched: ${prevShortModel} -> ${shortM}`,
+        detail: switchColdPrefillTokens > 0 ? `Cold prefill ~${switchColdPrefillTokens.toLocaleString()} tok` : void 0,
+        tokensDelta: deltaTokens,
+        coldPrefill: switchColdPrefillTokens,
+        inActiveWindow: s.inActiveWindow
+      });
+      milestones.push({
+        id: `ms-model-${s.stepIndex}`,
+        seq: s.stepIndex,
+        turn: s.turn,
+        kind: "model",
+        anchor: "boundary",
+        label: `${prevShortModel} -> ${shortM}`,
+        detail: switchColdPrefillTokens > 0 ? `Cold prefill ~${switchColdPrefillTokens.toLocaleString()} tok` : "Model switch"
+      });
+    } else if (!isPostCheckpoint && globalStepCounter > 1 && deltaTokens >= CONTEXT_SPIKE_THRESHOLD) {
+      events.push({
+        id: `ev-spike-${s.stepIndex}`,
+        seq: s.stepIndex,
+        time: s.time,
+        createdAt: s.createdAt,
+        turn: s.turn,
+        step: stepInTurn,
+        kind: "spike",
+        label: `Context spike +${deltaTokens.toLocaleString()} tok`,
+        detail: s.preview,
+        tokensDelta: deltaTokens,
+        inActiveWindow: s.inActiveWindow
+      });
+    }
+    let agg = modelAgg.get(mKey);
+    if (!agg) {
+      agg = {
+        model: s.model || "unknown",
+        shortName: shortM,
+        turns: 0,
+        activeTurns: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        totalPromptTokens: 0,
+        cacheHitRate: 0,
+        activeInputTokens: 0,
+        activeCacheReadTokens: 0,
+        activeCacheHitRate: 0,
+        latestPromptTokens: 0,
+        latestCacheHitRate: 0,
+        outputTokens: 0,
+        switchInCount: 0,
+        switchColdPrefillTokens: 0
+      };
+      modelAgg.set(mKey, agg);
+    }
+    agg.turns += 1;
+    agg.inputTokens += s.inputTokens;
+    agg.cacheReadTokens += s.cacheReadTokens;
+    agg.totalPromptTokens += s.promptTokens;
+    agg.outputTokens += s.outputTokens;
+    agg.latestPromptTokens = s.promptTokens;
+    agg.latestCacheHitRate = turnCacheHitRate;
+    if (s.inActiveWindow) {
+      agg.activeTurns += 1;
+      agg.activeInputTokens += s.inputTokens;
+      agg.activeCacheReadTokens += s.cacheReadTokens;
+    }
+    if (modelSwitched) {
+      agg.switchInCount += 1;
+      agg.switchColdPrefillTokens += switchColdPrefillTokens;
+    }
+    let stepStartMs = s.time;
+    if (i > 0) {
+      let latestPrevT = 0;
+      let earliestPrevT = 0;
+      for (let j = Math.max(0, lastPlannerIdx); j < i; j++) {
+        const prevT2 = steps[j].toolTiming?.endMs || steps[j].time;
+        if (prevT2 > 0) {
+          if (earliestPrevT === 0 || prevT2 < earliestPrevT) earliestPrevT = prevT2;
+          if ((s.time <= 0 || prevT2 <= s.time) && prevT2 > latestPrevT) {
+            latestPrevT = prevT2;
+          }
+        }
+      }
+      const prevT = latestPrevT || earliestPrevT;
+      if (prevT > 0) {
+        if (prevActiveEnd > 0 && prevT > prevActiveEnd && prevT - prevActiveEnd >= IDLE_GAP_MS) {
+          totalIdleCarvedMs += prevT - prevActiveEnd;
+        }
+        if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
+          totalIdleCarvedMs += s.time - prevT;
+          stepStartMs = s.time;
+        } else if (s.time <= 0 || prevT <= s.time) {
+          stepStartMs = prevT;
+        }
+      } else if (prevActiveEnd > 0 && s.time > prevActiveEnd && s.time - prevActiveEnd >= IDLE_GAP_MS) {
+        totalIdleCarvedMs += s.time - prevActiveEnd;
+      }
+    }
+    const toolIntervals = [];
+    let batchHasError = s.hasError;
+    let earliestToolStart = Infinity;
+    let latestToolEnd = 0;
+    for (let j = i + 1; j < steps.length; j++) {
+      const next = steps[j];
+      if (next.type === "PLANNER_RESPONSE" || next.type === "USER_INPUT" || next.cat === "checkpoint") break;
+      stepToTurnStep.set(next.stepIndex, { turn: s.turn, step: stepInTurn });
+      if (next.type === "GENERIC") {
+        if (next.hasError) batchHasError = true;
+        if (next.toolTiming) {
+          toolIntervals.push([next.toolTiming.startMs, next.toolTiming.endMs]);
+          if (next.toolTiming.startMs < earliestToolStart) earliestToolStart = next.toolTiming.startMs;
+          if (next.toolTiming.endMs > latestToolEnd) latestToolEnd = next.toolTiming.endMs;
+        } else if (next.time > 0 && s.time > 0 && next.time >= s.time && next.time - s.time < IDLE_GAP_MS) {
+          toolIntervals.push([s.time, next.time]);
+          if (s.time < earliestToolStart) earliestToolStart = s.time;
+          if (next.time > latestToolEnd) latestToolEnd = next.time;
+        }
+      }
+    }
+    let llmMs = 0;
+    if (s.time > 0) {
+      const llmEnd = Number.isFinite(earliestToolStart) && earliestToolStart >= s.time ? earliestToolStart : s.time;
+      const rawLlm = llmEnd - stepStartMs;
+      if (rawLlm > 0 && rawLlm < IDLE_GAP_MS) {
+        llmMs = rawLlm;
+      }
+    }
+    const toolBusyMs = mergeBusyIntervals(toolIntervals);
+    const activeEnd = Math.max(s.time, latestToolEnd, stepStartMs + llmMs);
+    const spanWall = s.time > 0 ? Math.max(0, activeEnd - stepStartMs) : llmMs + toolBusyMs;
+    const overheadMs = spanWall < IDLE_GAP_MS ? Math.max(0, spanWall - llmMs - toolBusyMs) : 0;
+    const activeMs = llmMs + toolBusyMs + overheadMs;
+    const tps = llmMs > 0 && s.outputTokens > 0 ? Math.round(s.outputTokens / (llmMs / 1e3) * 10) / 10 : 0;
+    totalLlmMs += llmMs;
+    if (llmMs > 0) timedOutputTokens += s.outputTokens;
+    totalToolBusyMs += toolBusyMs;
+    totalOverheadMs += overheadMs;
+    if (activeEnd > prevActiveEnd) prevActiveEnd = activeEnd;
+    if (llmMs > 0) {
+      timingSpans.push({
+        kind: "llm",
+        startMs: stepStartMs,
+        durMs: llmMs,
+        seq: s.stepIndex,
+        label: `T${s.turn} S${stepInTurn} \xB7 ${shortM}`
+      });
+    }
+    if (toolBusyMs > 0) {
+      timingSpans.push({
+        kind: "tools",
+        startMs: Number.isFinite(earliestToolStart) ? earliestToolStart : stepStartMs + llmMs,
+        durMs: toolBusyMs,
+        seq: s.stepIndex,
+        label: `T${s.turn} S${stepInTurn} \xB7 Tools`
+      });
+    }
+    if (overheadMs >= 50) {
+      timingSpans.push({
+        kind: "other",
+        startMs: activeEnd - overheadMs,
+        durMs: overheadMs,
+        seq: s.stepIndex,
+        label: `T${s.turn} S${stepInTurn} \xB7 Overhead`
+      });
+    }
+    let opener;
+    for (let j = i - 1; j >= 0; j--) {
+      if (steps[j].type === "USER_INPUT" && steps[j].turn === s.turn) {
+        if (steps[j].gone === void 0 || steps[j].gone > s.stepIndex) {
+          opener = {
+            seq: steps[j].stepIndex,
+            text: steps[j].preview || steps[j].label,
+            tokens: stepDisplayTokens(steps[j])
+          };
+        }
+        break;
+      }
+      if (steps[j].turn < s.turn) break;
+    }
+    const inputs = [];
+    for (let j = lastPlannerIdx + 1; j < i; j++) {
+      const st = steps[j];
+      if (st.type === "USER_INPUT" && opener && st.stepIndex === opener.seq) continue;
+      if (st.cat === "checkpoint" || st.excludeFromPrompt) continue;
+      if (st.gone !== void 0 && st.gone <= s.stepIndex) continue;
+      inputs.push({
+        seq: st.stepIndex,
+        cat: st.cat,
+        label: st.label,
+        tool: st.toolName || void 0,
+        err: st.hasError || void 0,
+        tokens: stepDisplayTokens(st)
+      });
+    }
+    const response = {
+      seq: s.stepIndex,
+      text: s.preview || s.label,
+      calls: s.calls.map((c) => c.name),
+      tokens: s.outputTokens || stepDisplayTokens(s),
+      err: batchHasError || void 0
+    };
+    const bd = reqBreakdownByIdx.get(s.idx) || emptyBreakdown();
+    requests.push({
+      seq: s.stepIndex,
+      turn: s.turn,
+      step: stepInTurn,
+      globalStep: globalStepCounter,
+      time: s.time,
+      createdAt: s.createdAt,
+      model: s.model,
+      shortModel: shortM,
+      system: bd.system,
+      checkpoint: bd.checkpoint,
+      user: bd.user,
+      inject: bd.inject,
+      skill: bd.skill,
+      assistant: bd.assistant,
+      tool: bd.tool,
+      total: s.promptTokens,
+      inputTokens: s.inputTokens,
+      cacheReadTokens: s.cacheReadTokens,
+      outputTokens: s.outputTokens,
+      cacheHitRate: turnCacheHitRate,
+      deltaTokens,
+      modelSwitched,
+      prevModel,
+      prevShortModel,
+      sameModelDeltaTokens,
+      coldPrefillTokens,
+      switchColdPrefillTokens,
+      isPostCheckpoint,
+      inActiveWindow: s.inActiveWindow,
+      activeMs,
+      llmMs,
+      toolBusyMs,
+      overheadMs,
+      tps,
+      hasError: batchHasError,
+      brief: { opener, inputs, response }
+    });
+    lastPlannerIdx = i;
+  }
+  const models = [...modelAgg.values()].map((m) => {
+    const activeTotal = m.activeInputTokens + m.activeCacheReadTokens;
+    return {
+      ...m,
+      cacheHitRate: m.totalPromptTokens > 0 ? m.cacheReadTokens / m.totalPromptTokens : 0,
+      activeCacheHitRate: activeTotal > 0 ? m.activeCacheReadTokens / activeTotal : 0
+    };
+  });
+  return {
+    requests,
+    events,
+    milestones,
+    timingSpans,
+    models,
+    stepToTurnStep,
+    sessionInputTokens,
+    sessionCacheReadTokens,
+    activeInputTokens,
+    activeCacheReadTokens,
+    totalOutputTokens,
+    timedOutputTokens,
+    modelSwitches,
+    activeModelSwitches,
+    switchColdPrefillTokensTotal,
+    activeSwitchColdPrefillTokensTotal,
+    generatedReasoning,
+    generatedAnswerTokens,
+    generatedCallTokens,
+    totalLlmMs,
+    totalToolBusyMs,
+    totalOverheadMs,
+    totalIdleCarvedMs
+  };
+}
+
+// src/server/fileOpsParser.ts
+import { realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { basename as basename4, isAbsolute as isAbsolute2, join as join5, normalize, relative as relative2 } from "node:path";
+import { pathToFileURL as pathToFileURL2 } from "node:url";
+var IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+var IS_DARWIN2 = process.platform === "darwin";
+var HOME_IS_UNDER_HOME = homedir3().startsWith("/home/");
+function linesOf(text) {
+  if (typeof text !== "string" || !text) return 0;
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\n") n++;
+  }
+  return text.endsWith("\n") ? n : n + 1;
+}
+function canonicalExistingFileUri(target, uriCache) {
+  if (!target || typeof target !== "string" || target.length > 4096 || !isAbsolute2(target)) return null;
+  if (/[\0\\]/.test(target)) return null;
+  if (target.split("/").some((seg) => seg === "." || seg === "..")) return null;
+  if (IS_DARWIN2 && !HOME_IS_UNDER_HOME && (target === "/home" || target.startsWith("/home/") || target === "/net" || target.startsWith("/net/"))) {
+    return null;
+  }
+  if (uriCache && uriCache.has(target)) return uriCache.get(target);
+  let result = null;
+  try {
+    const real = realpathSync2(target);
+    result = statSync4(real).isFile() ? pathToFileURL2(real).href : null;
+  } catch {
+    result = null;
+  }
+  uriCache?.set(target, result);
+  return result;
+}
+function resolveMaybeRelative(p, cwd) {
+  if (!p) return "";
+  if (isAbsolute2(p)) return p;
+  return cwd && isAbsolute2(cwd) ? join5(cwd, p) : p;
+}
+function resolveLazyMcpFastTool(toolName, args) {
+  if (toolName === "call_mcp_tool" && typeof args.ToolName === "string") {
+    const tn = args.ToolName;
+    const mapped = tn === "fast_apply_edits" || tn === "apply_edits" ? "mcp_agy-fast_fast_apply_edits" : tn === "fast_quick_outline" || tn === "quick_outline" ? "mcp_agy-fast_fast_quick_outline" : tn === "fast_read_slices" || tn === "read_slices" ? "mcp_agy-fast_fast_read_slices" : tn === "fast_batch_search" || tn === "batch_search" ? "mcp_agy-fast_fast_batch_search" : "";
+    if (mapped) {
+      let inner = args.Arguments;
+      if (typeof inner === "string") {
+        try {
+          inner = JSON.parse(inner);
+        } catch {
+          inner = void 0;
+        }
+      }
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        return { effToolName: mapped, effArgs: inner };
+      }
+    }
+  }
+  return { effToolName: toolName, effArgs: args };
+}
+function parsePartialApplyStatus(output, candidates) {
+  if (!output || !output.slice(0, 320).includes("Partial edit applied")) return null;
+  const sorted = [...candidates].sort((a, b) => b.token.length - a.token.length);
+  const applied = /* @__PURE__ */ new Set();
+  const failed = /* @__PURE__ */ new Set();
+  let section = "";
+  for (const rawLine of output.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^Failed(?:\s*\(|:)/i.test(line)) {
+      section = "failed";
+      continue;
+    }
+    if (/^Applied(?:\s*\(|:)/i.test(line)) {
+      section = "applied";
+      continue;
+    }
+    if (/^(?:Verify|Checks|```)/i.test(line)) {
+      section = "";
+      continue;
+    }
+    if (!section || !line.startsWith("- ")) continue;
+    const body = line.slice(2);
+    for (const cand of sorted) {
+      if (body.startsWith(`${cand.token}:`) || section === "failed" && body.startsWith(`${cand.token} hunk #`)) {
+        if (section === "failed") failed.add(cand.fullPath);
+        else applied.add(cand.fullPath);
+        break;
+      }
+    }
+  }
+  return applied.size > 0 || failed.size > 0 ? { applied, failed } : null;
+}
+function extractFileOps(input) {
+  const { seq, turn, step, time, output, err, tokens, inActiveWindow, uriCache } = input;
+  const { effToolName: toolName, effArgs: args } = resolveLazyMcpFastTool(input.toolName, input.args);
+  const out = [];
+  const pushOp = (path, kind, opts = {}) => {
+    const clean = path.trim();
+    if (!clean) return;
+    const effKind = kind === "read" && IMAGE_EXT_RE.test(clean) ? "image" : kind;
+    out.push({
+      seq,
+      turn,
+      step,
+      time,
+      kind: effKind,
+      tool: toolName,
+      path: clean,
+      name: basename4(clean) || clean,
+      uri: effKind === "search" ? null : canonicalExistingFileUri(clean, uriCache),
+      added: opts.added || 0,
+      removed: opts.removed || 0,
+      readRange: opts.readRange,
+      detail: opts.detail,
+      err: opts.err ?? err,
+      tokens: opts.tok ?? tokens,
+      inActiveWindow
+    });
+  };
+  if (toolName === "read_file" || toolName === "view_file") {
+    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
+    const start = Number(args.StartLine);
+    const end = Number(args.EndLine);
+    const readRange = Number.isFinite(start) && start > 0 ? Number.isFinite(end) && end >= start ? `L${start}-L${end}` : `L${start}+` : void 0;
+    pushOp(fPath, "read", { readRange });
+    return out;
+  }
+  if (toolName === "edit_file") {
+    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
+    let added = linesOf(args.Replacement);
+    let removed = linesOf(args.Target);
+    if (Array.isArray(args.Edits)) {
+      for (const e of args.Edits) {
+        if (!e || typeof e !== "object") continue;
+        added += linesOf(e.Replacement);
+        removed += linesOf(e.Target);
+      }
+    }
+    pushOp(fPath, "write", { added, removed });
+    return out;
+  }
+  if (toolName === "write_file") {
+    const fPath = String(args.Path || args.AbsolutePath || args.TargetFile || args.path || "");
+    const added = linesOf(args.Content);
+    pushOp(fPath, "write", { added, removed: 0 });
+    return out;
+  }
+  if (toolName === "mcp_agy-fast_fast_apply_edits" && Array.isArray(args.edits)) {
+    if (args.dryRun === true) return out;
+    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
+    const edits = args.edits;
+    const candidates = [];
+    const seenTokens = /* @__PURE__ */ new Set();
+    const addCandidate = (token, fullPath) => {
+      const clean = token.trim();
+      if (!clean) return;
+      const key = `${clean}\0${fullPath}`;
+      if (seenTokens.has(key)) return;
+      seenTokens.add(key);
+      candidates.push({ token: clean, fullPath });
+    };
+    const normCwd = cwd && isAbsolute2(cwd) ? normalize(cwd) : void 0;
+    for (const e of edits) {
+      if (typeof e?.path !== "string" || !e.path.trim()) continue;
+      const rawPath = e.path.trim();
+      const fullPath = normalize(resolveMaybeRelative(rawPath, normCwd));
+      addCandidate(rawPath, fullPath);
+      const cleanRel = normalize(rawPath).replace(/^\.\//, "");
+      if (cleanRel) addCandidate(cleanRel, fullPath);
+      addCandidate(fullPath, fullPath);
+      if (normCwd && isAbsolute2(fullPath)) {
+        const rel = relative2(normCwd, fullPath).replace(/\\/g, "/");
+        addCandidate(rel || basename4(fullPath), fullPath);
+      }
+    }
+    const partialStatus = parsePartialApplyStatus(output, candidates);
+    const perTok = edits.length > 0 ? Math.round(tokens / edits.length) : tokens;
+    for (const e of edits) {
+      if (typeof e?.path !== "string" || !e.path.trim()) continue;
+      const fullPath = normalize(resolveMaybeRelative(e.path.trim(), normCwd));
+      let added = 0;
+      let removed = 0;
+      if (typeof e.create === "string") {
+        added += linesOf(e.create);
+      } else if (Array.isArray(e.hunks)) {
+        for (const h of e.hunks) {
+          added += linesOf(h?.replacement);
+          removed += linesOf(h?.target);
+        }
+      }
+      const fileErr = partialStatus ? partialStatus.failed.has(fullPath) ? true : partialStatus.applied.has(fullPath) ? false : err : err;
+      pushOp(fullPath, "write", { added, removed, tok: perTok, err: fileErr });
+    }
+    return out;
+  }
+  if (toolName === "mcp_agy-fast_fast_quick_outline" && Array.isArray(args.paths)) {
+    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
+    const paths = args.paths;
+    const perTok = paths.length > 0 ? Math.round(tokens / paths.length) : tokens;
+    for (const p of paths) {
+      if (typeof p === "string") pushOp(resolveMaybeRelative(p, cwd), "read", { detail: "outline", tok: perTok });
+    }
+    return out;
+  }
+  if (toolName === "mcp_agy-fast_fast_read_slices") {
+    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
+    const items = [];
+    if (Array.isArray(args.outlines)) {
+      for (const p of args.outlines) {
+        if (typeof p === "string") items.push({ path: resolveMaybeRelative(p, cwd), detail: "outline" });
+      }
+    }
+    if (Array.isArray(args.slices)) {
+      for (const s of args.slices) {
+        if (typeof s?.path === "string") {
+          const rangeStr = Array.isArray(s.ranges) ? s.ranges.map((r) => Array.isArray(r) && r.length >= 2 ? `L${r[0]}-L${r[1]}` : "").filter(Boolean).join(",") : void 0;
+          items.push({ path: resolveMaybeRelative(s.path, cwd), readRange: rangeStr });
+        }
+      }
+    }
+    if (Array.isArray(args.lineRanges)) {
+      for (const spec of args.lineRanges) {
+        if (typeof spec !== "string") continue;
+        const m = /^(.+):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/.exec(spec.trim());
+        if (m) {
+          const rangeStr = m[2].split(",").map((seg) => {
+            const [a, b] = seg.split("-");
+            return b ? `L${a}-L${b}` : `L${a}`;
+          }).join(",");
+          items.push({ path: resolveMaybeRelative(m[1], cwd), readRange: rangeStr });
+        } else if (spec.trim()) {
+          items.push({ path: resolveMaybeRelative(spec.trim(), cwd) });
+        }
+      }
+    }
+    const perTok = items.length > 0 ? Math.round(tokens / items.length) : tokens;
+    for (const it of items) {
+      pushOp(it.path, "read", { readRange: it.readRange, detail: it.detail, tok: perTok });
+    }
+    return out;
+  }
+  if (toolName === "mcp_agy-fast_fast_batch_search" && Array.isArray(args.queries)) {
+    const cwd = typeof args.cwd === "string" ? args.cwd : void 0;
+    const queries = args.queries;
+    const perTok = queries.length > 0 ? Math.round(tokens / queries.length) : tokens;
+    for (const q of queries) {
+      if (typeof q?.pattern !== "string" || !q.pattern.trim() || q.type === "git") continue;
+      const target = typeof q.path === "string" && q.path.trim() ? resolveMaybeRelative(q.path, cwd) : cwd || q.pattern;
+      pushOp(target, "search", { detail: `${q.type || "search"}: ${q.pattern}`, tok: perTok });
+    }
+    return out;
+  }
+  if (toolName === "grep_search" || toolName === "find_by_name" || toolName === "code_search" || toolName === "list_dir") {
+    const target = String(args.SearchPath || args.DirectoryPath || args.Path || args.Query || args.Pattern || "");
+    const detail = String(args.Query || args.Pattern || "");
+    pushOp(target, "search", { detail: detail && detail !== target ? detail : void 0 });
+    return out;
+  }
+  return out;
+}
+
+// src/server/transcriptExtractors.ts
+var SUBAGENT_CONV_ID_RE = /(?:"conversationId"|conversationId)\s*[:=]\s*"?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"?/i;
+function extractStepArtifacts(params) {
+  const { steps, requests, stepToTurnStep, events, milestones } = params;
+  const fileOps = [];
+  const commands = [];
+  const toolGroups = /* @__PURE__ */ new Map();
+  const cmdGroups = /* @__PURE__ */ new Map();
+  const skillGroups = /* @__PURE__ */ new Map();
+  const mcpGroups = /* @__PURE__ */ new Map();
+  const subagents = [];
+  let humanInputs = 0;
+  let answers = 0;
+  let errorCount = 0;
+  const fileUriCache = /* @__PURE__ */ new Map();
+  for (const s of steps) {
+    if (s.type === "USER_INPUT") humanInputs++;
+    if (s.type === "PLANNER_RESPONSE" && s.assistantKind === "answer") {
+      answers++;
+    }
+    if (s.hasError) errorCount++;
+    if (s.type !== "GENERIC") continue;
+    const tc = s.matchedTool;
+    const tName = tc?.name || "tool";
+    const ts = stepToTurnStep.get(s.stepIndex) || { turn: s.turn, step: 0 };
+    const tg = toolGroups.get(tName) || {
+      name: tName,
+      count: 0,
+      tokens: 0,
+      errors: 0,
+      lastTime: s.time,
+      mcpServer: s.mcpServer || void 0
+    };
+    const stepTok = stepDisplayTokens(s);
+    tg.count += 1;
+    tg.tokens += stepTok;
+    if (s.hasError) tg.errors = (tg.errors || 0) + 1;
+    tg.lastTime = Math.max(tg.lastTime || 0, s.time);
+    toolGroups.set(tName, tg);
+    if (s.skillName) {
+      const sg = skillGroups.get(s.skillName) || {
+        name: s.skillName,
+        count: 0,
+        tokens: 0,
+        path: String(tc?.args?.Path || tc?.args?.AbsolutePath || tc?.args?.TargetFile || tc?.args?.path || ""),
+        lastTime: s.time
+      };
+      sg.count += 1;
+      sg.tokens += stepTok;
+      sg.lastTime = Math.max(sg.lastTime || 0, s.time);
+      skillGroups.set(s.skillName, sg);
+      events.push({
+        id: `ev-skill-${s.stepIndex}`,
+        seq: s.stepIndex,
+        time: s.time,
+        createdAt: s.createdAt,
+        turn: ts.turn,
+        step: ts.step,
+        kind: "skill",
+        label: `Skill loaded: ${s.skillName}`,
+        detail: sg.path,
+        tokensDelta: stepTok,
+        inActiveWindow: s.inActiveWindow
+      });
+      milestones.push({
+        id: `ms-skill-${s.stepIndex}`,
+        seq: s.stepIndex,
+        turn: ts.turn,
+        kind: "skill",
+        anchor: "boundary",
+        label: `Skill: ${s.skillName}`,
+        detail: `Loaded ${s.skillName}`
+      });
+    }
+    if (s.mcpServer) {
+      const mKey = tName === "call_mcp_tool" ? `${tc?.args?.ServerName || "mcp"}/${tc?.args?.ToolName || "tool"}` : tName;
+      const mg = mcpGroups.get(mKey) || { name: mKey, count: 0, tokens: 0, errors: 0, mcpServer: s.mcpServer };
+      mg.count += 1;
+      mg.tokens += stepTok;
+      if (s.hasError) mg.errors = (mg.errors || 0) + 1;
+      mcpGroups.set(mKey, mg);
+    }
+    if (tc) {
+      const fOps = extractFileOps({
+        seq: s.stepIndex,
+        turn: ts.turn,
+        step: ts.step,
+        time: s.time,
+        toolName: tName,
+        args: tc.args,
+        output: s.rawContent || s.rawError,
+        err: s.hasError || isCanceledStatus(s.status),
+        tokens: stepTok,
+        inActiveWindow: s.inActiveWindow,
+        uriCache: fileUriCache
+      });
+      for (const op of fOps) fileOps.push(op);
+      const cmds = extractCommandRecords({
+        seq: s.stepIndex,
+        turn: ts.turn,
+        step: ts.step,
+        time: s.time,
+        toolName: tName,
+        args: tc.args,
+        output: s.rawContent,
+        error: s.rawError,
+        status: s.status,
+        tokens: stepTok,
+        chars: s.chars,
+        inActiveWindow: s.inActiveWindow
+      });
+      for (const c of cmds) {
+        commands.push(c);
+        const cg = cmdGroups.get(c.program) || { name: c.program, count: 0, tokens: 0, errors: 0, lastTime: s.time };
+        cg.count += 1;
+        cg.tokens += c.tokens;
+        if (c.status === "failed" || c.status === "killed") cg.errors = (cg.errors || 0) + 1;
+        cg.lastTime = Math.max(cg.lastTime || 0, s.time);
+        cmdGroups.set(c.program, cg);
+      }
+      if (tName === "invoke_subagent") {
+        const rawText = s.rawContent || s.preview || "";
+        const explicitMatch = rawText.match(SUBAGENT_CONV_ID_RE);
+        const uuidMatch = explicitMatch || rawText.match(UUID_RE);
+        const subId = explicitMatch ? explicitMatch[1] : uuidMatch ? uuidMatch[0] : "";
+        const role = String(tc.args.Role || tc.args.TypeName || "Subagent");
+        const rawPromptVal = tc.args.Prompt;
+        const rawPromptStr = typeof rawPromptVal === "string" ? rawPromptVal.trim() : rawPromptVal && typeof rawPromptVal === "object" ? JSON.stringify(rawPromptVal, null, 2) : "";
+        const clippedPrompt = rawPromptStr.length > 4e3 ? `${rawPromptStr.slice(0, 4e3)}
+\u2026` : rawPromptStr;
+        const subFailed = s.hasError || isCanceledStatus(s.status);
+        subagents.push({
+          stepIndex: s.stepIndex,
+          role,
+          typeName: String(tc.args.TypeName || ""),
+          model: String(tc.args.Model || "inherit"),
+          conversationId: subId,
+          ...clippedPrompt ? { prompt: clippedPrompt } : {},
+          tokens: stepTok,
+          status: s.hasError ? "ERROR" : s.status,
+          time: s.time
+        });
+        if (!subFailed) {
+          events.push({
+            id: `ev-agent-${s.stepIndex}`,
+            seq: s.stepIndex,
+            time: s.time,
+            createdAt: s.createdAt,
+            turn: ts.turn,
+            step: ts.step,
+            kind: "agent",
+            label: `Spawned subagent: ${role}`,
+            detail: subId || void 0,
+            tokensDelta: stepTok,
+            agentId: subId || void 0,
+            inActiveWindow: s.inActiveWindow
+          });
+          milestones.push({
+            id: `ms-spawn-${s.stepIndex}`,
+            seq: s.stepIndex,
+            turn: ts.turn,
+            kind: "spawn",
+            anchor: "boundary",
+            label: `Subagent: ${role}`,
+            detail: subId || role
+          });
+        }
+      }
+    }
+    if (s.hasError) {
+      events.push({
+        id: `ev-err-${s.stepIndex}`,
+        seq: s.stepIndex,
+        time: s.time,
+        createdAt: s.createdAt,
+        turn: ts.turn,
+        step: ts.step,
+        kind: "error",
+        label: `${s.label} failed`,
+        detail: s.preview,
+        tokensDelta: stepTok,
+        inActiveWindow: s.inActiveWindow
+      });
+    }
+  }
+  if (requests.length >= 2) {
+    let longest = null;
+    let biggestGrowth = null;
+    for (const r of requests) {
+      if (r.activeMs > 0 && (!longest || r.activeMs > longest.activeMs)) longest = r;
+      if (r.globalStep > 1 && !r.isPostCheckpoint && !r.modelSwitched && r.deltaTokens > 0 && (!biggestGrowth || r.deltaTokens > biggestGrowth.deltaTokens)) {
+        biggestGrowth = r;
+      }
+    }
+    if (longest && longest.activeMs >= 5e3) {
+      milestones.push({
+        id: `ms-longest-${longest.seq}`,
+        seq: longest.seq,
+        turn: longest.turn,
+        kind: "longest",
+        anchor: "bar",
+        label: "Longest step",
+        detail: `T${longest.turn} S${longest.step} \xB7 ${(longest.activeMs / 1e3).toFixed(1)}s`,
+        value: longest.activeMs
+      });
+    }
+    if (biggestGrowth && biggestGrowth.deltaTokens >= 5e3) {
+      milestones.push({
+        id: `ms-growth-${biggestGrowth.seq}`,
+        seq: biggestGrowth.seq,
+        turn: biggestGrowth.turn,
+        kind: "growth",
+        anchor: "bar",
+        label: "Largest growth",
+        detail: `T${biggestGrowth.turn} S${biggestGrowth.step} \xB7 +${biggestGrowth.deltaTokens.toLocaleString()} tok`,
+        value: biggestGrowth.deltaTokens
+      });
+    }
+  }
+  events.sort((a, b) => b.seq - a.seq);
+  let fileReads = 0;
+  let fileWrites = 0;
+  let fileSearches = 0;
+  let fileImages = 0;
+  for (const op of fileOps) {
+    if (op.err) continue;
+    if (op.kind === "read") fileReads++;
+    else if (op.kind === "write") fileWrites++;
+    else if (op.kind === "search") fileSearches++;
+    else if (op.kind === "image") fileImages++;
+  }
+  const sortTally = (m) => [...m.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens || a.name.localeCompare(b.name));
+  const toolTally = sortTally(toolGroups);
+  const commandTally = sortTally(cmdGroups);
+  const skillTally = sortTally(skillGroups);
+  const mcpTally = sortTally(mcpGroups);
+  const toolCallsCount = toolTally.reduce((acc, g) => acc + g.count, 0);
+  const skillCallsCount = skillTally.reduce((acc, g) => acc + g.count, 0);
+  return {
+    fileOps,
+    commands,
+    toolTally,
+    commandTally,
+    skillTally,
+    mcpTally,
+    toolCallsCount,
+    skillCallsCount,
+    fileReads,
+    fileWrites,
+    fileSearches,
+    fileImages,
+    subagents,
+    humanInputs,
+    answers,
+    errorCount
+  };
+}
+
+// src/server/transcript.ts
+var CACHE_MAX_ENTRIES = 64;
+var parseCache = /* @__PURE__ */ new Map();
+function peekConversationWorkspaceRoot(appData, convId) {
+  const resolved = resolveTranscriptPath(appData, convId);
+  if (!resolved) return "";
+  const key = `${resolved.path}:${resolved.stat.mtime}:${resolved.stat.size}:${resolved.stat.ino}`;
+  const hit = parseCache.get(resolved.path);
+  const parsedRoot = hit && hit.key === key ? hit.snapshot.summary.workspaceRoot : void 0;
+  return peekWorkspaceRootFromResolved(convId, resolved, parsedRoot);
+}
+function buildContextSnapshot(rawStepsInput, meta = {}) {
+  const {
+    conversationId = "",
+    sourceFile = "transcript_full.jsonl",
+    etag = "",
+    title = "",
+    running = false,
+    project,
+    includeLocalConfig = true,
+    forceLocalConfig = false,
+    matchedToolOut
+  } = meta;
+  const steps = normalizeTranscriptSteps(rawStepsInput, matchedToolOut);
   const cpIndices = [];
   for (let i = 0; i < steps.length; i++) {
     if (steps[i].type === "CHECKPOINT" && !steps[i].hasError && !isCanceledStatus(steps[i].status)) cpIndices.push(i);
@@ -3083,757 +3860,57 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       }
     }
   }
-  const requests = [];
-  const events = [];
-  const milestones = [];
-  const fileOps = [];
-  const commands = [];
-  const timingSpans = [];
-  const modelAgg = /* @__PURE__ */ new Map();
-  let prevPromptAny = 0;
-  let prevTurnModel = "";
-  const lastPromptByModel = /* @__PURE__ */ new Map();
-  let globalStepCounter = 0;
-  const turnStepCounters = /* @__PURE__ */ new Map();
-  let postCheckpointPending = false;
-  let sessionInputTokens = 0;
-  let sessionCacheReadTokens = 0;
-  let activeInputTokens = 0;
-  let activeCacheReadTokens = 0;
-  let totalOutputTokens = 0;
-  let timedOutputTokens = 0;
-  let modelSwitches = 0;
-  let activeModelSwitches = 0;
-  let switchColdPrefillTokensTotal = 0;
-  let activeSwitchColdPrefillTokensTotal = 0;
-  let generatedReasoning = 0;
-  let generatedAnswerTokens = 0;
-  let generatedCallTokens = 0;
-  let totalLlmMs = 0;
-  let totalToolBusyMs = 0;
-  let totalOverheadMs = 0;
-  let totalIdleCarvedMs = 0;
-  const stepToTurnStep = /* @__PURE__ */ new Map();
-  const stepDisplayTokens = (st) => st.pendingInNextPrompt ? st.estTokens : st.tokens;
-  let lastPlannerIdx = -1;
-  let prevActiveEnd = 0;
-  for (let i = 0; i < steps.length; i++) {
-    const s = steps[i];
-    if (s.type === "CHECKPOINT" && !s.hasError && !isCanceledStatus(s.status)) {
-      const cp = checkpoints.find((c) => c.stepIndex === s.stepIndex);
-      const observedSaved = cp && cp.savedTokens > 0 ? cp.savedTokens : 0;
-      const estSaved = observedSaved === 0 && cp?.estimatedSavedTokens && cp.estimatedSavedTokens > 0 ? cp.estimatedSavedTokens : 0;
-      const displaySaved = observedSaved || estSaved;
-      events.push({
-        id: `ev-cp-${s.stepIndex}`,
-        seq: s.stepIndex,
-        time: s.time,
-        createdAt: s.createdAt,
-        turn: s.turn,
-        step: turnStepCounters.get(s.turn) || 0,
-        kind: "compaction",
-        label: observedSaved > 0 ? `Context compacted (saved ${observedSaved.toLocaleString()} tok)` : estSaved > 0 ? `Context compacted (est. saved ~${estSaved.toLocaleString()} tok)` : "Context compacted",
-        detail: cp?.preview,
-        tokensDelta: displaySaved > 0 ? -displaySaved : void 0,
-        beforeTokens: cp?.beforeTokens,
-        afterTokens: cp?.afterTokens,
-        inActiveWindow: s.inActiveWindow
-      });
-      milestones.push({
-        id: `ms-cp-${s.stepIndex}`,
-        seq: s.stepIndex,
-        turn: s.turn,
-        kind: "compaction",
-        anchor: "boundary",
-        label: "Compaction",
-        detail: observedSaved > 0 ? `Saved ${observedSaved.toLocaleString()} tok` : estSaved > 0 ? `Est. saved ~${estSaved.toLocaleString()} tok` : "Compaction checkpoint",
-        value: displaySaved || void 0
-      });
-      const cpPrompt = s.inputTokens + s.cacheReadTokens;
-      const cpBilled = cpPrompt + s.outputTokens;
-      if (cpBilled > 0) {
-        sessionInputTokens += s.inputTokens;
-        sessionCacheReadTokens += s.cacheReadTokens;
-        totalOutputTokens += s.outputTokens;
-        generatedAnswerTokens += s.outputTokens;
-        const cpModelKey = cp?.model || prevTurnModel || "unknown";
-        let cpAgg = modelAgg.get(cpModelKey);
-        if (!cpAgg) {
-          cpAgg = {
-            model: cpModelKey,
-            shortName: shortModelName(cpModelKey),
-            turns: 0,
-            activeTurns: 0,
-            inputTokens: 0,
-            cacheReadTokens: 0,
-            totalPromptTokens: 0,
-            cacheHitRate: 0,
-            activeInputTokens: 0,
-            activeCacheReadTokens: 0,
-            activeCacheHitRate: 0,
-            latestPromptTokens: 0,
-            latestCacheHitRate: 0,
-            outputTokens: 0,
-            switchInCount: 0,
-            switchColdPrefillTokens: 0
-          };
-          modelAgg.set(cpModelKey, cpAgg);
-        }
-        cpAgg.inputTokens += s.inputTokens;
-        cpAgg.cacheReadTokens += s.cacheReadTokens;
-        cpAgg.totalPromptTokens += cpPrompt;
-        cpAgg.outputTokens += s.outputTokens;
-      }
-      prevPromptAny = 0;
-      prevTurnModel = "";
-      lastPromptByModel.clear();
-      postCheckpointPending = true;
-      continue;
-    }
-    if (s.cat === "inject") {
-      events.push({
-        id: `ev-inj-${s.stepIndex}`,
-        seq: s.stepIndex,
-        time: s.time,
-        createdAt: s.createdAt,
-        turn: s.turn,
-        step: turnStepCounters.get(s.turn) || 0,
-        kind: s.hasError || s.form === "error" ? "error" : "inject",
-        label: s.label,
-        detail: s.preview,
-        tokensDelta: stepDisplayTokens(s),
-        inActiveWindow: s.inActiveWindow
-      });
-    }
-    if (s.type !== "PLANNER_RESPONSE" || s.promptTokens <= 0) continue;
-    globalStepCounter++;
-    const stepInTurn = (turnStepCounters.get(s.turn) || 0) + 1;
-    turnStepCounters.set(s.turn, stepInTurn);
-    stepToTurnStep.set(s.stepIndex, { turn: s.turn, step: stepInTurn });
-    totalOutputTokens += s.outputTokens;
-    const rawOutSum = s.rawThinkingTokens + s.rawAnswerTokens + s.rawCallTokens;
-    if (s.outputTokens > 0 && rawOutSum > 0) {
-      const [tG, aG, cG] = distributeInteger(s.outputTokens, [
-        s.rawThinkingTokens,
-        s.rawAnswerTokens,
-        s.rawCallTokens
-      ]);
-      generatedReasoning += tG;
-      generatedAnswerTokens += aG;
-      generatedCallTokens += cG;
-    } else if (s.outputTokens > 0) {
-      generatedAnswerTokens += s.outputTokens;
-    }
-    const isPostCheckpoint = postCheckpointPending;
-    postCheckpointPending = false;
-    const mKey = s.model || "unknown";
-    const shortM = shortModelName(s.model);
-    const deltaTokens = prevPromptAny > 0 ? s.promptTokens - prevPromptAny : s.promptTokens;
-    const modelSwitched = Boolean(prevTurnModel && mKey !== prevTurnModel);
-    const prevModel = modelSwitched ? prevTurnModel : "";
-    const prevShortModel = modelSwitched ? shortModelName(prevTurnModel) : "";
-    const prevOwnPrompt = lastPromptByModel.get(mKey) || 0;
-    const sameModelDeltaTokens = prevOwnPrompt > 0 ? s.promptTokens - prevOwnPrompt : null;
-    const expectedCacheBase = prevOwnPrompt > 0 ? prevOwnPrompt : modelSwitched ? prevPromptAny : 0;
-    const coldPrefillTokens = expectedCacheBase > 0 ? Math.min(s.inputTokens, Math.max(0, expectedCacheBase - s.cacheReadTokens)) : 0;
-    const switchColdPrefillTokens = modelSwitched ? coldPrefillTokens : 0;
-    const turnCacheHitRate = s.promptTokens > 0 ? s.cacheReadTokens / s.promptTokens : 0;
-    prevTurnModel = mKey;
-    prevPromptAny = s.promptTokens;
-    lastPromptByModel.set(mKey, s.promptTokens);
-    sessionInputTokens += s.inputTokens;
-    sessionCacheReadTokens += s.cacheReadTokens;
-    if (s.inActiveWindow) {
-      activeInputTokens += s.inputTokens;
-      activeCacheReadTokens += s.cacheReadTokens;
-    }
-    if (modelSwitched) {
-      modelSwitches++;
-      switchColdPrefillTokensTotal += switchColdPrefillTokens;
-      if (s.inActiveWindow) {
-        activeModelSwitches++;
-        activeSwitchColdPrefillTokensTotal += switchColdPrefillTokens;
-      }
-      events.push({
-        id: `ev-model-${s.stepIndex}`,
-        seq: s.stepIndex,
-        time: s.time,
-        createdAt: s.createdAt,
-        turn: s.turn,
-        step: stepInTurn,
-        kind: "model",
-        label: `Model switched: ${prevShortModel} -> ${shortM}`,
-        detail: switchColdPrefillTokens > 0 ? `Cold prefill ~${switchColdPrefillTokens.toLocaleString()} tok` : void 0,
-        tokensDelta: deltaTokens,
-        coldPrefill: switchColdPrefillTokens,
-        inActiveWindow: s.inActiveWindow
-      });
-      milestones.push({
-        id: `ms-model-${s.stepIndex}`,
-        seq: s.stepIndex,
-        turn: s.turn,
-        kind: "model",
-        anchor: "boundary",
-        label: `${prevShortModel} -> ${shortM}`,
-        detail: switchColdPrefillTokens > 0 ? `Cold prefill ~${switchColdPrefillTokens.toLocaleString()} tok` : "Model switch"
-      });
-    } else if (!isPostCheckpoint && globalStepCounter > 1 && deltaTokens >= CONTEXT_SPIKE_THRESHOLD) {
-      events.push({
-        id: `ev-spike-${s.stepIndex}`,
-        seq: s.stepIndex,
-        time: s.time,
-        createdAt: s.createdAt,
-        turn: s.turn,
-        step: stepInTurn,
-        kind: "spike",
-        label: `Context spike +${deltaTokens.toLocaleString()} tok`,
-        detail: s.preview,
-        tokensDelta: deltaTokens,
-        inActiveWindow: s.inActiveWindow
-      });
-    }
-    let agg = modelAgg.get(mKey);
-    if (!agg) {
-      agg = {
-        model: s.model || "unknown",
-        shortName: shortM,
-        turns: 0,
-        activeTurns: 0,
-        inputTokens: 0,
-        cacheReadTokens: 0,
-        totalPromptTokens: 0,
-        cacheHitRate: 0,
-        activeInputTokens: 0,
-        activeCacheReadTokens: 0,
-        activeCacheHitRate: 0,
-        latestPromptTokens: 0,
-        latestCacheHitRate: 0,
-        outputTokens: 0,
-        switchInCount: 0,
-        switchColdPrefillTokens: 0
-      };
-      modelAgg.set(mKey, agg);
-    }
-    agg.turns += 1;
-    agg.inputTokens += s.inputTokens;
-    agg.cacheReadTokens += s.cacheReadTokens;
-    agg.totalPromptTokens += s.promptTokens;
-    agg.outputTokens += s.outputTokens;
-    agg.latestPromptTokens = s.promptTokens;
-    agg.latestCacheHitRate = turnCacheHitRate;
-    if (s.inActiveWindow) {
-      agg.activeTurns += 1;
-      agg.activeInputTokens += s.inputTokens;
-      agg.activeCacheReadTokens += s.cacheReadTokens;
-    }
-    if (modelSwitched) {
-      agg.switchInCount += 1;
-      agg.switchColdPrefillTokens += switchColdPrefillTokens;
-    }
-    let stepStartMs = s.time;
-    if (i > 0) {
-      let latestPrevT = 0;
-      let earliestPrevT = 0;
-      for (let j = Math.max(0, lastPlannerIdx); j < i; j++) {
-        const prevT2 = steps[j].toolTiming?.endMs || steps[j].time;
-        if (prevT2 > 0) {
-          if (earliestPrevT === 0 || prevT2 < earliestPrevT) earliestPrevT = prevT2;
-          if ((s.time <= 0 || prevT2 <= s.time) && prevT2 > latestPrevT) {
-            latestPrevT = prevT2;
-          }
-        }
-      }
-      const prevT = latestPrevT || earliestPrevT;
-      if (prevT > 0) {
-        if (prevActiveEnd > 0 && prevT > prevActiveEnd && prevT - prevActiveEnd >= IDLE_GAP_MS) {
-          totalIdleCarvedMs += prevT - prevActiveEnd;
-        }
-        if (s.time > 0 && s.time - prevT >= IDLE_GAP_MS) {
-          totalIdleCarvedMs += s.time - prevT;
-          stepStartMs = s.time;
-        } else if (s.time <= 0 || prevT <= s.time) {
-          stepStartMs = prevT;
-        }
-      } else if (prevActiveEnd > 0 && s.time > prevActiveEnd && s.time - prevActiveEnd >= IDLE_GAP_MS) {
-        totalIdleCarvedMs += s.time - prevActiveEnd;
-      }
-    }
-    const toolIntervals = [];
-    let batchHasError = s.hasError;
-    let earliestToolStart = Infinity;
-    let latestToolEnd = 0;
-    for (let j = i + 1; j < steps.length; j++) {
-      const next = steps[j];
-      if (next.type === "PLANNER_RESPONSE" || next.type === "USER_INPUT" || next.cat === "checkpoint") break;
-      stepToTurnStep.set(next.stepIndex, { turn: s.turn, step: stepInTurn });
-      if (next.type === "GENERIC") {
-        if (next.hasError) batchHasError = true;
-        if (next.toolTiming) {
-          toolIntervals.push([next.toolTiming.startMs, next.toolTiming.endMs]);
-          if (next.toolTiming.startMs < earliestToolStart) earliestToolStart = next.toolTiming.startMs;
-          if (next.toolTiming.endMs > latestToolEnd) latestToolEnd = next.toolTiming.endMs;
-        } else if (next.time > 0 && s.time > 0 && next.time >= s.time && next.time - s.time < IDLE_GAP_MS) {
-          toolIntervals.push([s.time, next.time]);
-          if (s.time < earliestToolStart) earliestToolStart = s.time;
-          if (next.time > latestToolEnd) latestToolEnd = next.time;
-        }
-      }
-    }
-    let llmMs = 0;
-    if (s.time > 0) {
-      const llmEnd = Number.isFinite(earliestToolStart) && earliestToolStart >= s.time ? earliestToolStart : s.time;
-      const rawLlm = llmEnd - stepStartMs;
-      if (rawLlm > 0 && rawLlm < IDLE_GAP_MS) {
-        llmMs = rawLlm;
-      }
-    }
-    const toolBusyMs = mergeBusyIntervals(toolIntervals);
-    const activeEnd = Math.max(s.time, latestToolEnd, stepStartMs + llmMs);
-    const spanWall = s.time > 0 ? Math.max(0, activeEnd - stepStartMs) : llmMs + toolBusyMs;
-    const overheadMs = spanWall < IDLE_GAP_MS ? Math.max(0, spanWall - llmMs - toolBusyMs) : 0;
-    const activeMs2 = llmMs + toolBusyMs + overheadMs;
-    const tps = llmMs > 0 && s.outputTokens > 0 ? Math.round(s.outputTokens / (llmMs / 1e3) * 10) / 10 : 0;
-    totalLlmMs += llmMs;
-    if (llmMs > 0) timedOutputTokens += s.outputTokens;
-    totalToolBusyMs += toolBusyMs;
-    totalOverheadMs += overheadMs;
-    if (activeEnd > prevActiveEnd) prevActiveEnd = activeEnd;
-    if (llmMs > 0) {
-      timingSpans.push({
-        kind: "llm",
-        startMs: stepStartMs,
-        durMs: llmMs,
-        seq: s.stepIndex,
-        label: `T${s.turn} S${stepInTurn} \xB7 ${shortM}`
-      });
-    }
-    if (toolBusyMs > 0) {
-      timingSpans.push({
-        kind: "tools",
-        startMs: Number.isFinite(earliestToolStart) ? earliestToolStart : stepStartMs + llmMs,
-        durMs: toolBusyMs,
-        seq: s.stepIndex,
-        label: `T${s.turn} S${stepInTurn} \xB7 Tools`
-      });
-    }
-    if (overheadMs >= 50) {
-      timingSpans.push({
-        kind: "other",
-        startMs: activeEnd - overheadMs,
-        durMs: overheadMs,
-        seq: s.stepIndex,
-        label: `T${s.turn} S${stepInTurn} \xB7 Overhead`
-      });
-    }
-    let opener;
-    for (let j = i - 1; j >= 0; j--) {
-      if (steps[j].type === "USER_INPUT" && steps[j].turn === s.turn) {
-        if (steps[j].gone === void 0 || steps[j].gone > s.stepIndex) {
-          opener = {
-            seq: steps[j].stepIndex,
-            text: steps[j].preview || steps[j].label,
-            tokens: stepDisplayTokens(steps[j])
-          };
-        }
-        break;
-      }
-      if (steps[j].turn < s.turn) break;
-    }
-    const inputs = [];
-    for (let j = lastPlannerIdx + 1; j < i; j++) {
-      const st = steps[j];
-      if (st.type === "USER_INPUT" && opener && st.stepIndex === opener.seq) continue;
-      if (st.cat === "checkpoint" || st.excludeFromPrompt) continue;
-      if (st.gone !== void 0 && st.gone <= s.stepIndex) continue;
-      inputs.push({
-        seq: st.stepIndex,
-        cat: st.cat,
-        label: st.label,
-        tool: st.toolName || void 0,
-        err: st.hasError || void 0,
-        tokens: stepDisplayTokens(st)
-      });
-    }
-    const response = {
-      seq: s.stepIndex,
-      text: s.preview || s.label,
-      calls: s.calls.map((c) => c.name),
-      tokens: s.outputTokens || stepDisplayTokens(s),
-      err: batchHasError || void 0
-    };
-    const bd = reqBreakdownByIdx.get(s.idx) || emptyBreakdown();
-    requests.push({
-      seq: s.stepIndex,
-      turn: s.turn,
-      step: stepInTurn,
-      globalStep: globalStepCounter,
-      time: s.time,
-      createdAt: s.createdAt,
-      model: s.model,
-      shortModel: shortM,
-      system: bd.system,
-      checkpoint: bd.checkpoint,
-      user: bd.user,
-      inject: bd.inject,
-      skill: bd.skill,
-      assistant: bd.assistant,
-      tool: bd.tool,
-      total: s.promptTokens,
-      inputTokens: s.inputTokens,
-      cacheReadTokens: s.cacheReadTokens,
-      outputTokens: s.outputTokens,
-      cacheHitRate: turnCacheHitRate,
-      deltaTokens,
-      modelSwitched,
-      prevModel,
-      prevShortModel,
-      sameModelDeltaTokens,
-      coldPrefillTokens,
-      switchColdPrefillTokens,
-      isPostCheckpoint,
-      inActiveWindow: s.inActiveWindow,
-      activeMs: activeMs2,
-      llmMs,
-      toolBusyMs,
-      overheadMs,
-      tps,
-      hasError: batchHasError,
-      brief: { opener, inputs, response }
-    });
-    lastPlannerIdx = i;
-  }
-  const toolGroups = /* @__PURE__ */ new Map();
-  const cmdGroups = /* @__PURE__ */ new Map();
-  const skillGroups = /* @__PURE__ */ new Map();
-  const mcpGroups = /* @__PURE__ */ new Map();
-  const subagents = [];
-  let humanInputs = 0;
-  let answers = 0;
-  let errorCount = 0;
-  const fileUriCache = /* @__PURE__ */ new Map();
-  for (const s of steps) {
-    if (s.type === "USER_INPUT") humanInputs++;
-    if (s.type === "PLANNER_RESPONSE" && s.assistantKind === "answer") {
-      answers++;
-    }
-    if (s.hasError) errorCount++;
-    if (s.type !== "GENERIC") continue;
-    const tc = s.matchedTool;
-    const tName = tc?.name || "tool";
-    const ts = stepToTurnStep.get(s.stepIndex) || { turn: s.turn, step: 0 };
-    const tg = toolGroups.get(tName) || {
-      name: tName,
-      count: 0,
-      tokens: 0,
-      errors: 0,
-      lastTime: s.time,
-      mcpServer: s.mcpServer || void 0
-    };
-    const stepTok = stepDisplayTokens(s);
-    tg.count += 1;
-    tg.tokens += stepTok;
-    if (s.hasError) tg.errors = (tg.errors || 0) + 1;
-    tg.lastTime = Math.max(tg.lastTime || 0, s.time);
-    toolGroups.set(tName, tg);
-    if (s.skillName) {
-      const sg = skillGroups.get(s.skillName) || {
-        name: s.skillName,
-        count: 0,
-        tokens: 0,
-        path: String(tc?.args?.Path || tc?.args?.AbsolutePath || tc?.args?.TargetFile || tc?.args?.path || ""),
-        lastTime: s.time
-      };
-      sg.count += 1;
-      sg.tokens += stepTok;
-      sg.lastTime = Math.max(sg.lastTime || 0, s.time);
-      skillGroups.set(s.skillName, sg);
-      events.push({
-        id: `ev-skill-${s.stepIndex}`,
-        seq: s.stepIndex,
-        time: s.time,
-        createdAt: s.createdAt,
-        turn: ts.turn,
-        step: ts.step,
-        kind: "skill",
-        label: `Skill loaded: ${s.skillName}`,
-        detail: sg.path,
-        tokensDelta: stepTok,
-        inActiveWindow: s.inActiveWindow
-      });
-      milestones.push({
-        id: `ms-skill-${s.stepIndex}`,
-        seq: s.stepIndex,
-        turn: ts.turn,
-        kind: "skill",
-        anchor: "boundary",
-        label: `Skill: ${s.skillName}`,
-        detail: `Loaded ${s.skillName}`
-      });
-    }
-    if (s.mcpServer) {
-      const mKey = tName === "call_mcp_tool" ? `${tc?.args?.ServerName || "mcp"}/${tc?.args?.ToolName || "tool"}` : tName;
-      const mg = mcpGroups.get(mKey) || { name: mKey, count: 0, tokens: 0, errors: 0, mcpServer: s.mcpServer };
-      mg.count += 1;
-      mg.tokens += stepTok;
-      if (s.hasError) mg.errors = (mg.errors || 0) + 1;
-      mcpGroups.set(mKey, mg);
-    }
-    if (tc) {
-      const fOps = extractFileOps({
-        seq: s.stepIndex,
-        turn: ts.turn,
-        step: ts.step,
-        time: s.time,
-        toolName: tName,
-        args: tc.args,
-        output: s.rawContent || s.rawError,
-        err: s.hasError || isCanceledStatus(s.status),
-        tokens: stepTok,
-        inActiveWindow: s.inActiveWindow,
-        uriCache: fileUriCache
-      });
-      for (const op of fOps) fileOps.push(op);
-      const cmds = extractCommandRecords({
-        seq: s.stepIndex,
-        turn: ts.turn,
-        step: ts.step,
-        time: s.time,
-        toolName: tName,
-        args: tc.args,
-        output: s.rawContent,
-        error: s.rawError,
-        status: s.status,
-        tokens: stepTok,
-        chars: s.chars,
-        inActiveWindow: s.inActiveWindow
-      });
-      for (const c of cmds) {
-        commands.push(c);
-        const cg = cmdGroups.get(c.program) || { name: c.program, count: 0, tokens: 0, errors: 0, lastTime: s.time };
-        cg.count += 1;
-        cg.tokens += c.tokens;
-        if (c.status === "failed" || c.status === "killed") cg.errors = (cg.errors || 0) + 1;
-        cg.lastTime = Math.max(cg.lastTime || 0, s.time);
-        cmdGroups.set(c.program, cg);
-      }
-      if (tName === "invoke_subagent") {
-        const rawText = s.rawContent || s.preview || "";
-        const explicitMatch = rawText.match(SUBAGENT_CONV_ID_RE);
-        const uuidMatch = explicitMatch || rawText.match(UUID_RE);
-        const subId = explicitMatch ? explicitMatch[1] : uuidMatch ? uuidMatch[0] : "";
-        const role = String(tc.args.Role || tc.args.TypeName || "Subagent");
-        const rawPromptVal = tc.args.Prompt;
-        const rawPromptStr = typeof rawPromptVal === "string" ? rawPromptVal.trim() : rawPromptVal && typeof rawPromptVal === "object" ? JSON.stringify(rawPromptVal, null, 2) : "";
-        const clippedPrompt = rawPromptStr.length > 4e3 ? `${rawPromptStr.slice(0, 4e3)}
-\u2026` : rawPromptStr;
-        const subFailed = s.hasError || isCanceledStatus(s.status);
-        subagents.push({
-          stepIndex: s.stepIndex,
-          role,
-          typeName: String(tc.args.TypeName || ""),
-          model: String(tc.args.Model || "inherit"),
-          conversationId: subId,
-          ...clippedPrompt ? { prompt: clippedPrompt } : {},
-          tokens: stepTok,
-          status: s.hasError ? "ERROR" : s.status,
-          time: s.time
-        });
-        if (!subFailed) {
-          events.push({
-            id: `ev-agent-${s.stepIndex}`,
-            seq: s.stepIndex,
-            time: s.time,
-            createdAt: s.createdAt,
-            turn: ts.turn,
-            step: ts.step,
-            kind: "agent",
-            label: `Spawned subagent: ${role}`,
-            detail: subId || void 0,
-            tokensDelta: stepTok,
-            agentId: subId || void 0,
-            inActiveWindow: s.inActiveWindow
-          });
-          milestones.push({
-            id: `ms-spawn-${s.stepIndex}`,
-            seq: s.stepIndex,
-            turn: ts.turn,
-            kind: "spawn",
-            anchor: "boundary",
-            label: `Subagent: ${role}`,
-            detail: subId || role
-          });
-        }
-      }
-    }
-    if (s.hasError) {
-      events.push({
-        id: `ev-err-${s.stepIndex}`,
-        seq: s.stepIndex,
-        time: s.time,
-        createdAt: s.createdAt,
-        turn: ts.turn,
-        step: ts.step,
-        kind: "error",
-        label: `${s.label} failed`,
-        detail: s.preview,
-        tokensDelta: stepTok,
-        inActiveWindow: s.inActiveWindow
-      });
-    }
-  }
-  if (requests.length >= 2) {
-    let longest = null;
-    let biggestGrowth = null;
-    for (const r of requests) {
-      if (r.activeMs > 0 && (!longest || r.activeMs > longest.activeMs)) longest = r;
-      if (r.globalStep > 1 && !r.isPostCheckpoint && !r.modelSwitched && r.deltaTokens > 0 && (!biggestGrowth || r.deltaTokens > biggestGrowth.deltaTokens)) {
-        biggestGrowth = r;
-      }
-    }
-    if (longest && longest.activeMs >= 5e3) {
-      milestones.push({
-        id: `ms-longest-${longest.seq}`,
-        seq: longest.seq,
-        turn: longest.turn,
-        kind: "longest",
-        anchor: "bar",
-        label: "Longest step",
-        detail: `T${longest.turn} S${longest.step} \xB7 ${(longest.activeMs / 1e3).toFixed(1)}s`,
-        value: longest.activeMs
-      });
-    }
-    if (biggestGrowth && biggestGrowth.deltaTokens >= 5e3) {
-      milestones.push({
-        id: `ms-growth-${biggestGrowth.seq}`,
-        seq: biggestGrowth.seq,
-        turn: biggestGrowth.turn,
-        kind: "growth",
-        anchor: "bar",
-        label: "Largest growth",
-        detail: `T${biggestGrowth.turn} S${biggestGrowth.step} \xB7 +${biggestGrowth.deltaTokens.toLocaleString()} tok`,
-        value: biggestGrowth.deltaTokens
-      });
-    }
-  }
-  events.sort((a, b) => b.seq - a.seq);
-  const models = [...modelAgg.values()].map((m) => {
-    const activeTotal = m.activeInputTokens + m.activeCacheReadTokens;
-    return {
-      ...m,
-      cacheHitRate: m.totalPromptTokens > 0 ? m.cacheReadTokens / m.totalPromptTokens : 0,
-      activeCacheHitRate: activeTotal > 0 ? m.activeCacheReadTokens / activeTotal : 0
-    };
-  });
+  const tl = buildTimelineAndModels(steps, checkpoints, reqBreakdownByIdx);
+  const { requests, events, milestones, models } = tl;
+  const art = extractStepArtifacts({ steps, requests, stepToTurnStep: tl.stepToTurnStep, events, milestones });
+  const { fileOps, commands, subagents } = art;
   const latestReq = requests.length > 0 ? requests[requests.length - 1] : null;
   const latestModel = latestReq?.model || steps.find((s) => s.model)?.model || "";
   const { contextWindow, maxOutputTokens, windowSource } = inferContextWindow(latestModel);
-  let minTime = Infinity;
-  let maxTime = 0;
-  for (const s of steps) {
-    if (s.time > 0) {
-      if (s.time < minTime) minTime = s.time;
-      if (s.time > maxTime) maxTime = s.time;
-    }
-    if (s.toolTiming) {
-      if (s.toolTiming.startMs > 0 && s.toolTiming.startMs < minTime) minTime = s.toolTiming.startMs;
-      if (s.toolTiming.endMs > maxTime) maxTime = s.toolTiming.endMs;
-    }
-  }
-  const firstTime = Number.isFinite(minTime) ? minTime : 0;
-  const lastTime = maxTime > 0 ? maxTime : firstTime;
-  const activeMs = totalLlmMs + totalToolBusyMs + totalOverheadMs;
+  const { firstTime, lastTime } = computeStepTimeBounds(steps);
+  const activeMs = tl.totalLlmMs + tl.totalToolBusyMs + tl.totalOverheadMs;
   const wallMs = firstTime > 0 && lastTime >= firstTime ? Math.max(lastTime - firstTime, activeMs) : activeMs;
-  const overallTps = totalLlmMs > 0 && timedOutputTokens > 0 ? Math.round(timedOutputTokens / (totalLlmMs / 1e3) * 10) / 10 : 0;
-  const sessionTotalPromptTokens = sessionInputTokens + sessionCacheReadTokens;
-  const sessionCacheHitRate = sessionTotalPromptTokens > 0 ? sessionCacheReadTokens / sessionTotalPromptTokens : 0;
-  const activeTotalPromptTokens = activeInputTokens + activeCacheReadTokens;
-  const activeCacheHitRate = activeTotalPromptTokens > 0 ? activeCacheReadTokens / activeTotalPromptTokens : 0;
+  const overallTps = tl.totalLlmMs > 0 && tl.timedOutputTokens > 0 ? Math.round(tl.timedOutputTokens / (tl.totalLlmMs / 1e3) * 10) / 10 : 0;
+  const sessionTotalPromptTokens = tl.sessionInputTokens + tl.sessionCacheReadTokens;
+  const sessionCacheHitRate = sessionTotalPromptTokens > 0 ? tl.sessionCacheReadTokens / sessionTotalPromptTokens : 0;
+  const activeTotalPromptTokens = tl.activeInputTokens + tl.activeCacheReadTokens;
+  const activeCacheHitRate = activeTotalPromptTokens > 0 ? tl.activeCacheReadTokens / activeTotalPromptTokens : 0;
   const latestCacheHitRate = latestReq ? latestReq.cacheHitRate : 0;
-  const nodes = steps.map((s) => ({
-    seq: s.stepIndex,
-    lineIndex: s.lineIndex,
-    type: s.type,
-    cat: s.cat,
-    status: s.status,
-    time: s.time,
-    createdAt: s.createdAt,
-    turn: s.turn,
-    inActiveWindow: s.inActiveWindow,
-    ...s.gone !== void 0 ? { gone: s.gone } : {},
-    ...s.pendingInNextPrompt ? { pending: true } : {},
-    ...s.excludeFromPrompt ? { excludeFromPrompt: true } : {},
-    tokens: s.tokens,
-    estTokens: s.estTokens,
-    chars: s.chars,
-    label: s.label,
-    preview: s.preview,
-    ...s.toolName ? { tool: s.toolName } : {},
-    ...s.skillName ? { skill: s.skillName } : {},
-    ...s.mcpServer ? { mcpServer: s.mcpServer } : {},
-    ...s.form ? { form: s.form } : {},
-    ...s.calls.length > 0 ? { calls: s.calls.map((c) => c.name), callCount: s.calls.length } : {},
-    ...s.assistantKind ? { assistantKind: s.assistantKind } : {},
-    ...s.rawThinkingTokens > 0 ? { reasoningTokens: s.rawThinkingTokens } : {},
-    ...s.rawAnswerTokens > 0 ? { answerTokens: s.rawAnswerTokens } : {},
-    ...s.rawCallTokens > 0 ? { callTokens: s.rawCallTokens } : {},
-    ...s.hasThinking ? { hasThinking: true } : {},
-    ...s.hasError ? { hasError: true } : {},
-    ...s.mediaCount > 0 ? { mediaCount: s.mediaCount } : {},
-    ...s.model ? { model: s.model } : {},
-    ...s.promptTokens > 0 ? {
-      promptTokens: s.promptTokens,
-      inputTokens: s.inputTokens,
-      cacheReadTokens: s.cacheReadTokens,
-      outputTokens: s.outputTokens
-    } : {}
-  }));
-  let fileReads = 0;
-  let fileWrites = 0;
-  let fileSearches = 0;
-  let fileImages = 0;
-  for (const op of fileOps) {
-    if (op.err) continue;
-    if (op.kind === "read") fileReads++;
-    else if (op.kind === "write") fileWrites++;
-    else if (op.kind === "search") fileSearches++;
-    else if (op.kind === "image") fileImages++;
-  }
-  const toolCallsCount = [...toolGroups.values()].reduce((acc, g) => acc + g.count, 0);
+  const nodes = buildSurfaceNodes(steps);
   const counts = {
-    turns: Math.max(humanInputs, requests.length > 0 ? requests[requests.length - 1].turn : 0),
+    turns: Math.max(art.humanInputs, requests.length > 0 ? requests[requests.length - 1].turn : 0),
     steps: requests.length,
     totalSteps: steps.length,
     activeSteps: steps.length - activeStartIdx,
-    humanInputs,
-    answers,
-    skills: [...skillGroups.values()].reduce((acc, g) => acc + g.count, 0),
-    toolCalls: toolCallsCount,
+    humanInputs: art.humanInputs,
+    answers: art.answers,
+    skills: art.skillCallsCount,
+    toolCalls: art.toolCallsCount,
     commands: commands.length,
     events: events.length,
     injects: events.filter((e) => e.kind === "inject").length,
     compactions: checkpoints.length,
-    modelSwitches,
-    errors: errorCount,
-    fileReads,
-    fileWrites,
-    fileSearches,
-    fileImages
+    modelSwitches: tl.modelSwitches,
+    errors: art.errorCount,
+    fileReads: art.fileReads,
+    fileWrites: art.fileWrites,
+    fileSearches: art.fileSearches,
+    fileImages: art.fileImages
   };
   const timing = {
     activeMs,
-    llmMs: totalLlmMs,
-    toolBusyMs: totalToolBusyMs,
-    overheadMs: totalOverheadMs,
-    idleCarvedMs: totalIdleCarvedMs,
+    llmMs: tl.totalLlmMs,
+    toolBusyMs: tl.totalToolBusyMs,
+    overheadMs: tl.totalOverheadMs,
+    idleCarvedMs: tl.totalIdleCarvedMs,
     wallMs,
-    outputTokens: totalOutputTokens,
-    timedOutputTokens,
+    outputTokens: tl.totalOutputTokens,
+    timedOutputTokens: tl.timedOutputTokens,
     tps: overallTps,
     llmCalls: requests.length,
-    toolCalls: toolCallsCount,
-    spans: timingSpans
+    toolCalls: art.toolCallsCount,
+    spans: tl.timingSpans
   };
-  const sortTally = (m) => [...m.values()].sort((a, b) => b.count - a.count || b.tokens - a.tokens || a.name.localeCompare(b.name));
   const workspaceRoots = inferWorkspaceRoots(fileOps, commands);
   const activeWorkspaceDirs = collectWorkspaceDirs(fileOps, commands);
   const primaryWorkspaceRoot = workspaceRoots[0];
@@ -3875,30 +3952,30 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
       ...currentPromptEstimated ? { currentPromptEstimated: true } : {},
       inputTokens: latestReq ? latestReq.inputTokens : 0,
       cacheReadTokens: latestReq ? latestReq.cacheReadTokens : 0,
-      sessionInputTokens,
-      sessionCacheReadTokens,
+      sessionInputTokens: tl.sessionInputTokens,
+      sessionCacheReadTokens: tl.sessionCacheReadTokens,
       sessionTotalPromptTokens,
       sessionCacheHitRate,
-      activeInputTokens,
-      activeCacheReadTokens,
+      activeInputTokens: tl.activeInputTokens,
+      activeCacheReadTokens: tl.activeCacheReadTokens,
       activeCacheHitRate,
       latestCacheHitRate,
       latestOutputTokens: latestReq ? latestReq.outputTokens : 0,
-      totalOutputTokens,
-      totalBilledTokens: sessionTotalPromptTokens + totalOutputTokens,
+      totalOutputTokens: tl.totalOutputTokens,
+      totalBilledTokens: sessionTotalPromptTokens + tl.totalOutputTokens,
       isMultiModel: models.length > 1,
-      modelSwitches,
-      activeModelSwitches,
-      switchColdPrefillTokens: switchColdPrefillTokensTotal,
-      activeSwitchColdPrefillTokens: activeSwitchColdPrefillTokensTotal,
+      modelSwitches: tl.modelSwitches,
+      activeModelSwitches: tl.activeModelSwitches,
+      switchColdPrefillTokens: tl.switchColdPrefillTokensTotal,
+      activeSwitchColdPrefillTokens: tl.activeSwitchColdPrefillTokensTotal,
       hasPendingTail,
       pendingTailEstTokens,
       firstTimestamp: firstTime ? new Date(firstTime).toISOString() : "",
       lastTimestamp: lastTime ? new Date(lastTime).toISOString() : "",
       ...lastActivityTime > 0 ? { lastActivityTime } : {},
-      generatedReasoning,
-      generatedAnswerTokens,
-      generatedCallTokens,
+      generatedReasoning: tl.generatedReasoning,
+      generatedAnswerTokens: tl.generatedAnswerTokens,
+      generatedCallTokens: tl.generatedCallTokens,
       running,
       project,
       workspaceRoot: primaryWorkspaceRoot,
@@ -3916,10 +3993,10 @@ function buildContextSnapshot(rawStepsInput, meta = {}) {
     commands,
     timing,
     checkpoints,
-    toolTally: sortTally(toolGroups),
-    commandTally: sortTally(cmdGroups),
-    skillTally: sortTally(skillGroups),
-    mcpTally: sortTally(mcpGroups),
+    toolTally: art.toolTally,
+    commandTally: art.commandTally,
+    skillTally: art.skillTally,
+    mcpTally: art.mcpTally,
     subagents,
     localConfigRef: includeLocalConfig ? getLocalConfigRef(workspaceRoots, forceLocalConfig, activeWorkspaceDirs) : null
   };
