@@ -7504,3 +7504,111 @@ test('CR round-8 (#3, #7, #12): shared worktrees dir keeps independent repos sep
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Fleet deduplicates subagent initial delegation SYSTEM_MESSAGE while preserving follow-ups and reports', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ctx-fleet-del-dedupe-'));
+  const appData = join(root, 'antigravity');
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'empty-exec');
+  resetConversationServiceForTests();
+  resetInsightsStateForTests();
+
+  const writeSession = (convId: string, steps: Record<string, unknown>[]) => {
+    const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'transcript.jsonl'), `${steps.map((s) => JSON.stringify(s)).join('\n')}\n`, 'utf-8');
+  };
+  const wrapHostMessage = (ts: string, sender: string, content: string) =>
+    [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=${ts} sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${content}`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+
+  try {
+    const baseMs = Date.now() - 120_000;
+    const iso = (offsetMs: number) => new Date(baseMs + offsetMs).toISOString();
+    const parentId = 'cccc9999-9999-4999-9999-000000000001';
+    const subId = 'cccc9999-9999-4999-9999-000000000002';
+
+    // Case 1: Single invoke_subagent with 25s dispatch-to-receive gap and receiver-only report
+    writeSession(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'run audit' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: iso(1_000),
+        model: 'gemini-3-pro',
+        input_tokens: 1_000,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Auditor', Prompt: 'Review the latest changes' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(2_000), content: `Subagent started. conversationId: "${subId}"` },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(35_000), content: wrapHostMessage(iso(35_000), subId, 'audit report done') },
+      { step_index: 4, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(36_000), model: 'gemini-3-pro', input_tokens: 1_200, output_tokens: 40, content: 'done' },
+    ]);
+    writeSession(subId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(27_000), content: wrapHostMessage(iso(27_000), parentId, 'Review the latest changes') },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(34_000), model: 'gemini-3-pro', input_tokens: 500, output_tokens: 30, content: 'audit report done' },
+    ]);
+
+    const firstSnap = await buildFleetSnapshot([appData], parentId, { force: true });
+    assert.equal(firstSnap.events.filter((e) => e.kind === 'delegation').length, 1, 'initial delegation should appear once');
+    assert.equal(firstSnap.events.filter((e) => e.kind === 'message').length, 0, 'initial subagent SYSTEM_MESSAGE must not duplicate delegation as follow-up');
+    assert.equal(firstSnap.events.filter((e) => e.kind === 'report').length, 1, 'receiver-only subagent report must remain visible');
+
+    // Case 2: Subsequent real send_message follow-up still appears once alongside initial delegation and report
+    writeSession(parentId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(0), content: 'run audit' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: iso(1_000),
+        model: 'gemini-3-pro',
+        input_tokens: 1_000,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Auditor', Prompt: 'Review the latest changes' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(2_000), content: `Subagent started. conversationId: "${subId}"` },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(35_000), content: wrapHostMessage(iso(35_000), subId, 'audit report done') },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: iso(40_000),
+        model: 'gemini-3-pro',
+        input_tokens: 1_200,
+        output_tokens: 40,
+        tool_calls: [{ name: 'send_message', args: { Recipient: subId, Message: 'Please also check edge cases' } }],
+      },
+      { step_index: 5, type: 'GENERIC', status: 'DONE', created_at: iso(41_000), content: 'Message sent' },
+    ]);
+    writeSession(subId, [
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(27_000), content: wrapHostMessage(iso(27_000), parentId, 'Review the latest changes') },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(34_000), model: 'gemini-3-pro', input_tokens: 500, output_tokens: 30, content: 'audit report done' },
+      { step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: iso(42_000), content: wrapHostMessage(iso(42_000), parentId, 'Please also check edge cases') },
+      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: iso(45_000), model: 'gemini-3-pro', input_tokens: 600, output_tokens: 30, content: 'edge cases checked' },
+    ]);
+
+    const secondSnap = await buildFleetSnapshot([appData], parentId, { force: true });
+    assert.equal(secondSnap.events.filter((e) => e.kind === 'delegation').length, 1);
+    const messages = secondSnap.events.filter((e) => e.kind === 'message');
+    assert.equal(messages.length, 1, 'only the real follow-up send_message should appear as message');
+    assert.equal(messages[0].text, 'Please also check edge cases');
+    assert.equal(secondSnap.events.filter((e) => e.kind === 'report').length, 1);
+  } finally {
+    resetInsightsStateForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    resetConversationServiceForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

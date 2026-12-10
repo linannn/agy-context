@@ -7200,6 +7200,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
   const agentByName = new Map(agents.map((a) => [a.name.toLowerCase(), a]));
   let evtSeq = 1;
   const seenMessages = [];
+  const seenDelegations = /* @__PURE__ */ new Map();
   const pendingReports = [];
   for (const agent of agents) {
     const snap = visitedSnaps.get(agent.id);
@@ -7234,6 +7235,10 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
         convId: agent.id,
         stepIndex: sub.stepIndex
       });
+      if (descText) {
+        const delFp = messageFingerprint(agent.id, toId, descText);
+        seenDelegations.set(delFp, (seenDelegations.get(delFp) || 0) + 1);
+      }
       tasks.push({
         id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
         subject: sub.role,
@@ -7305,7 +7310,15 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
     const dup = seenMessages.some(
       (sm) => sm.fp === fp && (sm.time === 0 || rep.time === 0 || Math.abs(sm.time - rep.time) <= 15e3)
     );
-    if (!dup) events.push(rep);
+    if (dup) continue;
+    if (rep.kind === "message") {
+      const remaining = seenDelegations.get(fp) || 0;
+      if (remaining > 0) {
+        seenDelegations.set(fp, remaining - 1);
+        continue;
+      }
+    }
+    events.push(rep);
   }
   const swarmViewPaths = swarm ? getSwarmViewCandidatePaths(swarm) : void 0;
   if (swarm) {

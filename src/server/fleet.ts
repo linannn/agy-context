@@ -876,6 +876,7 @@ export async function buildFleetSnapshot(
   // Derive Delegation, Relay & Report events + Subagent Tasks with real Prompt / Message / Reply content
   let evtSeq = 1;
   const seenMessages: Array<{ fp: string; time: number }> = [];
+  const seenDelegations = new Map<string, number>();
   const pendingReports: FleetEvent[] = [];
 
   for (const agent of agents) {
@@ -928,6 +929,10 @@ export async function buildFleetSnapshot(
         convId: agent.id,
         stepIndex: sub.stepIndex,
       });
+      if (descText) {
+        const delFp = messageFingerprint(agent.id, toId, descText);
+        seenDelegations.set(delFp, (seenDelegations.get(delFp) || 0) + 1);
+      }
 
       tasks.push({
         id: `task-sub-${agent.id.slice(0, 8)}-${sub.stepIndex}-${toId.slice(0, 6)}`,
@@ -1009,13 +1014,22 @@ export async function buildFleetSnapshot(
     }
   }
 
-  // Only keep receiver-side SYSTEM_MESSAGE events that were not already captured via sender's send_message
+  // Only keep receiver-side SYSTEM_MESSAGE events that were not already captured via
+  // sender's send_message or initial invoke_subagent delegation
   for (const rep of pendingReports) {
     const fp = messageFingerprint(rep.fromId, rep.toId, rep.text);
     const dup = seenMessages.some(
       (sm) => sm.fp === fp && (sm.time === 0 || rep.time === 0 || Math.abs(sm.time - rep.time) <= 15_000),
     );
-    if (!dup) events.push(rep);
+    if (dup) continue;
+    if (rep.kind === 'message') {
+      const remaining = seenDelegations.get(fp) || 0;
+      if (remaining > 0) {
+        seenDelegations.set(fp, remaining - 1);
+        continue;
+      }
+    }
+    events.push(rep);
   }
 
   // Merge Native Swarm board.jsonl & view.json workstreams if present
