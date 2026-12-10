@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
-import type { ContextCategory, RuleScope, SessionSnapshot } from '../../shared/types.ts';
-import { nodeEffectiveTokens } from '../../shared/assemble.ts';
+import type { RuleScope, SessionSnapshot } from '../../shared/types.ts';
+import { type InspectorExactFilter, nodeEffectiveTokens } from '../../shared/assemble.ts';
 import { fmtCompact, fmtDuration, fmtNum } from '../../shared/format.ts';
 import { openHostConversation, openWorkspaceFile } from '../api.ts';
 
@@ -13,12 +13,12 @@ export const SCOPE_LABEL: Record<RuleScope, string> = {
 export function OverviewResourcesCard(props: {
   snap: SessionSnapshot;
   onJumpStep: (stepIndex: number) => void;
-  onJumpCategory: (cat: ContextCategory) => void;
   onJumpRule: (rulePath: string) => void;
+  onFilterTool: (filter: InspectorExactFilter) => void;
   onOpenFleet: () => void;
   onToast: (msg: string) => void;
 }) {
-  const { snap, onJumpStep, onJumpCategory, onJumpRule, onOpenFleet, onToast } = props;
+  const { snap, onJumpStep, onJumpRule, onFilterTool, onOpenFleet, onToast } = props;
   const [resourcesOpen, setResourcesOpen] = useState(false);
 
   const localRef = snap.localConfigRef;
@@ -177,7 +177,7 @@ export function OverviewResourcesCard(props: {
                     type="button"
                     className="ci-res-item clickable"
                     title={sk.path ? `${sk.name}\n${sk.path}` : sk.name}
-                    onClick={() => onJumpCategory('skill')}
+                    onClick={() => onFilterTool({ kind: 'skill', name: sk.name })}
                   >
                     <div className="ci-res-main">
                       <span className="ci-res-title">{sk.name}</span>

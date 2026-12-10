@@ -671,6 +671,7 @@ export function App() {
               onJumpSpike={handleJumpSpike}
               onJumpCategory={handleJumpCategory}
               onJumpRule={handleJumpRule}
+              onFilterTool={handleFilterTool}
               onOpenFleet={() => switchTab('fleet')}
               onOpenCacheGuard={handleOpenCacheGuard}
               onToast={showToast}

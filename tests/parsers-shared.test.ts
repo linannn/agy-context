@@ -925,3 +925,11 @@ test('matchesInspectorExactFilter supports excludePending for treemap drill-down
   assert.equal(fromList.length, 3);
   assert.equal(fromTreemap.length, 2);
 });
+
+test('normalizeArgs parses stringified JSON objects and ignores non-object payloads', () => {
+  const parsedArgs = normalizeArgs('{"Path":"/tmp/demo.ts","Limit":10}');
+  assert.equal(parsedArgs.Path, '/tmp/demo.ts');
+  assert.equal(parsedArgs.Limit, 10);
+  assert.deepEqual({ ...normalizeArgs('[1,2,3]') }, {});
+  assert.deepEqual({ ...normalizeArgs('not-json') }, {});
+});

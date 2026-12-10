@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   CommandRecord,
@@ -133,12 +133,42 @@ function isDirectorySafe(p: string): boolean {
   }
 }
 
+const MAX_GIT_POINTER_BYTES = 4096;
+
+function readSmallTextFile(p: string): string | null {
+  try {
+    const st = statSync(p);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_GIT_POINTER_BYTES) return null;
+    return readFileSync(p, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function resolveWorktreeMainRepo(worktreeRoot: string, home: string): string | null {
+  const dotGitText = readSmallTextFile(join(worktreeRoot, '.git'));
+  if (!dotGitText) return null;
+  const match = dotGitText.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+  if (!match?.[1]) return null;
+  const gitDir = resolve(worktreeRoot, match[1]);
+  // Linked git worktrees always record `commondir` (submodules do not), preventing false merges.
+  const commonRaw = readSmallTextFile(join(gitDir, 'commondir'))?.trim();
+  if (!commonRaw) return null;
+  const commonDir = resolve(gitDir, commonRaw).replace(/\/+$/, '');
+  if (basename(commonDir) !== '.git' || !isDirectorySafe(commonDir)) return null;
+  const mainRepo = dirname(commonDir).replace(/\/+$/, '');
+  if (!mainRepo || mainRepo === home) return null;
+  return isDirectorySafe(mainRepo) ? mainRepo : null;
+}
+
 export function canonicalProjectPathFromWorkspaceRoot(rootPath: string): string {
   const clean = rootPath.replace(/\/+$/, '');
   if (!clean) return '';
   // An existing standalone git repo has a `.git` directory; real git worktrees use a `.git` file.
   if (isDirectorySafe(join(clean, '.git'))) return clean;
   const home = homedir().replace(/\/+$/, '');
+  const linkedMainRepo = resolveWorktreeMainRepo(clean, home);
+  if (linkedMainRepo) return linkedMainRepo;
   const segs = clean.split('/');
   for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
     const seg = segs[wtIdx];

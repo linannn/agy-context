@@ -6,11 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   analyzeConversation,
-  getLocalConfigRef,
   invalidateConversationDirCache,
   listRecentConversations,
 } from '../src/server/transcript/index.ts';
-import { normalizeArgs } from '../src/server/transcript/io.ts';
 import { buildFleetSnapshot, hasSwarmForConversation } from '../src/server/fleet/index.ts';
 import {
   ensureConversationMeta,
@@ -463,7 +461,7 @@ test('CR P1-1, P1-9, P2-3, P2-5 & P2-6: hashed Fleet ETag, rootId swarm lookup, 
   }
 });
 
-test('External CR regressions: subagent error with UUID, day-sliced session cards, swarm board sentinel, fleet RPC cache guard, JSON string args, and uppercase .MD rules', async () => {
+test('External CR regressions: subagent error with UUID, swarm board sentinel, and fleet RPC cache guard', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ctx-ext-cr-'));
   const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
@@ -515,23 +513,6 @@ test('External CR regressions: subagent error with UUID, day-sliced session card
     resetInsightsStateForTests();
     resetConversationServiceForTests();
     invalidateConversationDirCache();
-
-    // P3-7: normalizeArgs parses stringified JSON args objects
-    const parsedArgs = normalizeArgs('{"Path":"/tmp/demo.ts","Limit":10}');
-    assert.equal(parsedArgs.Path, '/tmp/demo.ts');
-    assert.equal(parsedArgs.Limit, 10);
-    assert.deepEqual({ ...normalizeArgs('[1,2,3]') }, {});
-    assert.deepEqual({ ...normalizeArgs('not-json') }, {});
-
-    // P3-8: getLocalConfigRef picks up uppercase .MD rule files
-    const wsDir = join(root, 'ws-rules');
-    mkdirSync(join(wsDir, '.agent', 'rules'), { recursive: true });
-    writeFileSync(join(wsDir, '.agent', 'rules', 'UPPER.MD'), '# Uppercase rule\nAlways verify.');
-    const cfg = getLocalConfigRef([wsDir], true);
-    assert.ok(
-      cfg.rules.some((r) => r.path.endsWith('UPPER.MD')),
-      'uppercase .MD rule file must be discovered',
-    );
 
     // P1-1: invoke_subagent with status === ERROR and a UUID in output must yield taskStatus === 'failed'
     const errParentId = 'cccc3333-3333-4333-8333-333333333333';
@@ -616,50 +597,6 @@ test('External CR regressions: subagent error with UUID, day-sliced session card
       recoveredFleet.agents.some((a) => a.id === rpcChildId),
       'fleet snapshot after RPC recovery must not serve stale 20s degraded cache',
     );
-
-    // P1-2 & CR-1: cross-day session card metrics in 'today' range match today's slice (including LLM request steps, not tool calls)
-    const crossId = '99997777-7777-4777-8777-777777777777';
-    const crossLogs = join(root, 'brain', crossId, '.system_generated', 'logs');
-    mkdirSync(crossLogs, { recursive: true });
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayIso = new Date(Math.max(todayStart.getTime() + 5_000, Date.now() - 30_000)).toISOString();
-    const yestIso = new Date(todayStart.getTime() - 12 * 3_600_000).toISOString();
-    writeFileSync(
-      join(crossLogs, 'transcript_full.jsonl'),
-      [
-        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: yestIso, content: 'yesterday heavy work' }),
-        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: yestIso, model: 'gemini-2.5-pro', input_tokens: 900_000, cache_read_tokens: 0, output_tokens: 5_000 }),
-        JSON.stringify({ step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: todayIso, content: 'today tiny follow-up' }),
-        JSON.stringify({
-          step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: todayIso, model: 'gemini-2.5-pro',
-          input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 100,
-          tool_calls: [
-            { name: 'read_file', args: { Path: '/tmp/a.ts' } },
-            { name: 'read_file', args: { Path: '/tmp/b.ts' } },
-            { name: 'read_file', args: { Path: '/tmp/c.ts' } },
-          ],
-        }),
-        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file a' }),
-        JSON.stringify({ step_index: 5, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file b' }),
-        JSON.stringify({ step_index: 6, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file c' }),
-      ].join('\n'),
-    );
-    resetInsightsStateForTests();
-    invalidateConversationDirCache();
-    const todayInsights = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
-    const crossCardToday = todayInsights.sessions.find((s) => s.id === crossId);
-    assert.ok(crossCardToday);
-    assert.equal(crossCardToday.billedTokens, 5_100, 'today session card billedTokens must reflect today slice');
-    assert.equal(crossCardToday.turns, 1, 'today session card turns must reflect today slice');
-    assert.equal(crossCardToday.steps, 1, 'today session card steps must count LLM requests, not tool/user steps');
-    assert.equal(crossCardToday.toolCalls, 3, 'today session card toolCalls must count today tools');
-    const allInsights = buildInsightsSnapshot([root], { preset: 'all' });
-    const crossCardAll = allInsights.sessions.find((s) => s.id === crossId);
-    assert.ok(crossCardAll);
-    assert.equal(crossCardAll.billedTokens, 910_100, 'all-range card keeps full lifetime billedTokens');
-    assert.equal(crossCardAll.turns, 2);
-    assert.equal(crossCardAll.steps, 2);
   } finally {
     await flushInsightsDiskCacheForTests();
     await new Promise<void>((resolve) => server.close(() => resolve()));

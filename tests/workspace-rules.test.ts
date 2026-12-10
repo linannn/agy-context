@@ -419,3 +419,19 @@ test('CR round-6 (#6): rule mtimeMs tracks same-length edits in getLocalConfigRe
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('getLocalConfigRef discovers uppercase .MD rule files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-upper-md-'));
+  try {
+    const wsDir = join(root, 'ws-rules');
+    mkdirSync(join(wsDir, '.agent', 'rules'), { recursive: true });
+    writeFileSync(join(wsDir, '.agent', 'rules', 'UPPER.MD'), '# Uppercase rule\nAlways verify.');
+    const cfg = getLocalConfigRef([wsDir], true);
+    assert.ok(
+      cfg.rules.some((r) => r.path.endsWith('UPPER.MD')),
+      'uppercase .MD rule file must be discovered',
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

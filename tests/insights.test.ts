@@ -2756,3 +2756,172 @@ test('CR round-8 (#3 & #12): shared worktrees dir keeps independent repos separa
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('buildInsightsSnapshot slices cross-day session card metrics in today range while preserving lifetime all range', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ctx-crossday-'));
+  const prevCacheDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
+  resetConversationServiceForTests();
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const crossId = '99997777-7777-4777-8777-777777777777';
+    const crossLogs = join(root, 'brain', crossId, '.system_generated', 'logs');
+    mkdirSync(crossLogs, { recursive: true });
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const todayIso = new Date(Math.max(todayStart.getTime() + 5_000, Date.now() - 30_000)).toISOString();
+    const yestIso = new Date(todayStart.getTime() - 12 * 3_600_000).toISOString();
+    writeFileSync(
+      join(crossLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: yestIso, content: 'yesterday heavy work' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: yestIso, model: 'gemini-2.5-pro', input_tokens: 900_000, cache_read_tokens: 0, output_tokens: 5_000 }),
+        JSON.stringify({ step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: todayIso, content: 'today tiny follow-up' }),
+        JSON.stringify({
+          step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: todayIso, model: 'gemini-2.5-pro',
+          input_tokens: 4_000, cache_read_tokens: 1_000, output_tokens: 100,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/tmp/a.ts' } },
+            { name: 'read_file', args: { Path: '/tmp/b.ts' } },
+            { name: 'read_file', args: { Path: '/tmp/c.ts' } },
+          ],
+        }),
+        JSON.stringify({ step_index: 4, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file a' }),
+        JSON.stringify({ step_index: 5, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file b' }),
+        JSON.stringify({ step_index: 6, type: 'GENERIC', status: 'DONE', created_at: todayIso, content: 'file c' }),
+      ].join('\n'),
+    );
+
+    const todayInsights = buildInsightsSnapshot([root], { preset: 'today', forceRefresh: true });
+    const crossCardToday = todayInsights.sessions.find((s) => s.id === crossId);
+    assert.ok(crossCardToday);
+    assert.equal(crossCardToday.billedTokens, 5_100, 'today session card billedTokens must reflect today slice');
+    assert.equal(crossCardToday.turns, 1, 'today session card turns must reflect today slice');
+    assert.equal(crossCardToday.steps, 1, 'today session card steps must count LLM requests, not tool/user steps');
+    assert.equal(crossCardToday.toolCalls, 3, 'today session card toolCalls must count today tools');
+
+    const allInsights = buildInsightsSnapshot([root], { preset: 'all' });
+    const crossCardAll = allInsights.sessions.find((s) => s.id === crossId);
+    assert.ok(crossCardAll);
+    assert.equal(crossCardAll.billedTokens, 910_100, 'all-range card keeps full lifetime billedTokens');
+    assert.equal(crossCardAll.turns, 2);
+    assert.equal(crossCardAll.steps, 2);
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    if (prevCacheDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevCacheDir;
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sibling Git worktree merges into main repo project in Insights while submodule stays separate', async () => {
+  const root = mkdtempSync(join(process.cwd(), '.agy-test-wt-sibling-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
+  process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
+  resetConversationServiceForTests();
+  resetInsightsStateForTests();
+  invalidateConversationDirCache();
+
+  try {
+    const mainRepo = join(root, 'my-repo');
+    const siblingWt = join(root, 'my-repo-feat');
+    const relWt = join(root, 'my-repo-rel');
+    const subMod = join(mainRepo, 'vendor', 'lib-a');
+
+    mkdirSync(join(mainRepo, '.git', 'worktrees', 'my-repo-feat'), { recursive: true });
+    mkdirSync(join(mainRepo, '.git', 'worktrees', 'my-repo-rel'), { recursive: true });
+    mkdirSync(join(mainRepo, '.git', 'modules', 'lib-a'), { recursive: true });
+    writeFileSync(join(mainRepo, '.git', 'worktrees', 'my-repo-feat', 'commondir'), '../..\n');
+    writeFileSync(join(mainRepo, '.git', 'worktrees', 'my-repo-rel', 'commondir'), '../..\n');
+    writeFileSync(join(mainRepo, 'index.ts'), 'export const main = 1;\n');
+
+    mkdirSync(siblingWt, { recursive: true });
+    writeFileSync(join(siblingWt, '.git'), `gitdir: ${join(mainRepo, '.git', 'worktrees', 'my-repo-feat')}\n`);
+    writeFileSync(join(siblingWt, 'index.ts'), 'export const wt = 2;\n');
+
+    mkdirSync(relWt, { recursive: true });
+    writeFileSync(join(relWt, '.git'), 'gitdir: ../my-repo/.git/worktrees/my-repo-rel\n');
+    writeFileSync(join(relWt, 'index.ts'), 'export const rel = 3;\n');
+
+    // Submodule uses `.git` file without `commondir` and must NOT collapse into parent repo
+    mkdirSync(subMod, { recursive: true });
+    writeFileSync(join(subMod, '.git'), 'gitdir: ../../.git/modules/lib-a\n');
+    writeFileSync(join(subMod, 'index.ts'), 'export const sub = 4;\n');
+
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(mainRepo), mainRepo);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(siblingWt), mainRepo);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(relWt), mainRepo);
+    assert.equal(canonicalProjectPathFromWorkspaceRoot(subMod), subMod);
+
+    const appData = join(root, 'app');
+    const now = Date.now();
+    const iso = (offsetMs: number) => new Date(now - offsetMs).toISOString();
+    const writeSession = (convId: string, filePath: string, inputTokens: number) => {
+      const dir = join(appData, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'transcript.jsonl'),
+        [
+          { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: iso(30_000), content: 'read file' },
+          {
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: iso(29_000),
+            model: 'gemini-3-pro',
+            input_tokens: inputTokens,
+            output_tokens: 10,
+            tool_calls: [{ name: 'read_file', args: { Path: filePath } }],
+          },
+          { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: iso(29_000), content: 'ok' },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+      );
+    };
+
+    const mainConv = 'bbbb9999-9999-4999-8999-000000000001';
+    const wtConv = 'bbbb9999-9999-4999-8999-000000000002';
+    writeSession(mainConv, join(mainRepo, 'index.ts'), 100);
+    writeSession(wtConv, join(siblingWt, 'index.ts'), 200);
+
+    let ins = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });
+    for (let attempt = 0; attempt < 20 && ins.backfill.running; attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+      ins = buildInsightsSnapshot([appData], { preset: '7d' });
+    }
+
+    assert.equal(ins.projects.length, 1, 'main repo and sibling worktree must merge into a single project');
+    assert.equal(ins.projects[0].key, mainRepo);
+    assert.equal(ins.projects[0].name, 'my-repo');
+    assert.equal(ins.projects[0].sessions, 2);
+    assert.equal(ins.projects[0].tokens, 320);
+
+    const mainSess = ins.sessions.find((s) => s.id === mainConv);
+    const wtSess = ins.sessions.find((s) => s.id === wtConv);
+    assert.ok(mainSess && wtSess);
+    assert.equal(mainSess.projectKey, mainRepo);
+    assert.equal(wtSess.projectKey, mainRepo);
+    assert.equal(mainSess.project, 'my-repo');
+    assert.equal(wtSess.project, 'my-repo');
+  } finally {
+    await flushInsightsDiskCacheForTests();
+    resetInsightsStateForTests();
+    resetConversationServiceForTests();
+    if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

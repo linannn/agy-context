@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { CacheGuardSettings, ContextCategory, SessionSnapshot } from '../../shared/types.ts';
+import type { InspectorExactFilter } from '../../shared/assemble.ts';
 import {
   accumulateRequestBreakdown,
   CATS,
@@ -77,6 +78,7 @@ export function OverviewTab(props: {
   onJumpSpike: (stepIndex: number) => void;
   onJumpCategory: (cat: OverviewBucketKey, scope?: 'active' | 'all') => void;
   onJumpRule: (rulePath: string) => void;
+  onFilterTool: (filter: InspectorExactFilter) => void;
   onOpenFleet: () => void;
   onOpenCacheGuard: () => void;
   onToast: (msg: string) => void;
@@ -90,6 +92,7 @@ export function OverviewTab(props: {
     onJumpSpike,
     onJumpCategory,
     onJumpRule,
+    onFilterTool,
     onOpenFleet,
     onOpenCacheGuard,
     onToast,
@@ -550,8 +553,8 @@ export function OverviewTab(props: {
       <OverviewResourcesCard
         snap={snap}
         onJumpStep={onJumpStep}
-        onJumpCategory={onJumpCategory}
         onJumpRule={onJumpRule}
+        onFilterTool={onFilterTool}
         onOpenFleet={onOpenFleet}
         onToast={onToast}
       />

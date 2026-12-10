@@ -187,8 +187,8 @@ async function ensureConversationMeta(convId, timeoutMs = 800, force = false) {
   try {
     return await Promise.race([
       p,
-      new Promise((resolve) => {
-        timer = setTimeout(() => resolve(metaCache.get(convId) || null), timeoutMs);
+      new Promise((resolve2) => {
+        timer = setTimeout(() => resolve2(metaCache.get(convId) || null), timeoutMs);
       })
     ]);
   } finally {
@@ -271,8 +271,8 @@ async function ensureConversationList(force = false, timeoutMs = 800) {
   try {
     await Promise.race([
       p,
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
+      new Promise((resolve2) => {
+        timer = setTimeout(resolve2, timeoutMs);
       })
     ]);
   } finally {
@@ -1057,7 +1057,7 @@ function listRecentConversations(appDataDirs, limit = 25) {
 // src/server/workspaceConfig.ts
 import { closeSync as closeSync2, existsSync as existsSync2, openSync as openSync2, readdirSync as readdirSync3, readFileSync as readFileSync2, readSync as readSync2, realpathSync, statSync as statSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename3, dirname as dirname2, isAbsolute, join as join4, relative } from "node:path";
+import { basename as basename3, dirname as dirname2, isAbsolute, join as join4, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 var LOCAL_CONFIG_TTL_MS = 3e4;
 var HOST_RULE_MAX_INLINE_BYTES = 24e3;
@@ -1159,11 +1159,37 @@ function isDirectorySafe(p) {
     return false;
   }
 }
+var MAX_GIT_POINTER_BYTES = 4096;
+function readSmallTextFile(p) {
+  try {
+    const st = statSync3(p);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_GIT_POINTER_BYTES) return null;
+    return readFileSync2(p, "utf8");
+  } catch {
+    return null;
+  }
+}
+function resolveWorktreeMainRepo(worktreeRoot, home) {
+  const dotGitText = readSmallTextFile(join4(worktreeRoot, ".git"));
+  if (!dotGitText) return null;
+  const match = dotGitText.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+  if (!match?.[1]) return null;
+  const gitDir = resolve(worktreeRoot, match[1]);
+  const commonRaw = readSmallTextFile(join4(gitDir, "commondir"))?.trim();
+  if (!commonRaw) return null;
+  const commonDir = resolve(gitDir, commonRaw).replace(/\/+$/, "");
+  if (basename3(commonDir) !== ".git" || !isDirectorySafe(commonDir)) return null;
+  const mainRepo = dirname2(commonDir).replace(/\/+$/, "");
+  if (!mainRepo || mainRepo === home) return null;
+  return isDirectorySafe(mainRepo) ? mainRepo : null;
+}
 function canonicalProjectPathFromWorkspaceRoot(rootPath) {
   const clean = rootPath.replace(/\/+$/, "");
   if (!clean) return "";
   if (isDirectorySafe(join4(clean, ".git"))) return clean;
   const home = homedir2().replace(/\/+$/, "");
+  const linkedMainRepo = resolveWorktreeMainRepo(clean, home);
+  if (linkedMainRepo) return linkedMainRepo;
   const segs = clean.split("/");
   for (let wtIdx = segs.length - 2; wtIdx > 1; wtIdx--) {
     const seg = segs[wtIdx];
@@ -7874,11 +7900,11 @@ async function writeDiskPrefsAtomically(path, payload) {
   }
 }
 function scheduleDiskWrite(payload) {
-  return new Promise((resolve) => {
+  return new Promise((resolve2) => {
     if (diskWritePending) {
       diskWritePending.resolve(false);
     }
-    diskWritePending = { path: prefsFilePath(), payload, resolve };
+    diskWritePending = { path: prefsFilePath(), payload, resolve: resolve2 };
     if (diskWriteInFlight2) return;
     diskWriteInFlight2 = true;
     let run;
@@ -7949,7 +7975,7 @@ var diskWriteInFlight3 = false;
 var diskWritePending2 = null;
 var diskWritePromise3 = null;
 function defaultExec(bin, args, timeoutMs) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     execFile(
       bin,
       [...args],
@@ -7967,7 +7993,7 @@ function defaultExec(bin, args, timeoutMs) {
           reject(err);
           return;
         }
-        resolve({ stdout: String(stdout || ""), stderr: String(stderr || "") });
+        resolve2({ stdout: String(stdout || ""), stderr: String(stderr || "") });
       }
     );
   });
