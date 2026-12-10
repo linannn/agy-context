@@ -1665,9 +1665,12 @@ test('CR round-7 (#6): canceled PLANNER_RESPONSE marks subagent killed/task fail
 
 test('CR round-8 (#7): receiver-only Fleet parses wrapped host SYSTEM_MESSAGE reports and ignores body mentions', async () => {
   const root = mkdtempSync(join(process.cwd(), '.agy-test-cr8-fleet-'));
+  const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   const prevLs = process.env.ANTIGRAVITY_LS_ADDRESS;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = join(root, 'cache');
   process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:1';
   resetConversationServiceForTests();
+  resetInsightsStateForTests();
   invalidateConversationDirCache();
 
   try {
@@ -1732,9 +1735,12 @@ test('CR round-8 (#7): receiver-only Fleet parses wrapped host SYSTEM_MESSAGE re
     assert.equal(reports[0].toId, parentId);
     assert.equal(reports[0].text, 'verification done');
   } finally {
+    resetInsightsStateForTests();
     if (prevLs === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
     else process.env.ANTIGRAVITY_LS_ADDRESS = prevLs;
     resetConversationServiceForTests();
+    if (prevDataDir === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevDataDir;
     rmSync(root, { recursive: true, force: true });
   }
 });
