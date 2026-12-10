@@ -236,7 +236,7 @@ export async function buildFleetSnapshot(
       if (!parentId && !isKnownTopLevelConversation(cur)) {
         const curAppData = locateAppData(appDataDirs, cur);
         if (curAppData) parentId = peekConversationSubagentInfo(curAppData, cur).parentId;
-        if (!parentId) parentId = resolveParentIdFromLedger(cur, appDataDirs);
+        if (!parentId) parentId = resolveParentIdFromLedger(cur);
       }
       if (!parentId || !ID_RE.test(parentId) || seen.has(parentId)) break;
       discoveredParents.set(cur, parentId);

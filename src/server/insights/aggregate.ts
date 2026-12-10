@@ -224,8 +224,8 @@ export function aggregateInsightsRange(params: {
     const meta = isDeleted ? undefined : convMetaMap.get(s.id);
     const running = !isDeleted && meta?.runState === 'RUN_STATE_RUNNING';
     const archived = !isDeleted && meta?.archived === true;
-    // Tradeoff: re-canonicalizing `s.projectPath` lets pre-canonical v12 cache entries upgrade
-    // in place without a v13 migration; a deleted `.worktrees/<topic>` submodule may therefore
+    // Tradeoff: re-canonicalizing `s.projectPath` lets pre-canonical cache entries upgrade in place
+    // without bumping `INDEX_CALC_VERSION`; a deleted `.worktrees/<topic>` submodule may therefore
     // fall back to its parent repo via the `.worktrees` path heuristic.
     const rawProj = resolveProjectDisplay(meta?.projectId || s.projectId, s.projectPath || s.workspaceRoot);
     const proj =

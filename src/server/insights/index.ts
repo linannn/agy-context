@@ -35,6 +35,8 @@ import {
   peekConversationSubagentInfo,
 } from '../transcript/index.ts';
 import {
+  CACHE_FORMAT_VERSION,
+  INDEX_CALC_VERSION,
   isPlainObj,
   resolveRange,
   sanitizeLoadedSession,
@@ -65,89 +67,49 @@ const backfillState = {
   loadedDisk: false,
 };
 
-function cacheFilePath(version: 7 | 8 | 9 | 10 | 11 | 12 = 12): string {
+function cacheFilePath(): string {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join(homedir(), '.cache', 'agy-context');
-  return join(dir, `insights-cache.v${version}.json`);
+  return join(dir, 'insights-cache.json');
 }
 
-const pendingLegacyMigration = new Map<string, IndexedSessionSummary>();
-let diskSaveDeferredForLegacy = false;
-
-function reconcilePendingLegacyMigration(
-  appDataDirs: readonly string[],
-  allDiskIds?: ReadonlySet<string>,
-  nowMs = Date.now(),
+function isFreshLiveEntry(
+  entry: IndexedSessionSummary | undefined,
+  mtime: number,
+  size: number,
 ): boolean {
-  if (pendingLegacyMigration.size === 0 || !areBrainsReadable(appDataDirs)) return false;
-  let changed = false;
-  for (const [id, clean] of pendingLegacyMigration.entries()) {
-    if (indexMap.has(id)) continue;
-    if (allDiskIds?.has(id) || appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) continue;
-    clean.deletedAt = nowMs;
-    clean.lastUser = '';
-    clean.firstSnippet = '';
-    setIndexMapEntry(id, clean);
-    changed = true;
-  }
-  pendingLegacyMigration.clear();
-  const wasDeferred = diskSaveDeferredForLegacy;
-  diskSaveDeferredForLegacy = false;
-  return changed || wasDeferred;
+  return Boolean(
+    entry &&
+      !entry.deletedAt &&
+      entry.v === INDEX_CALC_VERSION &&
+      entry.mtime === mtime &&
+      entry.size === size,
+  );
 }
 
-function loadDiskCacheOnce(appDataDirs?: readonly string[]): void {
-  if (backfillState.loadedDisk) {
-    if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
-      saveDiskCache();
-    }
-    return;
+function countIndexedSessions(discovered: ReadonlyArray<{ id: string }>): number {
+  let count = 0;
+  for (const d of discovered) {
+    const h = indexMap.get(d.id);
+    if (h && !h.deletedAt && h.v === INDEX_CALC_VERSION) count++;
   }
+  return count;
+}
+
+function loadDiskCacheOnce(): void {
+  if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath(12);
+  const p = cacheFilePath();
   try {
-    if (existsSync(p)) {
-      const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
-      if (parsed?.version === 12 && isPlainObj(parsed.sessions)) {
-        for (const [id, entry] of Object.entries(parsed.sessions)) {
-          if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry);
-          if (clean) indexMap.set(id, clean);
-        }
-      }
-      return;
-    }
-    // Preserve deleted-session ledger when upgrading from v11..v7 -> v12 (including sessions deleted
-    // between restarts before the old version marked deletedAt); live sessions rebuild via backfill
-    // so checkpoint billing and timed-output speed metrics are recomputed consistently.
-    for (const legacyVer of [11, 10, 9, 8, 7] as const) {
-      const legacyPath = cacheFilePath(legacyVer);
-      if (!existsSync(legacyPath)) continue;
-      try {
-        const legacy = JSON.parse(readFileSync(legacyPath, 'utf-8')) as { version?: number; sessions?: unknown };
-        if (legacy?.version !== legacyVer || !isPlainObj(legacy.sessions)) continue;
-        let migrated = 0;
-        for (const [id, entry] of Object.entries(legacy.sessions)) {
-          if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, legacyVer <= 10, true);
-          if (!clean) continue;
-          if (clean.deletedAt && clean.deletedAt > 0) {
-            indexMap.set(id, clean);
-            migrated++;
-          } else {
-            pendingLegacyMigration.set(id, clean);
-          }
-        }
-        if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
-          migrated++;
-        }
-        if (migrated > 0) saveDiskCache();
-        return;
-      } catch {
-        // corrupted newer legacy cache -> fall through to older legacy version if present
-      }
+    if (!existsSync(p)) return;
+    const parsed = JSON.parse(readFileSync(p, 'utf-8')) as DiskCachePayload;
+    if (parsed?.format !== CACHE_FORMAT_VERSION || !isPlainObj(parsed.sessions)) return;
+    for (const [id, entry] of Object.entries(parsed.sessions)) {
+      if (isUnsafeObjectKey(id)) continue;
+      const clean = sanitizeLoadedSession(id, entry);
+      if (clean) indexMap.set(id, clean);
     }
   } catch {
-    // ignore corrupted cache
+    // ignore corrupted cache; live sessions rebuild cleanly from disk transcripts
   }
 }
 
@@ -202,7 +164,7 @@ export function summarizeSessionSubagentUsage(
   rootSnap: IndexableSessionSnapshot,
 ): SubagentUsageSummary | undefined {
   if (!rootId || !ID_RE.test(rootId) || isUnsafeObjectKey(rootId)) return undefined;
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   return summarizeSessionSubagentUsageFromLedger(appDataDirs, rootId, rootSnap, indexMap);
 }
 
@@ -210,9 +172,9 @@ export function summarizeSessionSubagentUsage(
  * Look up a session's parent conversation ID from the persisted Insights ledger
  * (used as offline fallback when ConversationService metadata lacks parentConversationId).
  */
-export function resolveParentIdFromLedger(convId: string, appDataDirs?: readonly string[]): string {
+export function resolveParentIdFromLedger(convId: string): string {
   if (!convId || !ID_RE.test(convId) || isUnsafeObjectKey(convId)) return '';
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   const self = indexMap.get(convId);
   const direct = sanitizeParentId(self?.parentId, convId);
   if (direct) return direct;
@@ -237,11 +199,6 @@ function isKnownFailedIndex(id: string, mtime: number, size: number): boolean {
 }
 
 function flushDiskCache(targetPath?: string): void {
-  if (pendingLegacyMigration.size > 0) {
-    // Do not write a partial v12 file before unreconciled legacy entries are checked against readable brain dirs
-    diskSaveDeferredForLegacy = true;
-    return;
-  }
   const p = targetPath || cacheFilePath();
   if (diskWriteInFlight) {
     diskWritePendingPath = p;
@@ -267,7 +224,7 @@ function flushDiskCache(targetPath?: string): void {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 12, sessions });
+    const payload = JSON.stringify({ format: CACHE_FORMAT_VERSION, sessions });
     const run = writeFile(tmp, payload, { encoding: 'utf-8', mode: 0o600 })
       .then(() => rename(tmp, p))
       .catch(() => unlink(tmp).catch(() => {}))
@@ -300,10 +257,6 @@ export async function flushInsightsDiskCacheForTests(): Promise<void> {
 }
 
 function saveDiskCache(delayMs = 50): void {
-  if (pendingLegacyMigration.size > 0) {
-    diskSaveDeferredForLegacy = true;
-    return;
-  }
   // Capture target cache path synchronously so tests restoring env vars cannot redirect a delayed write onto host cache
   pendingSavePath = cacheFilePath();
   const nextDue = Date.now() + delayMs;
@@ -338,8 +291,6 @@ export function resetInsightsStateForTests(): void {
   pendingSavePath = null;
   diskWritePendingPath = null;
   indexMap.clear();
-  pendingLegacyMigration.clear();
-  diskSaveDeferredForLegacy = false;
   failedIndexMap.clear();
   subagentHintCache.clear();
   clearSubagentUsageCacheForTests();
@@ -383,7 +334,7 @@ function indexSingleSession(
   force = false,
 ): IndexedSessionSummary | null {
   const existing = indexMap.get(id);
-  if (!force && existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+  if (!force && existing && isFreshLiveEntry(existing, mtime, size)) {
     return existing;
   }
 
@@ -408,12 +359,11 @@ export function syncSessionIntoInsights(
   snap: IndexableSessionSnapshot,
   mtime: number,
   size: number,
-  appDataDirs?: readonly string[],
 ): void {
   if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   const existing = indexMap.get(id);
-  if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+  if (existing && isFreshLiveEntry(existing, mtime, size)) {
     const meta = peekCachedConvMeta(id);
     const freshWsRoot = snap.summary.workspaceRoot || undefined;
     const existingWsGone = Boolean(existing.workspaceRoot && !existsSync(existing.workspaceRoot));
@@ -499,7 +449,7 @@ function reconcileDeletedSessions(
   nowMs = Date.now(),
 ): boolean {
   if (!areBrainsReadable(appDataDirs)) return false;
-  let changed = reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs);
+  let changed = false;
   for (const [id, s] of indexMap.entries()) {
     if (!allDiskIds.has(id)) {
       // Double-check live transcript on disk in case recentDirCache is momentarily stale
@@ -535,7 +485,7 @@ export function triggerInsightsBackfill(
   force = false,
   skipIds?: ReadonlySet<string>,
 ): void {
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   if (force) {
     if (!skipIds?.size) {
       failedIndexMap.clear();
@@ -574,7 +524,7 @@ export function triggerInsightsBackfill(
     if (skipIds?.has(d.id)) continue;
     if (!force && isKnownFailedIndex(d.id, d.mtime, d.size)) continue;
     const hit = indexMap.get(d.id);
-    const isStale = force || !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
+    const isStale = force || !isFreshLiveEntry(hit, d.mtime, d.size);
     if (isStale) {
       workItems.push({ item: d, seedOnly: false });
     } else if (needCompactionSeed && hit && !hit.deletedAt && !hit.isSubagent && hit.compactions > 0) {
@@ -583,7 +533,7 @@ export function triggerInsightsBackfill(
   }
 
   if (workItems.length === 0) {
-    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+    backfillState.indexed = countIndexedSessions(discovered);
     backfillState.lastUpdated = Date.now();
     if (deletedChanged) saveDiskCache();
     if (needCompactionSeed) markCompactionHistorySeeded();
@@ -626,7 +576,7 @@ export function triggerInsightsBackfill(
       }
       if (myGen !== backfillGen) return;
       cursor = end;
-      backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+      backfillState.indexed = countIndexedSessions(discovered);
       backfillState.lastUpdated = Date.now();
 
       if (cursor < workItems.length) {
@@ -662,7 +612,7 @@ export function buildInsightsSnapshot(
   } = {},
 ): InsightsSnapshot {
   const now = new Date();
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   const force = opts.forceRefresh === true;
   if (force) {
     invalidateConversationDirCache();
@@ -681,7 +631,7 @@ export function buildInsightsSnapshot(
   for (const item of discovered) {
     if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
     const hit = indexMap.get(item.id);
-    if (force || !hit || Boolean(hit.deletedAt) || hit.mtime !== item.mtime || hit.size !== item.size) {
+    if (force || !isFreshLiveEntry(hit, item.mtime, item.size)) {
       if (quickIndexed < 4) {
         try {
           const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
@@ -758,7 +708,7 @@ export function buildInsightsSnapshot(
 
   if (cacheDirty) saveDiskCache();
 
-  const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
+  const indexedCount = countIndexedSessions(discovered);
   backfillState.indexed = indexedCount;
 
   return {

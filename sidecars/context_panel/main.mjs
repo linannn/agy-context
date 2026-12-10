@@ -4739,6 +4739,8 @@ function loadStepDetail(appData, convId, stepIndex) {
 
 // src/server/insights/schema.ts
 var DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+var CACHE_FORMAT_VERSION = 1;
+var INDEX_CALC_VERSION = 1;
 function emptyBilledSlices() {
   return {
     system: 0,
@@ -4810,30 +4812,23 @@ var BREAKDOWN_KEYS = [
 function isFiniteNum(v) {
   return typeof v === "number" && Number.isFinite(v);
 }
-function sanitizeModelsMap(raw, allowLegacyFields = false, allowLegacyTimedOutput = false) {
+function sanitizeModelsMap(raw) {
   if (!isPlainObj(raw)) return null;
   const out = /* @__PURE__ */ Object.create(null);
   for (const [k, v] of Object.entries(raw)) {
     if (isUnsafeObjectKey(k)) continue;
     if (!isPlainObj(v)) return null;
-    if (typeof v.shortName !== "string" || !isFiniteNum(v.tokens) || !isFiniteNum(v.outputTokens) || !isFiniteNum(v.llmMs) || !isFiniteNum(v.calls)) {
-      return null;
-    }
-    const inputTokens = v.inputTokens === void 0 && allowLegacyFields ? 0 : isFiniteNum(v.inputTokens) ? v.inputTokens : NaN;
-    const cacheReadTokens = v.cacheReadTokens === void 0 && allowLegacyFields ? 0 : isFiniteNum(v.cacheReadTokens) ? v.cacheReadTokens : NaN;
-    const thinkingTokens = v.thinkingTokens === void 0 && allowLegacyFields ? 0 : isFiniteNum(v.thinkingTokens) ? v.thinkingTokens : NaN;
-    const timedOutputTokens = v.timedOutputTokens === void 0 && allowLegacyTimedOutput ? v.outputTokens : isFiniteNum(v.timedOutputTokens) ? v.timedOutputTokens : NaN;
-    if (!isFiniteNum(inputTokens) || !isFiniteNum(cacheReadTokens) || !isFiniteNum(thinkingTokens) || !isFiniteNum(timedOutputTokens)) {
+    if (typeof v.shortName !== "string" || !isFiniteNum(v.tokens) || !isFiniteNum(v.inputTokens) || !isFiniteNum(v.cacheReadTokens) || !isFiniteNum(v.outputTokens) || !isFiniteNum(v.timedOutputTokens) || !isFiniteNum(v.thinkingTokens) || !isFiniteNum(v.llmMs) || !isFiniteNum(v.calls)) {
       return null;
     }
     out[k] = {
       shortName: v.shortName,
       tokens: v.tokens,
-      inputTokens,
-      cacheReadTokens,
+      inputTokens: v.inputTokens,
+      cacheReadTokens: v.cacheReadTokens,
       outputTokens: v.outputTokens,
-      timedOutputTokens,
-      thinkingTokens,
+      timedOutputTokens: v.timedOutputTokens,
+      thinkingTokens: v.thinkingTokens,
       llmMs: v.llmMs,
       calls: v.calls
     };
@@ -4851,8 +4846,7 @@ function sanitizeBilledSlices(raw) {
   return out;
 }
 var CACHE_SURVIVAL_FAMILY_SET = new Set(CACHE_SURVIVAL_FAMILIES);
-function sanitizeCacheSurvivalMap(raw, allowMissing = false) {
-  if (raw === void 0) return allowMissing ? /* @__PURE__ */ Object.create(null) : null;
+function sanitizeCacheSurvivalMap(raw) {
   if (!isPlainObj(raw)) return null;
   const out = /* @__PURE__ */ Object.create(null);
   for (const [fam, bucketsRaw] of Object.entries(raw)) {
@@ -4904,14 +4898,13 @@ function sanitizeBreakdown(raw) {
   }
   return out;
 }
-function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, allowLegacyModelFields = false, allowLegacyTimedOutput = false) {
+function sanitizeLoadedSession(expectedId, raw) {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
-  if (!isFiniteNum(raw.mtime) || !isFiniteNum(raw.size) || !isFiniteNum(raw.createdAt) || !isFiniteNum(raw.updatedAt) || !isFiniteNum(raw.turns) || !isFiniteNum(raw.steps) || !isFiniteNum(raw.billedTokens) || !isFiniteNum(raw.inputTokens) || !isFiniteNum(raw.cacheReadTokens) || !isFiniteNum(raw.outputTokens) || !isFiniteNum(raw.currentPromptTokens) || !isFiniteNum(raw.contextWindow) || !isFiniteNum(raw.cacheHitRate) || !isFiniteNum(raw.compactions) || !isFiniteNum(raw.activeMs) || !isFiniteNum(raw.llmMs) || !isFiniteNum(raw.toolBusyMs) || !isFiniteNum(raw.overheadMs) || !isFiniteNum(raw.idleCarvedMs) || !isFiniteNum(raw.wallMs) || !isFiniteNum(raw.llmCalls) || !isFiniteNum(raw.toolCalls)) {
+  if (!isFiniteNum(raw.v) || !Number.isInteger(raw.v) || raw.v < 0) return null;
+  if (!isFiniteNum(raw.mtime) || !isFiniteNum(raw.size) || !isFiniteNum(raw.createdAt) || !isFiniteNum(raw.updatedAt) || !isFiniteNum(raw.turns) || !isFiniteNum(raw.steps) || !isFiniteNum(raw.billedTokens) || !isFiniteNum(raw.inputTokens) || !isFiniteNum(raw.cacheReadTokens) || !isFiniteNum(raw.outputTokens) || !isFiniteNum(raw.timedOutputTokens) || !isFiniteNum(raw.currentPromptTokens) || !isFiniteNum(raw.contextWindow) || !isFiniteNum(raw.cacheHitRate) || !isFiniteNum(raw.compactions) || !isFiniteNum(raw.activeMs) || !isFiniteNum(raw.llmMs) || !isFiniteNum(raw.toolBusyMs) || !isFiniteNum(raw.overheadMs) || !isFiniteNum(raw.idleCarvedMs) || !isFiniteNum(raw.wallMs) || !isFiniteNum(raw.llmCalls) || !isFiniteNum(raw.toolCalls)) {
     return null;
   }
-  const sessionTimedOutput = raw.timedOutputTokens === void 0 && allowLegacyTimedOutput ? raw.outputTokens : isFiniteNum(raw.timedOutputTokens) ? raw.timedOutputTokens : NaN;
-  if (!isFiniteNum(sessionTimedOutput)) return null;
   if (typeof raw.model !== "string" || typeof raw.shortModel !== "string" || typeof raw.lastUser !== "string" || typeof raw.firstSnippet !== "string") {
     return null;
   }
@@ -4959,11 +4952,9 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, al
   const daily = /* @__PURE__ */ Object.create(null);
   for (const [day, d] of Object.entries(raw.daily)) {
     if (!isValidDateKey(day) || !isPlainObj(d)) return null;
-    if (!isFiniteNum(d.billedTokens) || !isFiniteNum(d.inputTokens) || !isFiniteNum(d.cacheReadTokens) || !isFiniteNum(d.outputTokens) || !isFiniteNum(d.turns) || !isFiniteNum(d.userTurns) || !isFiniteNum(d.toolCalls) || !isFiniteNum(d.llmCalls) || !isFiniteNum(d.compactions) || !isFiniteNum(d.activeMs) || !isFiniteNum(d.llmMs) || !isFiniteNum(d.toolBusyMs) || !isFiniteNum(d.overheadMs) || !isFiniteNum(d.idleCarvedMs) || !isFiniteNum(d.wallMs)) {
+    if (!isFiniteNum(d.billedTokens) || !isFiniteNum(d.inputTokens) || !isFiniteNum(d.cacheReadTokens) || !isFiniteNum(d.outputTokens) || !isFiniteNum(d.timedOutputTokens) || !isFiniteNum(d.turns) || !isFiniteNum(d.userTurns) || !isFiniteNum(d.toolCalls) || !isFiniteNum(d.llmCalls) || !isFiniteNum(d.compactions) || !isFiniteNum(d.activeMs) || !isFiniteNum(d.llmMs) || !isFiniteNum(d.toolBusyMs) || !isFiniteNum(d.overheadMs) || !isFiniteNum(d.idleCarvedMs) || !isFiniteNum(d.wallMs)) {
       return null;
     }
-    const dayTimedOutput = d.timedOutputTokens === void 0 && allowLegacyTimedOutput ? d.outputTokens : isFiniteNum(d.timedOutputTokens) ? d.timedOutputTokens : NaN;
-    if (!isFiniteNum(dayTimedOutput)) return null;
     const daySlices = sanitizeBilledSlices(d.billedSlices);
     const daySkills = sanitizeNumMapStrict(d.skills);
     const daySkillTokens = sanitizeNumMapStrict(d.skillTokens);
@@ -4971,8 +4962,8 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, al
     const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
-    const dayModels = sanitizeModelsMap(d.models, allowLegacyModelFields, allowLegacyTimedOutput);
-    const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
+    const dayModels = sanitizeModelsMap(d.models);
+    const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival);
     if (!daySlices || !daySkills || !daySkillTokens || !dayTools || !dayToolTokens || !dayCmds || !dayCmdDurationMs || !dayModels || !daySurvival) {
       return null;
     }
@@ -4981,7 +4972,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, al
       inputTokens: d.inputTokens,
       cacheReadTokens: d.cacheReadTokens,
       outputTokens: d.outputTokens,
-      timedOutputTokens: dayTimedOutput,
+      timedOutputTokens: d.timedOutputTokens,
       turns: d.turns,
       userTurns: d.userTurns,
       toolCalls: d.toolCalls,
@@ -5011,11 +5002,12 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, al
     if (!isFiniteNum(h.billedTokens) || !isFiniteNum(h.turns) || !isFiniteNum(h.toolCalls)) return null;
     hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
-  const models = sanitizeModelsMap(raw.models, allowLegacyModelFields, allowLegacyTimedOutput);
-  const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
+  const models = sanitizeModelsMap(raw.models);
+  const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival);
   if (!models || !cacheSurvival) return null;
   const deletedAt = typeof raw.deletedAt === "number" && raw.deletedAt > 0 ? raw.deletedAt : void 0;
   return {
+    v: raw.v,
     id: raw.id,
     mtime: raw.mtime,
     size: raw.size,
@@ -5029,7 +5021,7 @@ function sanitizeLoadedSession(expectedId, raw, allowMissingSurvival = false, al
     inputTokens: raw.inputTokens,
     cacheReadTokens: raw.cacheReadTokens,
     outputTokens: raw.outputTokens,
-    timedOutputTokens: sessionTimedOutput,
+    timedOutputTokens: raw.timedOutputTokens,
     currentPromptTokens: raw.currentPromptTokens,
     contextWindow: raw.contextWindow,
     cacheHitRate: raw.cacheHitRate,
@@ -5787,6 +5779,7 @@ function buildIndexedSummaryFromSnap(appData, id, snap, mtime, size, existing) {
   const projectName = proj.id !== "__unlinked__" ? proj.name : existing?.projectName;
   const projectPath = proj.path || existing?.projectPath || wsRoot || void 0;
   return {
+    v: INDEX_CALC_VERSION,
     id,
     mtime,
     size,
@@ -6866,75 +6859,35 @@ var backfillState = {
   lastUpdated: 0,
   loadedDisk: false
 };
-function cacheFilePath(version = 12) {
+function cacheFilePath() {
   const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || join9(homedir5(), ".cache", "agy-context");
-  return join9(dir, `insights-cache.v${version}.json`);
+  return join9(dir, "insights-cache.json");
 }
-var pendingLegacyMigration = /* @__PURE__ */ new Map();
-var diskSaveDeferredForLegacy = false;
-function reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs = Date.now()) {
-  if (pendingLegacyMigration.size === 0 || !areBrainsReadable(appDataDirs)) return false;
-  let changed = false;
-  for (const [id, clean] of pendingLegacyMigration.entries()) {
-    if (indexMap.has(id)) continue;
-    if (allDiskIds?.has(id) || appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) continue;
-    clean.deletedAt = nowMs;
-    clean.lastUser = "";
-    clean.firstSnippet = "";
-    setIndexMapEntry(id, clean);
-    changed = true;
-  }
-  pendingLegacyMigration.clear();
-  const wasDeferred = diskSaveDeferredForLegacy;
-  diskSaveDeferredForLegacy = false;
-  return changed || wasDeferred;
+function isFreshLiveEntry(entry, mtime, size) {
+  return Boolean(
+    entry && !entry.deletedAt && entry.v === INDEX_CALC_VERSION && entry.mtime === mtime && entry.size === size
+  );
 }
-function loadDiskCacheOnce(appDataDirs) {
-  if (backfillState.loadedDisk) {
-    if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
-      saveDiskCache();
-    }
-    return;
+function countIndexedSessions(discovered) {
+  let count = 0;
+  for (const d of discovered) {
+    const h = indexMap.get(d.id);
+    if (h && !h.deletedAt && h.v === INDEX_CALC_VERSION) count++;
   }
+  return count;
+}
+function loadDiskCacheOnce() {
+  if (backfillState.loadedDisk) return;
   backfillState.loadedDisk = true;
-  const p = cacheFilePath(12);
+  const p = cacheFilePath();
   try {
-    if (existsSync7(p)) {
-      const parsed = JSON.parse(readFileSync6(p, "utf-8"));
-      if (parsed?.version === 12 && isPlainObj(parsed.sessions)) {
-        for (const [id, entry] of Object.entries(parsed.sessions)) {
-          if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry);
-          if (clean) indexMap.set(id, clean);
-        }
-      }
-      return;
-    }
-    for (const legacyVer of [11, 10, 9, 8, 7]) {
-      const legacyPath = cacheFilePath(legacyVer);
-      if (!existsSync7(legacyPath)) continue;
-      try {
-        const legacy = JSON.parse(readFileSync6(legacyPath, "utf-8"));
-        if (legacy?.version !== legacyVer || !isPlainObj(legacy.sessions)) continue;
-        let migrated = 0;
-        for (const [id, entry] of Object.entries(legacy.sessions)) {
-          if (isUnsafeObjectKey(id)) continue;
-          const clean = sanitizeLoadedSession(id, entry, legacyVer === 7, legacyVer <= 10, true);
-          if (!clean) continue;
-          if (clean.deletedAt && clean.deletedAt > 0) {
-            indexMap.set(id, clean);
-            migrated++;
-          } else {
-            pendingLegacyMigration.set(id, clean);
-          }
-        }
-        if (appDataDirs && appDataDirs.length > 0 && reconcilePendingLegacyMigration(appDataDirs)) {
-          migrated++;
-        }
-        if (migrated > 0) saveDiskCache();
-        return;
-      } catch {
-      }
+    if (!existsSync7(p)) return;
+    const parsed = JSON.parse(readFileSync6(p, "utf-8"));
+    if (parsed?.format !== CACHE_FORMAT_VERSION || !isPlainObj(parsed.sessions)) return;
+    for (const [id, entry] of Object.entries(parsed.sessions)) {
+      if (isUnsafeObjectKey(id)) continue;
+      const clean = sanitizeLoadedSession(id, entry);
+      if (clean) indexMap.set(id, clean);
     }
   } catch {
   }
@@ -6974,12 +6927,12 @@ function detectSubagentFromDisk(appDataDirs, id, mtime) {
 }
 function summarizeSessionSubagentUsage(appDataDirs, rootId, rootSnap) {
   if (!rootId || !ID_RE.test(rootId) || isUnsafeObjectKey(rootId)) return void 0;
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   return summarizeSessionSubagentUsageFromLedger(appDataDirs, rootId, rootSnap, indexMap);
 }
-function resolveParentIdFromLedger(convId, appDataDirs) {
+function resolveParentIdFromLedger(convId) {
   if (!convId || !ID_RE.test(convId) || isUnsafeObjectKey(convId)) return "";
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   const self = indexMap.get(convId);
   const direct = sanitizeParentId(self?.parentId, convId);
   if (direct) return direct;
@@ -7001,10 +6954,6 @@ function isKnownFailedIndex(id, mtime, size) {
   return Boolean(prev && prev.mtime === mtime && prev.size === size);
 }
 function flushDiskCache(targetPath) {
-  if (pendingLegacyMigration.size > 0) {
-    diskSaveDeferredForLegacy = true;
-    return;
-  }
   const p = targetPath || cacheFilePath();
   if (diskWriteInFlight) {
     diskWritePendingPath = p;
@@ -7030,7 +6979,7 @@ function flushDiskCache(targetPath) {
     for (const [k, v] of deletedEntries.slice(0, MAX_DELETED_SESSIONS)) {
       if (!isUnsafeObjectKey(k)) sessions[k] = v;
     }
-    const payload = JSON.stringify({ version: 12, sessions });
+    const payload = JSON.stringify({ format: CACHE_FORMAT_VERSION, sessions });
     const run = writeFile3(tmp, payload, { encoding: "utf-8", mode: 384 }).then(() => rename3(tmp, p)).catch(() => unlink3(tmp).catch(() => {
     })).finally(() => {
       diskWriteInFlight = false;
@@ -7045,10 +6994,6 @@ function flushDiskCache(targetPath) {
   }
 }
 function saveDiskCache(delayMs = 50) {
-  if (pendingLegacyMigration.size > 0) {
-    diskSaveDeferredForLegacy = true;
-    return;
-  }
   pendingSavePath2 = cacheFilePath();
   const nextDue = Date.now() + delayMs;
   if (diskSaveTimer) {
@@ -7090,7 +7035,7 @@ function setIndexMapEntry(id, summary) {
 }
 function indexSingleSession(appData, id, mtime, size, force = false) {
   const existing = indexMap.get(id);
-  if (!force && existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+  if (!force && existing && isFreshLiveEntry(existing, mtime, size)) {
     return existing;
   }
   const snap = analyzeConversation(appData, id, { includeLocalConfig: false, retainIncremental: false });
@@ -7101,11 +7046,11 @@ function indexSingleSession(appData, id, mtime, size, force = false) {
   return summary;
 }
 var SYNC_DISK_DEBOUNCE_MS = 6e3;
-function syncSessionIntoInsights(appData, id, snap, mtime, size, appDataDirs) {
+function syncSessionIntoInsights(appData, id, snap, mtime, size) {
   if (!id || isUnsafeObjectKey(id) || !Number.isFinite(mtime) || mtime <= 0) return;
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   const existing = indexMap.get(id);
-  if (existing && !existing.deletedAt && existing.mtime === mtime && existing.size === size) {
+  if (existing && isFreshLiveEntry(existing, mtime, size)) {
     const meta = peekCachedConvMeta(id);
     const freshWsRoot = snap.summary.workspaceRoot || void 0;
     const existingWsGone = Boolean(existing.workspaceRoot && !existsSync7(existing.workspaceRoot));
@@ -7175,7 +7120,7 @@ function areBrainsReadable(appDataDirs) {
 }
 function reconcileDeletedSessions(appDataDirs, allDiskIds, nowMs = Date.now()) {
   if (!areBrainsReadable(appDataDirs)) return false;
-  let changed = reconcilePendingLegacyMigration(appDataDirs, allDiskIds, nowMs);
+  let changed = false;
   for (const [id, s] of indexMap.entries()) {
     if (!allDiskIds.has(id)) {
       if (appDataDirs.some((d) => Boolean(resolveTranscriptPath(d, id)))) {
@@ -7204,7 +7149,7 @@ function reconcileDeletedSessions(appDataDirs, allDiskIds, nowMs = Date.now()) {
   return changed;
 }
 function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   if (force) {
     if (!skipIds?.size) {
       failedIndexMap.clear();
@@ -7239,7 +7184,7 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
     if (skipIds?.has(d.id)) continue;
     if (!force && isKnownFailedIndex(d.id, d.mtime, d.size)) continue;
     const hit = indexMap.get(d.id);
-    const isStale = force || !hit || Boolean(hit.deletedAt) || hit.mtime !== d.mtime || hit.size !== d.size;
+    const isStale = force || !isFreshLiveEntry(hit, d.mtime, d.size);
     if (isStale) {
       workItems.push({ item: d, seedOnly: false });
     } else if (needCompactionSeed && hit && !hit.deletedAt && !hit.isSubagent && hit.compactions > 0) {
@@ -7247,7 +7192,7 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
     }
   }
   if (workItems.length === 0) {
-    backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+    backfillState.indexed = countIndexedSessions(discovered);
     backfillState.lastUpdated = Date.now();
     if (deletedChanged) saveDiskCache();
     if (needCompactionSeed) markCompactionHistorySeeded();
@@ -7286,7 +7231,7 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
       }
       if (myGen !== backfillGen) return;
       cursor = end;
-      backfillState.indexed = discovered.filter((d) => indexMap.has(d.id)).length;
+      backfillState.indexed = countIndexedSessions(discovered);
       backfillState.lastUpdated = Date.now();
       if (cursor < workItems.length) {
         backfillTimer = setTimeout(step, 30);
@@ -7310,7 +7255,7 @@ function triggerInsightsBackfill(appDataDirs, force = false, skipIds) {
 }
 function buildInsightsSnapshot(appDataDirs, opts = {}) {
   const now = /* @__PURE__ */ new Date();
-  loadDiskCacheOnce(appDataDirs);
+  loadDiskCacheOnce();
   const force = opts.forceRefresh === true;
   if (force) {
     invalidateConversationDirCache();
@@ -7326,7 +7271,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   for (const item of discovered) {
     if (!force && isKnownFailedIndex(item.id, item.mtime, item.size)) continue;
     const hit = indexMap.get(item.id);
-    if (force || !hit || Boolean(hit.deletedAt) || hit.mtime !== item.mtime || hit.size !== item.size) {
+    if (force || !isFreshLiveEntry(hit, item.mtime, item.size)) {
       if (quickIndexed < 4) {
         try {
           const indexed = indexSingleSession(item.appData, item.id, item.mtime, item.size, force);
@@ -7391,7 +7336,7 @@ function buildInsightsSnapshot(appDataDirs, opts = {}) {
   });
   if (agg.cacheDirty) cacheDirty = true;
   if (cacheDirty) saveDiskCache();
-  const indexedCount = discovered.filter((d) => indexMap.has(d.id)).length;
+  const indexedCount = countIndexedSessions(discovered);
   backfillState.indexed = indexedCount;
   return {
     range: { preset, from, to },
@@ -8107,7 +8052,7 @@ async function buildFleetSnapshot(appDataDirs, convId, opts = {}) {
       if (!parentId && !isKnownTopLevelConversation(cur)) {
         const curAppData = locateAppData(appDataDirs, cur);
         if (curAppData) parentId = peekConversationSubagentInfo(curAppData, cur).parentId;
-        if (!parentId) parentId = resolveParentIdFromLedger(cur, appDataDirs);
+        if (!parentId) parentId = resolveParentIdFromLedger(cur);
       }
       if (!parentId || !ID_RE.test(parentId) || seen.has(parentId)) break;
       discoveredParents.set(cur, parentId);
@@ -8991,7 +8936,7 @@ async function buildRecentList(appDataDirs, forceRefresh = false) {
       }
     } else if (!isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
       const diskSub = peekConversationSubagentInfo(item.appData, item.id);
-      if (diskSub.isSubagent || resolveParentIdFromLedger(item.id, appDataDirs)) continue;
+      if (diskSub.isSubagent || resolveParentIdFromLedger(item.id)) continue;
     }
     const wsRoot = peekConversationWorkspaceRoot(item.appData, item.id);
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
@@ -9082,14 +9027,14 @@ app.api(
     const transcriptMeta = resolveTranscriptPath(appData, conv);
     if (transcriptMeta) {
       try {
-        syncSessionIntoInsights(appData, conv, snap, transcriptMeta.stat.mtime, transcriptMeta.stat.size, appDataDirs);
+        syncSessionIntoInsights(appData, conv, snap, transcriptMeta.stat.mtime, transcriptMeta.stat.size);
       } catch {
       }
     }
     let parentConversationId = meta?.parentConversationId || "";
     if (!parentConversationId && !isKnownTopLevelConversation(conv)) {
       const diskSub = peekConversationSubagentInfo(appData, conv);
-      parentConversationId = diskSub.parentId || resolveParentIdFromLedger(conv, appDataDirs);
+      parentConversationId = diskSub.parentId || resolveParentIdFromLedger(conv);
     }
     let parentTitle = "";
     let subagentRole = "";

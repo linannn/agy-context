@@ -26,6 +26,7 @@ import {
   addSurvivalTuple,
   emptyBilledSlices,
   emptyDayData,
+  INDEX_CALC_VERSION,
   ownNum,
   sanitizeParentId,
   toLocalHourKey,
@@ -556,6 +557,7 @@ export function buildIndexedSummaryFromSnap(
   const projectPath = proj.path || existing?.projectPath || wsRoot || undefined;
 
   return {
+    v: INDEX_CALC_VERSION,
     id,
     mtime,
     size,

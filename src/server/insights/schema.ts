@@ -17,6 +17,9 @@ import { isUnsafeObjectKey } from '../transcript/index.ts';
 
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+export const CACHE_FORMAT_VERSION = 1;
+export const INDEX_CALC_VERSION = 1;
+
 export type IndexableSessionSnapshot = NonNullable<ReturnType<typeof analyzeConversation>>;
 
 export interface IndexedHourData {
@@ -67,6 +70,8 @@ export interface IndexedDayData extends IndexedHourData {
 }
 
 export interface IndexedSessionSummary {
+  /** Calculation version (`INDEX_CALC_VERSION`) that produced this summary. */
+  v: number;
   id: string;
   mtime: number;
   size: number;
@@ -118,7 +123,7 @@ export interface IndexedSessionSummary {
 }
 
 export interface DiskCachePayload {
-  version: 12;
+  format: typeof CACHE_FORMAT_VERSION;
   sessions: Record<string, IndexedSessionSummary>;
 }
 
@@ -200,11 +205,7 @@ export function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
-export function sanitizeModelsMap(
-  raw: unknown,
-  allowLegacyFields = false,
-  allowLegacyTimedOutput = false,
-): Record<string, IndexedModelStats> | null {
+export function sanitizeModelsMap(raw: unknown): Record<string, IndexedModelStats> | null {
   if (!isPlainObj(raw)) return null;
   const out = Object.create(null) as Record<string, IndexedModelStats>;
   for (const [k, v] of Object.entries(raw)) {
@@ -213,40 +214,24 @@ export function sanitizeModelsMap(
     if (
       typeof v.shortName !== 'string' ||
       !isFiniteNum(v.tokens) ||
+      !isFiniteNum(v.inputTokens) ||
+      !isFiniteNum(v.cacheReadTokens) ||
       !isFiniteNum(v.outputTokens) ||
+      !isFiniteNum(v.timedOutputTokens) ||
+      !isFiniteNum(v.thinkingTokens) ||
       !isFiniteNum(v.llmMs) ||
       !isFiniteNum(v.calls)
-    ) {
-      return null;
-    }
-    const inputTokens =
-      v.inputTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.inputTokens) ? v.inputTokens : NaN;
-    const cacheReadTokens =
-      v.cacheReadTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.cacheReadTokens) ? v.cacheReadTokens : NaN;
-    const thinkingTokens =
-      v.thinkingTokens === undefined && allowLegacyFields ? 0 : isFiniteNum(v.thinkingTokens) ? v.thinkingTokens : NaN;
-    const timedOutputTokens =
-      v.timedOutputTokens === undefined && allowLegacyTimedOutput
-        ? v.outputTokens
-        : isFiniteNum(v.timedOutputTokens)
-          ? v.timedOutputTokens
-          : NaN;
-    if (
-      !isFiniteNum(inputTokens) ||
-      !isFiniteNum(cacheReadTokens) ||
-      !isFiniteNum(thinkingTokens) ||
-      !isFiniteNum(timedOutputTokens)
     ) {
       return null;
     }
     out[k] = {
       shortName: v.shortName,
       tokens: v.tokens,
-      inputTokens,
-      cacheReadTokens,
+      inputTokens: v.inputTokens,
+      cacheReadTokens: v.cacheReadTokens,
       outputTokens: v.outputTokens,
-      timedOutputTokens,
-      thinkingTokens,
+      timedOutputTokens: v.timedOutputTokens,
+      thinkingTokens: v.thinkingTokens,
       llmMs: v.llmMs,
       calls: v.calls,
     };
@@ -267,8 +252,7 @@ export function sanitizeBilledSlices(raw: unknown): Record<BilledCategory, numbe
 
 export const CACHE_SURVIVAL_FAMILY_SET = new Set<string>(CACHE_SURVIVAL_FAMILIES);
 
-export function sanitizeCacheSurvivalMap(raw: unknown, allowMissing = false): IndexedCacheSurvivalMap | null {
-  if (raw === undefined) return allowMissing ? (Object.create(null) as IndexedCacheSurvivalMap) : null;
+export function sanitizeCacheSurvivalMap(raw: unknown): IndexedCacheSurvivalMap | null {
   if (!isPlainObj(raw)) return null;
   const out = Object.create(null) as IndexedCacheSurvivalMap;
   for (const [fam, bucketsRaw] of Object.entries(raw)) {
@@ -346,12 +330,10 @@ export function sanitizeBreakdown(raw: unknown): CategoryBreakdownMap | null {
 export function sanitizeLoadedSession(
   expectedId: string,
   raw: unknown,
-  allowMissingSurvival = false,
-  allowLegacyModelFields = false,
-  allowLegacyTimedOutput = false,
 ): IndexedSessionSummary | null {
   if (!isPlainObj(raw)) return null;
   if (raw.id !== expectedId || !raw.id || isUnsafeObjectKey(raw.id)) return null;
+  if (!isFiniteNum(raw.v) || !Number.isInteger(raw.v) || raw.v < 0) return null;
   if (
     !isFiniteNum(raw.mtime) ||
     !isFiniteNum(raw.size) ||
@@ -363,6 +345,7 @@ export function sanitizeLoadedSession(
     !isFiniteNum(raw.inputTokens) ||
     !isFiniteNum(raw.cacheReadTokens) ||
     !isFiniteNum(raw.outputTokens) ||
+    !isFiniteNum(raw.timedOutputTokens) ||
     !isFiniteNum(raw.currentPromptTokens) ||
     !isFiniteNum(raw.contextWindow) ||
     !isFiniteNum(raw.cacheHitRate) ||
@@ -378,13 +361,6 @@ export function sanitizeLoadedSession(
   ) {
     return null;
   }
-  const sessionTimedOutput =
-    raw.timedOutputTokens === undefined && allowLegacyTimedOutput
-      ? raw.outputTokens
-      : isFiniteNum(raw.timedOutputTokens)
-        ? raw.timedOutputTokens
-        : NaN;
-  if (!isFiniteNum(sessionTimedOutput)) return null;
   if (
     typeof raw.model !== 'string' ||
     typeof raw.shortModel !== 'string' ||
@@ -449,6 +425,7 @@ export function sanitizeLoadedSession(
       !isFiniteNum(d.inputTokens) ||
       !isFiniteNum(d.cacheReadTokens) ||
       !isFiniteNum(d.outputTokens) ||
+      !isFiniteNum(d.timedOutputTokens) ||
       !isFiniteNum(d.turns) ||
       !isFiniteNum(d.userTurns) ||
       !isFiniteNum(d.toolCalls) ||
@@ -463,13 +440,6 @@ export function sanitizeLoadedSession(
     ) {
       return null;
     }
-    const dayTimedOutput =
-      d.timedOutputTokens === undefined && allowLegacyTimedOutput
-        ? d.outputTokens
-        : isFiniteNum(d.timedOutputTokens)
-          ? d.timedOutputTokens
-          : NaN;
-    if (!isFiniteNum(dayTimedOutput)) return null;
     const daySlices = sanitizeBilledSlices(d.billedSlices);
     const daySkills = sanitizeNumMapStrict(d.skills);
     const daySkillTokens = sanitizeNumMapStrict(d.skillTokens);
@@ -477,8 +447,8 @@ export function sanitizeLoadedSession(
     const dayToolTokens = sanitizeNumMapStrict(d.toolTokens);
     const dayCmds = sanitizeNumMapStrict(d.cmds);
     const dayCmdDurationMs = sanitizeNumMapStrict(d.cmdDurationMs);
-    const dayModels = sanitizeModelsMap(d.models, allowLegacyModelFields, allowLegacyTimedOutput);
-    const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival, allowMissingSurvival);
+    const dayModels = sanitizeModelsMap(d.models);
+    const daySurvival = sanitizeCacheSurvivalMap(d.cacheSurvival);
     if (
       !daySlices ||
       !daySkills ||
@@ -497,7 +467,7 @@ export function sanitizeLoadedSession(
       inputTokens: d.inputTokens,
       cacheReadTokens: d.cacheReadTokens,
       outputTokens: d.outputTokens,
-      timedOutputTokens: dayTimedOutput,
+      timedOutputTokens: d.timedOutputTokens,
       turns: d.turns,
       userTurns: d.userTurns,
       toolCalls: d.toolCalls,
@@ -529,13 +499,14 @@ export function sanitizeLoadedSession(
     hourly[hr] = { billedTokens: h.billedTokens, turns: h.turns, toolCalls: h.toolCalls };
   }
 
-  const models = sanitizeModelsMap(raw.models, allowLegacyModelFields, allowLegacyTimedOutput);
-  const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival, allowMissingSurvival);
+  const models = sanitizeModelsMap(raw.models);
+  const cacheSurvival = sanitizeCacheSurvivalMap(raw.cacheSurvival);
   if (!models || !cacheSurvival) return null;
 
   const deletedAt = typeof raw.deletedAt === 'number' && raw.deletedAt > 0 ? raw.deletedAt : undefined;
 
   return {
+    v: raw.v,
     id: raw.id,
     mtime: raw.mtime,
     size: raw.size,
@@ -549,7 +520,7 @@ export function sanitizeLoadedSession(
     inputTokens: raw.inputTokens,
     cacheReadTokens: raw.cacheReadTokens,
     outputTokens: raw.outputTokens,
-    timedOutputTokens: sessionTimedOutput,
+    timedOutputTokens: raw.timedOutputTokens,
     currentPromptTokens: raw.currentPromptTokens,
     contextWindow: raw.contextWindow,
     cacheHitRate: raw.cacheHitRate,

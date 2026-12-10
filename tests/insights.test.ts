@@ -134,30 +134,66 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
     resetInsightsStateForTests();
     invalidateConversationDirCache();
 
-    // Seed malformed v12 disk cache entries (null hourly, invalid date, negative deletedAt, invalid parentId/childIds, __proto__)
+    // Seed malformed disk cache entries (bad v, null hourly, invalid date, negative deletedAt, invalid parentId/childIds, __proto__)
     mkdirSync(cacheDir, { recursive: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v12.json'),
+      join(cacheDir, 'insights-cache.json'),
       JSON.stringify({
-        version: 12,
+        format: 1,
         sessions: {
-          bad: { id: 'bad', mtime: 1 },
-          badDeletedAt: {
-            id: 'badDeletedAt', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+          bad: { v: 1, id: 'bad', mtime: 1 },
+          badMissingV: {
+            id: 'badMissingV', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          badNegV: {
+            v: -1, id: 'badNegV', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          badFloatV: {
+            v: 1.5, id: 'badFloatV', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
+            contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
+            llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
+            llmCalls: 1, toolCalls: 0,
+            breakdown: emptyBreakdown(),
+            billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
+            lastUser: '', firstSnippet: 'x',
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
+          },
+          badDeletedAt: {
+            v: 1, id: 'badDeletedAt', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
             breakdown: emptyBreakdown(),
             billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
             lastUser: '', firstSnippet: 'x', deletedAt: -5,
-            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           badDate: {
-            id: 'badDate', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'badDate', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -166,19 +202,19 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             lastUser: '', firstSnippet: 'x',
             daily: {
               '2025-99-99': {
-                billedTokens: 1, inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, turns: 1, userTurns: 1,
+                billedTokens: 1, inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, turns: 1, userTurns: 1,
                 toolCalls: 0, llmCalls: 1, compactions: 0, activeMs: 0, llmMs: 0, toolBusyMs: 0, overheadMs: 0,
                 idleCarvedMs: 0, wallMs: 0,
                 billedSlices: { system: 1, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
-                skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+                skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
               },
             },
-            hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+            hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           badHourly: {
-            id: 'badHourly', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'badHourly', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -187,12 +223,12 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             lastUser: '', firstSnippet: 'x',
             daily: {},
             hourly: { '2026-12-04 12': null },
-            skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+            skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           badIsSubagent: {
-            id: 'badIsSubagent', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'badIsSubagent', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -202,9 +238,9 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           'aaaa0000-0000-4000-8000-000000000001': {
-            id: 'aaaa0000-0000-4000-8000-000000000001', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'aaaa0000-0000-4000-8000-000000000001', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -214,9 +250,9 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           'aaaa0000-0000-4000-8000-000000000002': {
-            id: 'aaaa0000-0000-4000-8000-000000000002', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'aaaa0000-0000-4000-8000-000000000002', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -226,9 +262,9 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           'aaaa0000-0000-4000-8000-000000000003': {
-            id: 'aaaa0000-0000-4000-8000-000000000003', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'aaaa0000-0000-4000-8000-000000000003', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -238,9 +274,9 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           'aaaa0000-0000-4000-8000-000000000004': {
-            id: 'aaaa0000-0000-4000-8000-000000000004', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'aaaa0000-0000-4000-8000-000000000004', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -250,9 +286,9 @@ test('P1-5 & P1-8: v4 Insights slices cross-day KPIs by day, clamps custom range
             daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           'aaaa0000-0000-4000-8000-000000000005': {
-            id: 'aaaa0000-0000-4000-8000-000000000005', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
+            v: 1, id: 'aaaa0000-0000-4000-8000-000000000005', mtime: 1, size: 1, createdAt: 1, updatedAt: 1,
             model: 'm', shortModel: 'm', turns: 1, steps: 1, billedTokens: 1,
-            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, currentPromptTokens: 1,
+            inputTokens: 1, cacheReadTokens: 0, outputTokens: 0, timedOutputTokens: 0, currentPromptTokens: 1,
             contextWindow: 1000, cacheHitRate: 0, compactions: 0, activeMs: 0,
             llmMs: 0, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 0,
             llmCalls: 1, toolCalls: 0,
@@ -469,10 +505,11 @@ test('Insights v6 preserves core stats for deleted sessions while excluding them
       assert.ok((refs || []).every((r) => r.id !== c1), 'deleted session must not appear in drilldown session refs');
     }
 
-    // Verify persisted v12 cache marks c1 deleted and redacts prompt text
+    // Verify persisted insights-cache.json marks c1 deleted and redacts prompt text
     await flushInsightsDiskCacheForTests();
-    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v12.json'), 'utf-8'));
-    assert.equal(rawCache.version, 12);
+    const rawCache = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.json'), 'utf-8'));
+    assert.equal(rawCache.format, 1);
+    assert.equal(rawCache.sessions[c1].v, 1);
     assert.ok(rawCache.sessions[c1].deletedAt > 0);
     assert.equal(rawCache.sessions[c1].lastUser, '');
     assert.equal(rawCache.sessions[c1].firstSnippet, '');
@@ -631,7 +668,7 @@ test('Insights epoch-scoped assistant attribution, async SWR swarm lookup, deleg
   }
 });
 
-test('Cache Guard notices are excluded from session error counts and token attribution; Insights v8 tracks cache survival & migrates v7 deleted sessions', async () => {
+test('Cache Guard notices are excluded from session error counts and token attribution; Insights tracks cache survival & rejects corrupted tuples', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ctx-cache-survival-'));
   const cacheDir = join(root, 'cache');
   const prevDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
@@ -691,16 +728,19 @@ test('Cache Guard notices are excluded from session error counts and token attri
     assert.equal(cgEv?.kind, 'inject');
     assert.equal(snap.summary.lastActivityTime, Date.parse(t4));
 
-    // 2. Seed a corrupted v8 cache alongside a valid v7 cache -> v9 should fall back to v7 and migrate ONLY deleted session
+    // 2. Seed insights-cache.json with a frozen deleted session (older calc v=0) + stale live session (v=0),
+    // alongside an ignored legacy insights-cache.v7.json -> live rebuilds to v=1, deleted stays frozen
     mkdirSync(cacheDir, { recursive: true });
-    writeFileSync(join(cacheDir, 'insights-cache.v8.json'), '{broken json');
+    writeFileSync(join(cacheDir, 'insights-cache.v7.json'), '{broken json');
     const dayKey = new Date(now).toISOString().slice(0, 10);
+    const cachePath = join(cacheDir, 'insights-cache.json');
     writeFileSync(
-      join(cacheDir, 'insights-cache.v7.json'),
+      cachePath,
       JSON.stringify({
-        version: 7,
+        format: 1,
         sessions: {
           [deletedId]: {
+            v: 0,
             id: deletedId,
             mtime: now - 10_000,
             size: 100,
@@ -714,6 +754,7 @@ test('Cache Guard notices are excluded from session error counts and token attri
             inputTokens: 4000,
             cacheReadTokens: 0,
             outputTokens: 1000,
+            timedOutputTokens: 1000,
             currentPromptTokens: 4000,
             contextWindow: 1_000_000,
             cacheHitRate: 0,
@@ -733,17 +774,18 @@ test('Cache Guard notices are excluded from session error counts and token attri
             deletedAt: now - 5_000,
             daily: {
               [dayKey]: {
-                billedTokens: 5000, inputTokens: 4000, cacheReadTokens: 0, outputTokens: 1000,
+                billedTokens: 5000, inputTokens: 4000, cacheReadTokens: 0, outputTokens: 1000, timedOutputTokens: 1000,
                 turns: 1, userTurns: 1, toolCalls: 0, llmCalls: 1, compactions: 0,
                 activeMs: 1000, llmMs: 1000, toolBusyMs: 0, overheadMs: 0, idleCarvedMs: 0, wallMs: 1000,
                 billedSlices: { system: 4000, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 1000 },
-                skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+                skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
               },
             },
             hourly: {},
-            skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+            skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
           [convId]: {
+            v: 0,
             id: convId,
             mtime: 9999999999999,
             size: 1,
@@ -757,6 +799,7 @@ test('Cache Guard notices are excluded from session error counts and token attri
             inputTokens: 0,
             cacheReadTokens: 0,
             outputTokens: 0,
+            timedOutputTokens: 0,
             currentPromptTokens: 0,
             contextWindow: 1_000_000,
             cacheHitRate: 0,
@@ -766,15 +809,15 @@ test('Cache Guard notices are excluded from session error counts and token attri
             breakdown: emptyBreakdown(),
             billedSlices: { system: 0, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 0 },
             lastUser: '', firstSnippet: '',
-            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {},
+            daily: {}, hourly: {}, skills: {}, skillTokens: {}, tools: {}, toolTokens: {}, cmds: {}, cmdDurationMs: {}, models: {}, cacheSurvival: {},
           },
         },
       }),
     );
 
     const ins = buildInsightsSnapshot([root], { preset: 'all' });
-    assert.equal(ins.kpis.deletedSessions, 1, 'v7 deleted session ledger must survive v7->v8 upgrade');
-    assert.equal(ins.kpis.activeSessions, 1, 'live session must be freshly indexed in v8');
+    assert.equal(ins.kpis.deletedSessions, 1, 'frozen deleted session ledger must survive calc version upgrade');
+    assert.equal(ins.kpis.activeSessions, 1, 'live session must be freshly re-indexed in place');
     assert.ok(ins.cacheSurvival);
     assert.equal(ins.cacheSurvival.total, 3, 'should count 3 same-model prevCtx>=50K intervals and skip post-checkpoint step');
     const b0 = ins.cacheSurvival.all.find((b) => b.key === '0-3m');
@@ -790,18 +833,19 @@ test('Cache Guard notices are excluded from session error counts and token attri
     assert.equal(ins.cacheSurvival.byModel.length, 1);
     assert.equal(ins.cacheSurvival.byModel[0].family, 'gemini');
 
-    // Verify v12 disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
+    // Verify single-file disk cache persisted cleanly and rejects invalid tuples (negative / alive+zero > tot) on reload
     await flushInsightsDiskCacheForTests();
-    const v12Path = join(cacheDir, 'insights-cache.v12.json');
-    const v12Disk = JSON.parse(readFileSync(v12Path, 'utf-8'));
-    assert.equal(v12Disk.version, 12);
-    assert.ok(v12Disk.sessions[deletedId]?.deletedAt > 0);
-    assert.ok(v12Disk.sessions[convId]?.cacheSurvival?.gemini);
+    const cacheDisk = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(cacheDisk.format, 1);
+    assert.equal(cacheDisk.sessions[convId]?.v, 1);
+    assert.equal(cacheDisk.sessions[deletedId]?.v, 0);
+    assert.ok(cacheDisk.sessions[deletedId]?.deletedAt > 0);
+    assert.ok(cacheDisk.sessions[convId]?.cacheSurvival?.gemini);
 
     // Corrupt a cached tuple with alive + zero > total and negative value -> reload must reject & rebuild clean stats
-    v12Disk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
-    v12Disk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
-    writeFileSync(v12Path, JSON.stringify(v12Disk));
+    cacheDisk.sessions[convId].cacheSurvival.gemini['0-3m'] = [5, 4, 4];
+    cacheDisk.sessions[deletedId].cacheSurvival = { gemini: { '0-3m': [5, -1, 0] } };
+    writeFileSync(cachePath, JSON.stringify(cacheDisk));
     resetInsightsStateForTests();
     const rebuilt = buildInsightsSnapshot([root], { preset: 'all' });
     assert.equal(rebuilt.kpis.deletedSessions, 0, 'corrupted deleted session tuple must be rejected');
@@ -924,17 +968,17 @@ test('Insights hides dispatched subagents from session list and counts while kee
     assert.equal(afterSubDelete.sessions[0].billedTokens, 20_500 + 15_400, 'deleted subagent stays rolled up into live parent');
     assert.equal(afterSubDelete.sessions[0].subagentCount, 1);
 
-    // Verify v9 -> v12 deleted-session migration preserves deleted top-level session ledger
-    const v9DeletedId = '3333cccc-3333-4333-8333-333333333333';
+    // Verify deleted top-level session with older calc version (v=0) stays frozen and redacted in insights-cache.json
+    const frozenDeletedId = '3333cccc-3333-4333-8333-333333333333';
     await flushInsightsDiskCacheForTests();
-    rmSync(join(cacheDir, 'insights-cache.v12.json'), { force: true });
     writeFileSync(
-      join(cacheDir, 'insights-cache.v9.json'),
+      join(cacheDir, 'insights-cache.json'),
       JSON.stringify({
-        version: 9,
+        format: 1,
         sessions: {
-          [v9DeletedId]: {
-            id: v9DeletedId,
+          [frozenDeletedId]: {
+            v: 0,
+            id: frozenDeletedId,
             mtime: baseNow - 10_000,
             size: 100,
             createdAt: baseNow - 10_000,
@@ -947,6 +991,7 @@ test('Insights hides dispatched subagents from session list and counts while kee
             inputTokens: 2500,
             cacheReadTokens: 0,
             outputTokens: 500,
+            timedOutputTokens: 500,
             currentPromptTokens: 2500,
             contextWindow: 1_000_000,
             cacheHitRate: 0,
@@ -961,8 +1006,8 @@ test('Insights hides dispatched subagents from session list and counts while kee
             toolCalls: 0,
             breakdown: emptyBreakdown(),
             billedSlices: { system: 2500, checkpoint: 0, user: 0, inject: 0, skill: 0, toolCalls: 0, thinking: 0, answers: 500 },
-            lastUser: 'old v8 deleted',
-            firstSnippet: 'old v8 deleted',
+            lastUser: 'old deleted',
+            firstSnippet: 'old deleted',
             deletedAt: baseNow - 5_000,
             daily: {},
             hourly: {},
@@ -980,11 +1025,11 @@ test('Insights hides dispatched subagents from session list and counts while kee
     );
     resetInsightsStateForTests();
     invalidateConversationDirCache();
-    const afterV9Upgrade = buildInsightsSnapshot([root], { preset: 'all' });
-    assert.equal(afterV9Upgrade.kpis.deletedSessions, 1, 'v9 deleted session must migrate cleanly to v10');
-    assert.equal(afterV9Upgrade.kpis.activeSessions, 1);
-    assert.equal(afterV9Upgrade.kpis.billedTokens, 20_500 + 3_000);
-    assert.equal(afterV9Upgrade.kpis.deletedBilledTokens, 3_000);
+    const afterCalcUpgrade = buildInsightsSnapshot([root], { preset: 'all' });
+    assert.equal(afterCalcUpgrade.kpis.deletedSessions, 1, 'frozen deleted session must stay preserved across calc version bump');
+    assert.equal(afterCalcUpgrade.kpis.activeSessions, 1);
+    assert.equal(afterCalcUpgrade.kpis.billedTokens, 20_500 + 3_000);
+    assert.equal(afterCalcUpgrade.kpis.deletedBilledTokens, 3_000);
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -1122,10 +1167,10 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     const healed1 = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(healed1.sessions.some((s) => s.id === topSelfHealId), 'known top-level session must self-heal and appear in sessions');
     await flushInsightsDiskCacheForTests();
-    const v12Path = join(cacheDir, 'insights-cache.v12.json');
-    const v12Disk = JSON.parse(readFileSync(v12Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
-    assert.equal(v12Disk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
-    assert.equal(v12Disk.sessions[topSelfHealId]?.parentId, undefined, 'self-healed top-level session must clear persisted parentId');
+    const cachePath = join(cacheDir, 'insights-cache.json');
+    const cacheDisk = JSON.parse(readFileSync(cachePath, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
+    assert.equal(cacheDisk.sessions[topSelfHealId]?.isSubagent, undefined, 'self-healed top-level session must clear persisted isSubagent');
+    assert.equal(cacheDisk.sessions[topSelfHealId]?.parentId, undefined, 'self-healed top-level session must clear persisted parentId');
 
     // Fetch child meta for invokeSubId and call syncSessionIntoInsights on unchanged mtime/size (fast-path)
     await ensureConversationMeta(invokeSubId);
@@ -1134,9 +1179,9 @@ test('isSubagent self-healing, syncSessionIntoInsights retention, large dispatch
     const subSt = statSync(subFile);
     syncSessionIntoInsights(root, invokeSubId, subSnap, subSt.mtimeMs, subSt.size);
     await flushInsightsDiskCacheForTests();
-    const v12AfterFastSync = JSON.parse(readFileSync(v12Path, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
-    assert.equal(v12AfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
-    assert.equal(v12AfterFastSync.sessions[invokeSubId]?.parentId, topSelfHealId, 'syncSessionIntoInsights fast-path must persist parentId');
+    const cacheAfterFastSync = JSON.parse(readFileSync(cachePath, 'utf-8')) as { sessions: Record<string, { isSubagent?: boolean; parentId?: string }> };
+    assert.equal(cacheAfterFastSync.sessions[invokeSubId]?.isSubagent, true, 'syncSessionIntoInsights fast-path must persist confirmed parentConversationId');
+    assert.equal(cacheAfterFastSync.sessions[invokeSubId]?.parentId, topSelfHealId, 'syncSessionIntoInsights fast-path must persist parentId');
 
     // Simulate sidecar restart (metaCache wiped, child meta no longer loaded) + child appends a new step (re-index slow-path)
     resetInsightsStateForTests();
@@ -1422,22 +1467,22 @@ test('Insights subagent rollup conservation (nested, swarm, cross-day, deleted p
 
     // Simulate deleted sub1 migrated without isSubagent/parentId + reload: parent.childIds must still classify sub1 & roll up sub1 + grandSub
     await flushInsightsDiskCacheForTests();
-    const v12File = join(cacheDir, 'insights-cache.v12.json');
-    const v12Raw = JSON.parse(readFileSync(v12File, 'utf-8')) as {
-      version: number;
+    const cacheFile = join(cacheDir, 'insights-cache.json');
+    const cacheRaw = JSON.parse(readFileSync(cacheFile, 'utf-8')) as {
+      format: number;
       sessions: Record<
         string,
         { isSubagent?: boolean; parentId?: string; deletedAt?: number; childIds?: string[]; projectName?: string }
       >;
     };
-    delete v12Raw.sessions[sub1Id].isSubagent;
-    delete v12Raw.sessions[sub1Id].parentId;
-    v12Raw.sessions[sub1Id].deletedAt = now;
+    delete cacheRaw.sessions[sub1Id].isSubagent;
+    delete cacheRaw.sessions[sub1Id].parentId;
+    cacheRaw.sessions[sub1Id].deletedAt = now;
     // Give swarmWorker a distinct projectName to verify cross-project subagent still credits live owner's project
-    v12Raw.sessions[swarmWorkerId].projectName = 'other-repo';
+    cacheRaw.sessions[swarmWorkerId].projectName = 'other-repo';
     // Also inject duplicate childIds on mainId to verify sanitizer deduplicates cleanly
-    v12Raw.sessions[mainId].childIds = [sub1Id, sub1Id, swarmWorkerId];
-    writeFileSync(v12File, JSON.stringify(v12Raw));
+    cacheRaw.sessions[mainId].childIds = [sub1Id, sub1Id, swarmWorkerId];
+    writeFileSync(cacheFile, JSON.stringify(cacheRaw));
     resetInsightsStateForTests();
     invalidateConversationDirCache();
     const reloadedAfterSub1Del = buildInsightsSnapshot([root], { preset: 'today' });
@@ -1549,38 +1594,62 @@ test('shortModelName formats effort suffixes and Insights v11 tracks per-model c
     assert.ok(snap.sessions[0].modelNames.includes('gemini-4-neon-xhigh'));
     assert.ok(snap.sessions[0].modelNames.includes('gemini-3-flash'));
 
-    // Persist v12 cache, then corrupt a model entry by stripping thinkingTokens -> strict v12 loader must reject & rebuild cleanly
+    // Persist cache, then corrupt a model entry by stripping thinkingTokens -> strict loader must reject & rebuild cleanly
     await flushInsightsDiskCacheForTests();
-    const v12Path = join(cacheDir, 'insights-cache.v12.json');
-    const disk = JSON.parse(readFileSync(v12Path, 'utf-8'));
-    assert.equal(disk.version, 12);
+    const cachePath = join(cacheDir, 'insights-cache.json');
+    const disk = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(disk.format, 1);
     delete disk.sessions[mainId].models['gemini-4-neon-xhigh'].thinkingTokens;
-    writeFileSync(v12Path, JSON.stringify(disk));
+    writeFileSync(cachePath, JSON.stringify(disk));
     resetInsightsStateForTests();
     const rebuilt = buildInsightsSnapshot([root], { preset: 'today' });
-    assert.ok(rebuilt.models[0].thinkingTokens > 1_500, 'corrupted v12 model entry must be rejected and rebuilt');
+    assert.ok(rebuilt.models[0].thinkingTokens > 1_500, 'corrupted model entry must be rejected and rebuilt');
 
-    // Legacy v10 deleted session without new model fields still migrates cleanly into v12
-    rmSync(v12Path, { force: true });
-    const legacyDelId = 'cccc3333-3333-4333-8333-333333333333';
+    // Frozen deleted session with older calc version (v=0) stays preserved and refreshes display shortName
+    const frozenDelId = 'cccc3333-3333-4333-8333-333333333333';
     writeFileSync(
-      join(cacheDir, 'insights-cache.v10.json'),
+      cachePath,
       JSON.stringify({
-        version: 10,
+        format: 1,
         sessions: {
-          [legacyDelId]: {
+          [frozenDelId]: {
             ...disk.sessions[subId],
-            id: legacyDelId,
+            v: 0,
+            id: frozenDelId,
             isSubagent: undefined,
             parentId: undefined,
             deletedAt: now - 5_000,
             lastUser: '',
             firstSnippet: '',
-            models: { 'gpt-5.4-xhigh': { shortName: 'gpt-5.4-xhigh', tokens: 5000, outputTokens: 200, llmMs: 1000, calls: 1 } },
+            models: {
+              'gpt-5.4-xhigh': {
+                shortName: 'gpt-5.4-xhigh',
+                tokens: 5000,
+                inputTokens: 4800,
+                cacheReadTokens: 0,
+                outputTokens: 200,
+                timedOutputTokens: 200,
+                thinkingTokens: 0,
+                llmMs: 1000,
+                calls: 1,
+              },
+            },
             daily: {
               [toLocalDateKey(now)]: {
                 ...(Object.values(disk.sessions[subId].daily)[0] as Record<string, unknown>),
-                models: { 'gpt-5.4-xhigh': { shortName: 'gpt-5.4-xhigh', tokens: 5000, outputTokens: 200, llmMs: 1000, calls: 1 } },
+                models: {
+                  'gpt-5.4-xhigh': {
+                    shortName: 'gpt-5.4-xhigh',
+                    tokens: 5000,
+                    inputTokens: 4800,
+                    cacheReadTokens: 0,
+                    outputTokens: 200,
+                    timedOutputTokens: 200,
+                    thinkingTokens: 0,
+                    llmMs: 1000,
+                    calls: 1,
+                  },
+                },
               },
             },
           },
@@ -1589,9 +1658,9 @@ test('shortModelName formats effort suffixes and Insights v11 tracks per-model c
     );
     resetInsightsStateForTests();
     const migrated = buildInsightsSnapshot([root], { preset: 'today' });
-    assert.equal(migrated.kpis.deletedSessions, 1, 'v10 deleted session must migrate cleanly to v11');
+    assert.equal(migrated.kpis.deletedSessions, 1, 'frozen deleted session must stay preserved across calc upgrade');
     const migratedGpt = migrated.models.find((m) => m.model === 'gpt-5.4-xhigh');
-    assert.equal(migratedGpt?.shortName, 'GPT-5.4 (xhigh)', 'migrated legacy deleted session must refresh shortName');
+    assert.equal(migratedGpt?.shortName, 'GPT-5.4 (xhigh)', 'deleted session must refresh display shortName');
 
     // Cross-day parent (yesterday model-A) with subagent running today (model-B) must NOT leak yesterday's model into today's modelNames
     const yesterday = new Date(now - 2 * 86_400_000).toISOString();
@@ -1802,14 +1871,14 @@ test('Insights v11 disk cache upgrades legacy nested workspaceRoot to .git repo 
     const dayKey = toLocalDateKey(st.mtimeMs);
     const hourKey = `${dayKey} 12`;
 
-    // Seed v12 ledger pointing workspaceRoot/projectName at nestedpkg
+    // Seed single-file ledger pointing workspaceRoot/projectName at nestedpkg
     writeFileSync(
-      join(dataDir, 'insights-cache.v12.json'),
+      join(dataDir, 'insights-cache.json'),
       JSON.stringify({
-        version: 12,
-        savedAt: Date.now(),
+        format: 1,
         sessions: {
           [convId]: {
+            v: 1,
             id: convId,
             mtime: st.mtimeMs,
             size: st.size,
@@ -2075,10 +2144,11 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
     const dayKey = toLocalDateKey(t0);
     const delV11Id = 'bbbb4444-4444-4444-8444-444444444444';
 
-    // #1: Seed a pre-upgrade v11 cache where the live convId has identical mtime/size but omits checkpoint billing,
-    // plus a deleted v11 session that must survive the v11 -> v12 upgrade.
+    // #1: Seed a pre-calc-upgrade cache (v=0) where the live convId has identical mtime/size but omits checkpoint billing,
+    // plus a frozen deleted session (v=0) that must survive the in-place calc upgrade.
     mkdirSync(cacheDir, { recursive: true });
-    const legacyV11Base = {
+    const staleEntryBase = {
+      v: 0,
       mtime: st.mtimeMs,
       size: st.size,
       createdAt: t0,
@@ -2091,6 +2161,7 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
       inputTokens: 105_000,
       cacheReadTokens: 215_000,
       outputTokens: 2_000,
+      timedOutputTokens: 2_000,
       currentPromptTokens: 20_000,
       contextWindow: 1_000_000,
       cacheHitRate: 0.67,
@@ -2122,6 +2193,7 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
           inputTokens: 105_000,
           cacheReadTokens: 215_000,
           outputTokens: 2_000,
+          timedOutputTokens: 2_000,
           turns: 2,
           userTurns: 2,
           toolCalls: 1,
@@ -2156,6 +2228,7 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
               inputTokens: 105_000,
               cacheReadTokens: 215_000,
               outputTokens: 2_000,
+              timedOutputTokens: 2_000,
               thinkingTokens: 0,
               llmMs: 20_000,
               calls: 2,
@@ -2178,6 +2251,7 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
           inputTokens: 105_000,
           cacheReadTokens: 215_000,
           outputTokens: 2_000,
+          timedOutputTokens: 2_000,
           thinkingTokens: 0,
           llmMs: 20_000,
           calls: 2,
@@ -2186,29 +2260,31 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
       cacheSurvival: {},
     };
     writeFileSync(
-      join(cacheDir, 'insights-cache.v11.json'),
+      join(cacheDir, 'insights-cache.json'),
       JSON.stringify({
-        version: 11,
+        format: 1,
         sessions: {
-          [convId]: { ...legacyV11Base, id: convId },
+          [convId]: { ...staleEntryBase, id: convId },
           [delV11Id]: {
-            ...legacyV11Base,
+            ...staleEntryBase,
             id: delV11Id,
             billedTokens: 9_000,
             inputTokens: 8_000,
             cacheReadTokens: 0,
             outputTokens: 1_000,
+            timedOutputTokens: 1_000,
             llmMs: 10_000,
             lastUser: '',
             firstSnippet: '',
             deletedAt: t0 + 40_000,
             daily: {
               [dayKey]: {
-                ...legacyV11Base.daily[dayKey],
+                ...staleEntryBase.daily[dayKey],
                 billedTokens: 9_000,
                 inputTokens: 8_000,
                 cacheReadTokens: 0,
                 outputTokens: 1_000,
+                timedOutputTokens: 1_000,
                 llmMs: 10_000,
                 billedSlices: {
                   system: 8_000,
@@ -2227,6 +2303,7 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
                     inputTokens: 8_000,
                     cacheReadTokens: 0,
                     outputTokens: 1_000,
+                    timedOutputTokens: 1_000,
                     thinkingTokens: 0,
                     llmMs: 10_000,
                     calls: 1,
@@ -2241,6 +2318,7 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
                 inputTokens: 8_000,
                 cacheReadTokens: 0,
                 outputTokens: 1_000,
+                timedOutputTokens: 1_000,
                 thinkingTokens: 0,
                 llmMs: 10_000,
                 calls: 1,
@@ -2331,14 +2409,14 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
       'Cache Guard UI notice seq=4 must not appear in timeline brief.inputs',
     );
 
-    // #1 + #5 + #8: Without forceRefresh, v12 ignores stale live v11 ledger (re-indexes checkpoint billing),
-    // preserves deleted v11 session, keeps TPS at 100 tok/s, and exposes firstSnippet for search.
+    // #1 + #5 + #8: Without forceRefresh, stale live entry (v=0) recomputes checkpoint billing in place,
+    // frozen deleted entry stays preserved, TPS stays at 100 tok/s, and firstSnippet is exposed for search.
     const ins = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
-    assert.equal(ins.kpis.deletedSessions, 1, 'v11 deleted session must migrate into v12');
+    assert.equal(ins.kpis.deletedSessions, 1, 'frozen deleted session must stay preserved during calc upgrade');
     assert.equal(ins.kpis.deletedBilledTokens, 9_000);
     // Live session: 301k + 305k (checkpoint) + 21k = 627k; plus 9k deleted = 636k
-    assert.equal(ins.kpis.billedTokens, 627_000 + 9_000, 'live session must re-index checkpoint billing on v11->v12 upgrade');
-    // Timed outputs: 2,000 (live, 20s) + 1,000 (deleted v11 fallback, 10s) = 3,000 / 30s = 100 tok/s
+    assert.equal(ins.kpis.billedTokens, 627_000 + 9_000, 'live session must re-index checkpoint billing on calc upgrade');
+    // Timed outputs: 2,000 (live, 20s) + 1,000 (deleted session, 10s) = 3,000 / 30s = 100 tok/s
     assert.equal(ins.timing.tps, 100, 'Insights overall TPS must exclude untimed checkpoint output');
     const proModel = ins.models.find((m) => m.model === 'gemini-3-pro');
     assert.ok(proModel);
@@ -2350,13 +2428,15 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
     assert.ok(card.firstSnippet?.includes('ALPHA_ORIGIN'), 'InsightsSessionCard must carry firstSnippet for search');
     assert.ok(card.lastUser.includes('OMEGA_LATEST'));
 
-    // Strict v12 schema check: stripping timedOutputTokens from v12 cache forces reject & rebuild
+    // Strict schema check: stripping timedOutputTokens from insights-cache.json forces reject & rebuild
     await flushInsightsDiskCacheForTests();
-    const v12Path = join(cacheDir, 'insights-cache.v12.json');
-    const v12Disk = JSON.parse(readFileSync(v12Path, 'utf-8'));
-    assert.equal(v12Disk.version, 12);
-    delete v12Disk.sessions[convId].timedOutputTokens;
-    writeFileSync(v12Path, JSON.stringify(v12Disk));
+    const cachePath = join(cacheDir, 'insights-cache.json');
+    const cacheDisk = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(cacheDisk.format, 1);
+    assert.equal(cacheDisk.sessions[convId]?.v, 1);
+    assert.equal(cacheDisk.sessions[delV11Id]?.v, 0);
+    delete cacheDisk.sessions[convId].timedOutputTokens;
+    writeFileSync(cachePath, JSON.stringify(cacheDisk));
     resetInsightsStateForTests();
     const rebuilt = buildInsightsSnapshot([appData], { preset: 'all' });
     assert.equal(rebuilt.timing.tps, 100);
@@ -2369,8 +2449,8 @@ test('CR round 4: v11->v12 checkpoint reindex, tps excludes untimed checkpoint o
   }
 });
 
-test('CR round-5: v11->v12 migration preserves sessions deleted before upgrade while rebuilding live sessions', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'agy-cr5-v11-del-'));
+test('Single-file cache in-place calc upgrade: rebuilds stale live entries, preserves deleted sessions, and guards unreadable brain dir', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-single-cache-upgrade-'));
   const prevDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   try {
     const appData = join(root, 'appdata');
@@ -2407,66 +2487,136 @@ test('CR round-5: v11->v12 migration preserves sessions deleted before upgrade w
       );
     };
 
-    // Index both sessions first, then downgrade the on-disk ledger to v11 (without deletedAt)
+    // Index both sessions first, then mark both entries as an older calc version (v=0) in insights-cache.json
     // and delete deletedId's transcript between restarts while keeping brain/ readable.
     writeTx(deletedId, 800_000, 40_600, 'secret deleted prompt');
     writeTx(liveId, 10_000, 500, 'hello live');
     buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: true });
     await flushInsightsDiskCacheForTests();
 
-    const v12Path = join(cacheDir, 'insights-cache.v12.json');
-    const v11Path = join(cacheDir, 'insights-cache.v11.json');
-    const disk = JSON.parse(readFileSync(v12Path, 'utf-8'));
-    disk.version = 11;
-    // Simulate a stale v11 live value so we prove liveId actually rebuilds under v12
+    const cachePath = join(cacheDir, 'insights-cache.json');
+    const disk = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(disk.format, 1);
+    disk.sessions[deletedId].v = 0;
+    disk.sessions[liveId].v = 0;
+    // Simulate a stale v=0 live value with identical mtime/size so we prove liveId actually rebuilds to v=1
     disk.sessions[liveId].billedTokens = 999_999;
     const liveDay = Object.keys(disk.sessions[liveId].daily)[0];
     disk.sessions[liveId].daily[liveDay].billedTokens = 999_999;
-    delete disk.sessions[deletedId].timedOutputTokens;
     delete disk.sessions[deletedId].deletedAt;
-    writeFileSync(v11Path, JSON.stringify(disk));
-    rmSync(v12Path, { force: true });
+    writeFileSync(cachePath, JSON.stringify(disk));
 
-    // Remove deletedId from disk before v12 boots
+    // Remove deletedId from disk before next boot
     rmSync(join(brainDir, deletedId), { recursive: true, force: true });
     invalidateConversationDirCache();
-    resetInsightsStateForTests();
 
-    const ins = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
-    assert.equal(ins.kpis.deletedSessions, 1, 'newly deleted v11 session must be preserved on v12 upgrade');
-    assert.equal(ins.kpis.deletedBilledTokens, 840_600);
-    // Live session rebuilt fresh from transcript (10,500), NOT stale v11 (999,999)
-    assert.equal(ins.kpis.billedTokens, 840_600 + 10_500);
-
-    await flushInsightsDiskCacheForTests();
-    const migratedV12 = JSON.parse(readFileSync(v12Path, 'utf-8'));
-    assert.ok(migratedV12.sessions[deletedId]?.deletedAt > 0);
-    assert.equal(migratedV12.sessions[deletedId]?.lastUser, '');
-    assert.equal(migratedV12.sessions[deletedId]?.firstSnippet, '');
-
-    // Failure boundary: unreadable/missing brain dir must NOT prematurely write v12 or drop pending legacy entries
-    rmSync(v12Path, { force: true });
-    const v11WithAlreadyDeleted = JSON.parse(readFileSync(v11Path, 'utf-8'));
-    const alreadyDelId = '99999999-9999-4999-8999-999999999999';
-    v11WithAlreadyDeleted.sessions[alreadyDelId] = {
-      ...v11WithAlreadyDeleted.sessions[deletedId],
-      id: alreadyDelId,
-      deletedAt: now - 30_000,
-    };
-    writeFileSync(v11Path, JSON.stringify(v11WithAlreadyDeleted));
+    // Failure boundary: unreadable/missing brain dir must NOT mark sessions deleted or overwrite cache
     resetInsightsStateForTests();
     const missingBrainAppData = join(root, 'missing-appdata');
     mkdirSync(missingBrainAppData, { recursive: true });
     const insMissing = buildInsightsSnapshot([missingBrainAppData], { preset: 'all', forceRefresh: false });
-    assert.equal(insMissing.kpis.deletedSessions, 1, 'only already-deleted entry is counted while brain dir is unreadable');
+    assert.equal(insMissing.kpis.deletedSessions, 0, 'unreadable brain dir must not prematurely mark sessions deleted');
     await flushInsightsDiskCacheForTests();
-    assert.equal(existsSync(v12Path), false, 'v12 must not be written while pendingLegacyMigration is unreconciled');
+    const afterMissingDisk = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(afterMissingDisk.sessions[deletedId]?.deletedAt, undefined, 'unreadable brain dir must keep disk cache untouched');
+    assert.equal(afterMissingDisk.sessions[liveId]?.v, 0);
 
-    // Once the real brain dir is readable again, both deleted sessions are reconciled and v12 is flushed
-    const insRecovered = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
-    assert.equal(insRecovered.kpis.deletedSessions, 2);
+    // Once the real brain dir is readable, deletedId reconciles to deletedAt (frozen v=0) and liveId recomputes to v=1
+    resetInsightsStateForTests();
+    const ins = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    assert.equal(ins.kpis.deletedSessions, 1, 'session deleted between restarts must be preserved as frozen deleted ledger');
+    assert.equal(ins.kpis.deletedBilledTokens, 840_600);
+    // Live session rebuilt fresh from transcript (10,500), NOT stale v=0 (999,999)
+    assert.equal(ins.kpis.billedTokens, 840_600 + 10_500);
+    assert.equal(ins.backfill.indexed, 1);
+
     await flushInsightsDiskCacheForTests();
-    assert.equal(existsSync(v12Path), true);
+    const upgraded = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(upgraded.format, 1);
+    assert.equal(upgraded.sessions[liveId]?.v, 1);
+    assert.equal(upgraded.sessions[liveId]?.billedTokens, 10_500);
+    assert.equal(upgraded.sessions[deletedId]?.v, 0);
+    assert.ok(upgraded.sessions[deletedId]?.deletedAt > 0);
+    assert.equal(upgraded.sessions[deletedId]?.lastUser, '');
+    assert.equal(upgraded.sessions[deletedId]?.firstSnippet, '');
+
+    // Verify syncSessionIntoInsights also upgrades stale v=0 live entries even when mtime/size are unchanged
+    upgraded.sessions[liveId].v = 0;
+    upgraded.sessions[liveId].billedTokens = 777_777;
+    writeFileSync(cachePath, JSON.stringify(upgraded));
+    resetInsightsStateForTests();
+    const liveFile = join(brainDir, liveId, '.system_generated', 'logs', 'transcript.jsonl');
+    const liveSt = statSync(liveFile);
+    const liveSnap = analyzeConversation(appData, liveId, { includeLocalConfig: false });
+    assert.ok(liveSnap);
+    syncSessionIntoInsights(appData, liveId, liveSnap, liveSt.mtimeMs, liveSt.size);
+    await flushInsightsDiskCacheForTests();
+    const afterSync = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(afterSync.sessions[liveId]?.v, 1);
+    assert.equal(afterSync.sessions[liveId]?.billedTokens, 10_500);
+
+    // Async stale-v backfill (>4 live sessions): first 4 upgrade synchronously, remaining upgrade in background slices
+    const extraIds = [
+      '33333333-3333-4333-8333-333333333331',
+      '33333333-3333-4333-8333-333333333332',
+      '33333333-3333-4333-8333-333333333333',
+      '33333333-3333-4333-8333-333333333334',
+      '33333333-3333-4333-8333-333333333335',
+    ];
+    for (const eid of extraIds) writeTx(eid, 2_000, 100, `extra ${eid}`);
+    invalidateConversationDirCache();
+    let seededAll = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: true });
+    for (let i = 0; i < 30 && seededAll.backfill.running; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      seededAll = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    }
+    await flushInsightsDiskCacheForTests();
+    const allSixDisk = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    for (const sid of [liveId, ...extraIds]) {
+      allSixDisk.sessions[sid].v = 0;
+      allSixDisk.sessions[sid].billedTokens = 888_888;
+    }
+    writeFileSync(cachePath, JSON.stringify(allSixDisk));
+    resetInsightsStateForTests();
+    const midUpgrade = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    assert.equal(midUpgrade.backfill.total, 6);
+    assert.equal(midUpgrade.backfill.indexed, 4, 'only the 4 synchronously upgraded v=1 entries count as indexed before async backfill completes');
+    assert.equal(midUpgrade.backfill.running, true);
+    let doneUpgrade = midUpgrade;
+    for (let i = 0; i < 30 && doneUpgrade.backfill.running; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      doneUpgrade = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    }
+    assert.equal(doneUpgrade.backfill.running, false);
+    assert.equal(doneUpgrade.backfill.indexed, 6, 'all 6 live entries must finish upgrading to v=1');
+    await flushInsightsDiskCacheForTests();
+    const afterAsync = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    for (const sid of [liveId, ...extraIds]) {
+      assert.equal(afterAsync.sessions[sid]?.v, 1);
+      assert.notEqual(afterAsync.sessions[sid]?.billedTokens, 888_888);
+    }
+
+    // Breaking format change: wrong outer format discards old cache cleanly and overwrites insights-cache.json in place
+    writeFileSync(
+      cachePath,
+      JSON.stringify({
+        format: 999,
+        sessions: upgraded.sessions,
+      }),
+    );
+    resetInsightsStateForTests();
+    let afterFormatReset = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    for (let i = 0; i < 30 && afterFormatReset.backfill.running; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      afterFormatReset = buildInsightsSnapshot([appData], { preset: 'all', forceRefresh: false });
+    }
+    assert.equal(afterFormatReset.kpis.deletedSessions, 0, 'incompatible format must discard old file cleanly');
+    assert.equal(afterFormatReset.kpis.activeSessions, 6);
+    assert.equal(afterFormatReset.kpis.billedTokens, 10_500 + extraIds.length * 2_100);
+    await flushInsightsDiskCacheForTests();
+    const rewritten = JSON.parse(readFileSync(cachePath, 'utf-8'));
+    assert.equal(rewritten.format, 1);
+    assert.equal(rewritten.sessions[liveId]?.v, 1);
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();
@@ -2959,7 +3109,7 @@ test('sibling Git worktree merges into main repo project and survives removal wh
     const wtSnap = analyzeConversation(appData, wtConv, { includeLocalConfig: false });
     assert.ok(wtSnap);
     const wtStat = statSync(wtTranscript);
-    syncSessionIntoInsights(appData, wtConv, wtSnap, wtStat.mtimeMs, wtStat.size, [appData]);
+    syncSessionIntoInsights(appData, wtConv, wtSnap, wtStat.mtimeMs, wtStat.size);
 
     // Manual forceRefresh re-indexes all sessions; removed sibling worktree must keep its mainRepo attribution.
     let afterForce = buildInsightsSnapshot([appData], { preset: '7d', forceRefresh: true });

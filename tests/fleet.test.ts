@@ -744,7 +744,7 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
     const afterRemove = await buildFleetSnapshot([root], workerId);
     assert.equal(afterRemove.source, 'none', 'removed worker must drop swarm on cache-invalidated rebuild');
 
-    // 3. CR-1: Stale v6 cache file is ignored and rebuilt into insights-cache.v12.json
+    // 3. CR-1: Legacy versioned cache file and mismatched format are ignored and rebuilt into insights-cache.json
     const cacheDir = join(root, 'cache');
     process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = cacheDir;
     resetInsightsStateForTests();
@@ -754,12 +754,17 @@ test('CR round 2: Fleet taskStatus tightening, Swarm membership re-check, malfor
       join(cacheDir, 'insights-cache.v6.json'),
       JSON.stringify({ version: 6, sessions: { [doneSubId]: { id: doneSubId, mtime: 9999999999999, size: 1 } } }),
     );
+    writeFileSync(
+      join(cacheDir, 'insights-cache.json'),
+      JSON.stringify({ format: 999, sessions: { [doneSubId]: { v: 1, id: doneSubId, mtime: 9999999999999, size: 1 } } }),
+    );
     const ins = buildInsightsSnapshot([root], { preset: 'all' });
     assert.ok(ins.kpis.sessions >= 1);
     await flushInsightsDiskCacheForTests();
-    const v12Raw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.v12.json'), 'utf-8'));
-    assert.equal(v12Raw.version, 12);
-    assert.ok(v12Raw.sessions[doneSubId], 'v12 cache should index live sessions freshly');
+    const cacheRaw = JSON.parse(readFileSync(join(cacheDir, 'insights-cache.json'), 'utf-8'));
+    assert.equal(cacheRaw.format, 1);
+    assert.equal(cacheRaw.sessions[doneSubId]?.v, 1);
+    assert.ok(cacheRaw.sessions[doneSubId], 'insights-cache.json should index live sessions freshly');
   } finally {
     await flushInsightsDiskCacheForTests();
     resetInsightsStateForTests();

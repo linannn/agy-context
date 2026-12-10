@@ -138,7 +138,7 @@ async function buildRecentList(
     } else if (!isKnownTopLevelConversation(item.id) && !(meta && !meta.parentConversationId && !meta.archived)) {
       // RPC list unavailable or incomplete: reuse transcript header + ledger parent links to exclude subagents
       const diskSub = peekConversationSubagentInfo(item.appData, item.id);
-      if (diskSub.isSubagent || resolveParentIdFromLedger(item.id, appDataDirs)) continue;
+      if (diskSub.isSubagent || resolveParentIdFromLedger(item.id)) continue;
     }
     const wsRoot = peekConversationWorkspaceRoot(item.appData, item.id);
     if (meta?.projectId && wsRoot) registerProjectName(meta.projectId, wsRoot, false);
@@ -244,7 +244,7 @@ app.api(
     const transcriptMeta = resolveTranscriptPath(appData, conv);
     if (transcriptMeta) {
       try {
-        syncSessionIntoInsights(appData, conv, snap, transcriptMeta.stat.mtime, transcriptMeta.stat.size, appDataDirs);
+        syncSessionIntoInsights(appData, conv, snap, transcriptMeta.stat.mtime, transcriptMeta.stat.size);
       } catch {
         // never block /api/session on insights ledger sync
       }
@@ -253,7 +253,7 @@ app.api(
     let parentConversationId = meta?.parentConversationId || '';
     if (!parentConversationId && !isKnownTopLevelConversation(conv)) {
       const diskSub = peekConversationSubagentInfo(appData, conv);
-      parentConversationId = diskSub.parentId || resolveParentIdFromLedger(conv, appDataDirs);
+      parentConversationId = diskSub.parentId || resolveParentIdFromLedger(conv);
     }
     let parentTitle = '';
     let subagentRole = '';
