@@ -1,6 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, extname, join } from 'node:path';
+import {
+  collectGitHandoffContexts,
+  type GitBranchStatus,
+  type GitRepoHandoffContext,
+} from './gitContext.ts';
 import {
   DEFAULT_HANDOFFS_DIR,
   ensureSecureHandoffsDir,
@@ -8,6 +13,7 @@ import {
   SAFE_CONV_ID_RE,
   writeFileAtomicallySync,
 } from './state.ts';
+import type { LastCompletedTurnSummary, PendingStepItem } from './tailReader.ts';
 
 export interface ClaudeMemEndpoint {
   host: string;
@@ -103,7 +109,7 @@ export async function fetchClaudeMemSessionData(
   const base = `http://${normalizeHostForUrl(endpoint.host)}:${endpoint.port}`;
   const encoded = encodeURIComponent(convId);
   const [sumRes, obsRes] = await Promise.allSettled([
-    fetchJsonWithTimeout(`${base}/api/summaries?contentSessionId=${encoded}&limit=3`, timeoutMs, fetchImpl),
+    fetchJsonWithTimeout(`${base}/api/summaries?contentSessionId=${encoded}&limit=6`, timeoutMs, fetchImpl),
     fetchJsonWithTimeout(`${base}/api/observations?contentSessionId=${encoded}&limit=8`, timeoutMs, fetchImpl),
   ]);
 
@@ -161,32 +167,188 @@ function cleanBlock(raw: unknown, maxLen = 600): string {
   return Number.isFinite(maxLen) && trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1).trimEnd()}…` : trimmed;
 }
 
+function cleanSingleLine(raw: unknown, maxLen = 140): string {
+  if (typeof raw !== 'string') return '';
+  const collapsed = raw.replace(/`{3,}/g, "'''").replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1).trimEnd()}…` : collapsed;
+}
+
+function parseIsoMs(raw: unknown): number {
+  if (typeof raw !== 'string' || !raw.trim()) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function stripTrailingSlash(p: string): string {
+  return p.length > 1 ? p.replace(/\/+$/, '') : p;
+}
+
+const ARTIFACT_ALLOWED_EXTS = new Set([
+  '.md',
+  '.markdown',
+  '.txt',
+  '.html',
+  '.htm',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.toml',
+]);
+const PRIORITY_ARTIFACTS = new Map<string, number>([
+  ['implementation_plan.md', 0],
+  ['task.md', 1],
+  ['walkthrough.md', 2],
+]);
+
+function collectArtifactFiles(artifactDir?: string): string[] {
+  if (!artifactDir || !artifactDir.trim()) return [];
+  const root = stripTrailingSlash(artifactDir.trim());
+  try {
+    if (!statSync(root).isDirectory()) return [];
+    const entries = readdirSync(root, { withFileTypes: true });
+    const items: Array<{ path: string; priority: number; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const name = entry.name;
+      if (!name || name.startsWith('.')) continue;
+      const lower = name.toLowerCase();
+      if (lower.endsWith('.metadata.json') || lower.includes('.resolved') || lower.includes('transcript')) continue;
+      if (!ARTIFACT_ALLOWED_EXTS.has(extname(lower))) continue;
+      const fullPath = join(root, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(fullPath).mtimeMs;
+      } catch {
+        continue;
+      }
+      items.push({
+        path: fullPath,
+        priority: PRIORITY_ARTIFACTS.get(lower) ?? 10,
+        mtimeMs,
+      });
+    }
+    items.sort((a, b) => a.priority - b.priority || b.mtimeMs - a.mtimeMs);
+    return items.slice(0, 8).map((i) => i.path);
+  } catch {
+    return [];
+  }
+}
+
+function formatGitDirtySummary(st: GitBranchStatus): string {
+  if (!st.statusKnown) return '';
+  const parts: string[] = [];
+  if (st.conflicted > 0) parts.push(`conflicted ${st.conflicted}`);
+  if (st.staged > 0) parts.push(`staged ${st.staged}`);
+  if (st.unstaged > 0) parts.push(`unstaged ${st.unstaged}`);
+  if (st.untracked > 0) parts.push(`untracked ${st.untracked}`);
+  return parts.length > 0 ? `未提交: ${parts.join(', ')}` : '工作区干净';
+}
+
+function formatGitUpstreamSummary(st: GitBranchStatus): string {
+  if (!st.upstream) return '';
+  if (st.ahead === 0 && st.behind === 0) return `upstream \`${st.upstream}\` (已同步)`;
+  return `upstream \`${st.upstream}\` (+${st.ahead}/-${st.behind})`;
+}
+
+function appendGitSection(lines: string[], repos: readonly GitRepoHandoffContext[]): void {
+  if (repos.length === 0) return;
+  lines.push('');
+  lines.push('## Git 与工作树状态');
+  const multiRepo = repos.length > 1;
+  for (const repo of repos) {
+    if (multiRepo) {
+      lines.push(`- **仓库**: \`${repo.repoRoot}\``);
+    } else if (repo.primaryIsLinkedWorktree) {
+      lines.push(`- 主仓库: \`${repo.repoRoot}\``);
+    }
+    const indent = multiRepo ? '  ' : '';
+    for (const wt of repo.worktrees) {
+      const tag = !wt.isMain
+        ? wt.isWorkspace
+          ? '[当前 worktree]'
+          : '[本会话活跃 worktree]'
+        : repo.worktrees.length > 1
+          ? '[工作区主仓]'
+          : '[工作区]';
+      const shaText = wt.status.headSha ? ` (${wt.status.headSha})` : '';
+      const metaParts = [`分支 \`${wt.status.branch}\`${shaText}`];
+      const upText = formatGitUpstreamSummary(wt.status);
+      if (upText) metaParts.push(upText);
+      const dirtyText = formatGitDirtySummary(wt.status);
+      if (dirtyText) metaParts.push(dirtyText);
+      lines.push(`${indent}- **${tag}** \`${wt.path}\` | ${metaParts.join(' | ')}`);
+      if (wt.recentCommits && wt.recentCommits.length > 0) {
+        const baseLabel = wt.recentCommitsBase ? `（相对 \`${wt.recentCommitsBase}\`）` : '';
+        lines.push(`${indent}  - 近期提交${baseLabel}:`);
+        for (const c of wt.recentCommits) {
+          const sp = c.indexOf(' ');
+          if (sp > 0) {
+            lines.push(`${indent}    - \`${c.slice(0, sp)}\` ${c.slice(sp + 1)}`);
+          } else {
+            lines.push(`${indent}    - ${c}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+const STEP_STATUS_LABELS: Record<PendingStepItem['status'], string> = {
+  in_progress: '进行中',
+  pending: '待办',
+  failed: '失败',
+  done: '已完成',
+  skipped: '已跳过',
+};
+
 export async function buildAndWriteHandoff(opts: {
   handoffsDir?: string;
   conversationId: string;
   workspacePaths?: readonly string[];
   cwd?: string;
+  transcriptPath?: string;
+  artifactDirectoryPath?: string;
+  model?: string;
+  referenceActivityMs?: number;
+  lastCompletedTurn?: LastCompletedTurnSummary;
+  pendingSteps?: readonly PendingStepItem[];
   lastUserInput: string;
   mediaCount?: number;
   now: number;
   claudeMemTimeoutMs: number;
   claudeMemSettingsPath?: string;
   fetchImpl?: typeof fetch;
+  gitTimeoutMs?: number;
 }): Promise<HandoffBuildResult> {
   const {
     handoffsDir = DEFAULT_HANDOFFS_DIR,
     conversationId,
     workspacePaths,
     cwd,
+    transcriptPath,
+    artifactDirectoryPath,
+    model,
+    referenceActivityMs,
+    lastCompletedTurn,
+    pendingSteps,
     lastUserInput,
     mediaCount = 0,
     now,
     claudeMemTimeoutMs,
     claudeMemSettingsPath,
     fetchImpl = fetch,
+    gitTimeoutMs,
   } = opts;
 
-  const workspace = (workspacePaths && workspacePaths[0]) || cwd || '';
+  const uniqueWorkspaces: string[] = [];
+  for (const raw of workspacePaths || []) {
+    if (typeof raw !== 'string') continue;
+    const clean = stripTrailingSlash(raw.trim());
+    if (clean && !uniqueWorkspaces.includes(clean)) uniqueWorkspaces.push(clean);
+  }
+  const cleanCwd = typeof cwd === 'string' && cwd.trim() ? stripTrailingSlash(cwd.trim()) : '';
+  const workspace = uniqueWorkspaces[0] || cleanCwd;
   let projectName = workspace ? basename(workspace) : '';
 
   if (!SAFE_CONV_ID_RE.test(conversationId)) {
@@ -211,16 +373,98 @@ export async function buildAndWriteHandoff(opts: {
   const firstProj = memData.summaries[0]?.project || memData.observations[0]?.project || '';
   if (firstProj) projectName = firstProj;
 
+  const allModifiedFiles = new Set<string>();
+  for (const obs of memData.observations) {
+    for (const f of parseFilesModified(obs.files_modified)) {
+      allModifiedFiles.add(f);
+    }
+  }
+
+  const gitContexts = await collectGitHandoffContexts({
+    workspacePaths: uniqueWorkspaces,
+    cwd: cleanCwd,
+    modifiedFiles: [...allModifiedFiles],
+    transcriptPath,
+    timeoutMs: gitTimeoutMs,
+  });
+
+  const artifactFiles = collectArtifactFiles(artifactDirectoryPath);
+
   const lines: string[] = [
     '# 会话交接摘要',
     '',
     `- 原会话 ID: \`${conversationId}\``,
   ];
   if (projectName) lines.push(`- 项目: ${projectName}`);
-  if (workspace) lines.push(`- 工作区: \`${workspace}\``);
+  if (uniqueWorkspaces.length > 0) {
+    lines.push(`- 工作区: ${uniqueWorkspaces.map((w) => `\`${w}\``).join(', ')}`);
+  } else if (cleanCwd) {
+    lines.push(`- 工作区: \`${cleanCwd}\``);
+  }
+  if (cleanCwd && uniqueWorkspaces.length > 0 && !uniqueWorkspaces.includes(cleanCwd)) {
+    lines.push(`- 当前目录: \`${cleanCwd}\``);
+  }
+  if (model && model.trim()) lines.push(`- 原会话模型: \`${model.trim()}\``);
+  if (typeof referenceActivityMs === 'number' && Number.isFinite(referenceActivityMs) && referenceActivityMs > 0) {
+    lines.push(`- 最近活动: ${new Date(referenceActivityMs).toISOString()}`);
+  }
   lines.push(`- 生成时间: ${new Date(now).toISOString()}`);
 
+  appendGitSection(lines, gitContexts);
+
+  if (pendingSteps && pendingSteps.length > 0) {
+    const isUnfinished = (s: PendingStepItem) =>
+      s.status === 'in_progress' || s.status === 'pending' || s.status === 'failed';
+    const unfinishedCount = pendingSteps.filter(isUnfinished).length;
+    if (unfinishedCount > 0) {
+      // Prioritize in_progress/failed, then pending, then recent completed context up to 12 items
+      let displaySteps: PendingStepItem[];
+      if (pendingSteps.length <= 12) {
+        displaySteps = [...pendingSteps];
+      } else {
+        const keepIndices = new Set<number>();
+        for (let i = 0; i < pendingSteps.length && keepIndices.size < 12; i++) {
+          if (pendingSteps[i].status === 'in_progress' || pendingSteps[i].status === 'failed') keepIndices.add(i);
+        }
+        for (let i = 0; i < pendingSteps.length && keepIndices.size < 12; i++) {
+          if (pendingSteps[i].status === 'pending') keepIndices.add(i);
+        }
+        for (let i = pendingSteps.length - 1; i >= 0 && keepIndices.size < 12; i--) {
+          keepIndices.add(i);
+        }
+        displaySteps = [...keepIndices].sort((a, b) => a - b).map((idx) => pendingSteps[idx]);
+      }
+      lines.push('');
+      lines.push('## 未完成步骤');
+      for (const step of displaySteps) {
+        const title = cleanSingleLine(step.title, 120);
+        if (!title) continue;
+        lines.push(`- [${STEP_STATUS_LABELS[step.status]}] ${title}`);
+      }
+    }
+  }
+
+  // Only include raw latest turn snippet when claude-mem summary has not yet caught up with it
+  const latestSummaryMs = parseIsoMs(memData.summaries[0]?.created_at);
+  const turnNewerThanSummary =
+    Boolean(lastCompletedTurn) &&
+    (memData.summaries.length === 0 ||
+      (lastCompletedTurn!.completedAtMs > 0 &&
+        latestSummaryMs > 0 &&
+        lastCompletedTurn!.completedAtMs > latestSummaryMs + 5_000));
+  if (turnNewerThanSummary && lastCompletedTurn) {
+    const prevUser = cleanSingleLine(lastCompletedTurn.userText, 240);
+    const prevAssistant = cleanSingleLine(lastCompletedTurn.assistantText, 420);
+    if (prevUser || prevAssistant) {
+      lines.push('');
+      lines.push('## 未入摘要的最近对话');
+      if (prevUser) lines.push(`- **上一轮请求**: ${prevUser}`);
+      if (prevAssistant) lines.push(`- **上一轮回复要点**: ${prevAssistant}`);
+    }
+  }
+
   const latestSummaries = memData.summaries.slice(0, 2);
+  const earlierSummaries = memData.summaries.slice(2, 5);
   if (latestSummaries.length > 0) {
     lines.push('');
     lines.push('## 最近阶段进展');
@@ -243,29 +487,50 @@ export async function buildAndWriteHandoff(opts: {
         if (text) lines.push(`- **${label}**: ${text}`);
       }
     }
+    if (earlierSummaries.length > 0) {
+      const compactLines: string[] = [];
+      for (const s of earlierSummaries) {
+        const req = cleanSingleLine(s.request, 80);
+        const outcome = cleanSingleLine(s.completed || s.learned, 110);
+        if (!req && !outcome) continue;
+        const ts = typeof s.created_at === 'string' && s.created_at.trim() ? `(${s.created_at.trim()}) ` : '';
+        const body = req && outcome ? `${req} -> ${outcome}` : req || outcome;
+        compactLines.push(`- ${ts}${body}`);
+      }
+      if (compactLines.length > 0) {
+        lines.push('');
+        lines.push('### 更早阶段摘要');
+        lines.push(...compactLines);
+      }
+    }
   }
 
   const obsList = memData.observations.slice(0, 6);
   if (obsList.length > 0) {
     lines.push('');
     lines.push('## 近期关键记录');
-    const modifiedFiles = new Set<string>();
     for (const obs of obsList) {
       const title = cleanBlock(obs.title, 140);
       const sub = cleanBlock(obs.subtitle, 220);
       if (title) {
         lines.push(`- ${obs.type ? `[${obs.type}] ` : ''}${title}${sub ? `: ${sub}` : ''}`);
       }
-      for (const f of parseFilesModified(obs.files_modified)) {
-        modifiedFiles.add(f);
-      }
     }
-    if (modifiedFiles.size > 0) {
-      lines.push('');
-      lines.push('## 近期修改文件');
-      for (const f of [...modifiedFiles].slice(0, 15)) {
-        lines.push(`- \`${f}\``);
-      }
+  }
+
+  if (allModifiedFiles.size > 0) {
+    lines.push('');
+    lines.push('## 近期修改文件');
+    for (const f of [...allModifiedFiles].slice(0, 15)) {
+      lines.push(`- \`${f}\``);
+    }
+  }
+
+  if (artifactFiles.length > 0) {
+    lines.push('');
+    lines.push('## 会话产物');
+    for (const f of artifactFiles) {
+      lines.push(`- \`${f}\``);
     }
   }
 

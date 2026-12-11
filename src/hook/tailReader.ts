@@ -19,6 +19,17 @@ export interface CheckpointAnchor {
   summaryTokens: number;
 }
 
+export interface LastCompletedTurnSummary {
+  userText: string;
+  assistantText: string;
+  completedAtMs: number;
+}
+
+export interface PendingStepItem {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
+}
+
 export interface TranscriptTailSummary {
   sourcePath: string;
   /** True when the latest turn-defining step is USER_INPUT(USER_EXPLICIT) (PreInvocation new turn). */
@@ -35,6 +46,10 @@ export interface TranscriptTailSummary {
   currentCtxTokens: number;
   referenceActivityMs: number;
   priorMediaInWindow: boolean;
+  /** Latest completed user+assistant turn before the current user turn (only populated on new-user-turn tails). */
+  lastCompletedTurn?: LastCompletedTurnSummary;
+  /** Latest `update_steps` checklist in the current epoch when at least one step is still unfinished. */
+  pendingSteps?: PendingStepItem[];
   /** Updated prefix-scan cache; `null` when the full file fits inside the tail window (clear stale cache). */
   checkpointScan?: CheckpointScanCache | null;
   /** Bytes scanned by the preceding-checkpoint backward scanner (0 on cache hit). */
@@ -76,6 +91,89 @@ function hasNonEmptyToolCalls(raw: unknown): boolean {
     }
   }
   return false;
+}
+
+const VALID_STEP_STATUSES = new Set<PendingStepItem['status']>([
+  'pending',
+  'in_progress',
+  'done',
+  'skipped',
+  'failed',
+]);
+
+function parseToolCallsArray(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)));
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('[')) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)));
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function extractUpdateStepsFromToolCalls(raw: unknown): PendingStepItem[] | null {
+  if (typeof raw === 'string' && !raw.includes('update_steps')) return null;
+  const calls = parseToolCallsArray(raw);
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const call = calls[i];
+    if (call.name !== 'update_steps') continue;
+    let args: unknown = call.args;
+    if (typeof args === 'string') {
+      try {
+        args = JSON.parse(args);
+      } catch {
+        continue;
+      }
+    }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) continue;
+    let rawSteps: unknown = (args as Record<string, unknown>).steps;
+    if (typeof rawSteps === 'string') {
+      try {
+        rawSteps = JSON.parse(rawSteps);
+      } catch {
+        continue;
+      }
+    }
+    if (!Array.isArray(rawSteps)) continue;
+    if (rawSteps.length === 0) return [];
+    const parsed: PendingStepItem[] = [];
+    for (const item of rawSteps) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+      const status = typeof rec.status === 'string'
+        ? (rec.status.trim().toLowerCase() as PendingStepItem['status'])
+        : ('' as PendingStepItem['status']);
+      if (!title || !VALID_STEP_STATUSES.has(status)) continue;
+      parsed.push({ title, status });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+  return null;
+}
+
+function extractUserRequestText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(trimmed);
+  const body = reqMatch ? reqMatch[1] : trimmed.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, '');
+  return body.replace(/\r\n/g, '\n').trim();
+}
+
+function clipTailSnippet(text: string, maxLen = 800): string {
+  const clean = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!clean) return '';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}…` : clean;
 }
 
 const NON_SUCCESS_STATUSES = new Set(['ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'ABORTED']);
@@ -247,6 +345,11 @@ export function readTranscriptTail(
     let lastPlanner: PlannerAnchor | null = null;
     let lastCheckpoint: CheckpointAnchor | null = null;
     let priorMediaInWindow = false;
+    let lastTurnAssistantText = '';
+    let lastTurnAssistantAtMs = 0;
+    let lastTurnUserText = '';
+    let blockedLastTurnUser = false;
+    let latestUpdateSteps: PendingStepItem[] | null = null;
     let tailStartOffset = st.size;
     let checkpointScanEndOffset = st.size;
 
@@ -284,6 +387,11 @@ export function readTranscriptTail(
       lastPlanner = null;
       lastCheckpoint = null;
       priorMediaInWindow = false;
+      lastTurnAssistantText = '';
+      lastTurnAssistantAtMs = 0;
+      lastTurnUserText = '';
+      blockedLastTurnUser = false;
+      latestUpdateSteps = null;
 
       for (let i = lines.length - 1; i >= startLineIdx; i--) {
         const line = lines[i].trim();
@@ -351,6 +459,26 @@ export function readTranscriptTail(
           continue;
         }
 
+        if (isNewUserTurn && !lastCheckpoint && type === 'USER_INPUT' && source !== 'USER_EXPLICIT') {
+          // Do not bridge an earlier explicit user request across a non-explicit system/subagent turn
+          blockedLastTurnUser = true;
+          continue;
+        }
+
+        if (isNewUserTurn && !lastCheckpoint && type === 'PLANNER_RESPONSE') {
+          if (!latestUpdateSteps) {
+            const steps = extractUpdateStepsFromToolCalls(obj.tool_calls);
+            if (steps) latestUpdateSteps = steps;
+          }
+          if (!lastTurnAssistantText && !lastTurnUserText && !blockedLastTurnUser && !isNonSuccessStatus(status)) {
+            const content = typeof obj.content === 'string' ? clipTailSnippet(obj.content, 800) : '';
+            if (content && !hasNonEmptyToolCalls(obj.tool_calls)) {
+              lastTurnAssistantText = content;
+              lastTurnAssistantAtMs = parseTimestampMs(obj.created_at);
+            }
+          }
+        }
+
         if (
           trailingPlannerNoTools &&
           currentUserStepIndex < 0 &&
@@ -409,6 +537,10 @@ export function readTranscriptTail(
           if (!lastCheckpoint && stepIdx !== currentUserStepIndex) {
             if (mediaLen > 0) {
               priorMediaInWindow = true;
+            }
+            if (isNewUserTurn && !lastTurnUserText && !blockedLastTurnUser) {
+              lastTurnUserText = clipTailSnippet(extractUserRequestText(obj.content), 400);
+              blockedLastTurnUser = true;
             }
           }
           continue;
@@ -545,6 +677,19 @@ export function readTranscriptTail(
       ? lastCheckpoint?.createdAtMs || lastPlanner?.createdAtMs || 0
       : lastPlanner?.createdAtMs || 0;
 
+    const lastCompletedTurn: LastCompletedTurnSummary | undefined =
+      isNewUserTurn && !postCompactPending && (lastTurnAssistantText || lastTurnUserText)
+        ? {
+            userText: lastTurnUserText,
+            assistantText: lastTurnAssistantText,
+            completedAtMs: lastTurnAssistantAtMs || lastPlanner?.createdAtMs || 0,
+          }
+        : undefined;
+    const hasUnfinishedSteps = Boolean(
+      latestUpdateSteps?.some((s) => s.status === 'in_progress' || s.status === 'pending' || s.status === 'failed'),
+    );
+    const pendingSteps = hasUnfinishedSteps && latestUpdateSteps ? latestUpdateSteps : undefined;
+
     return {
       sourcePath,
       isNewUserTurn,
@@ -559,6 +704,8 @@ export function readTranscriptTail(
       currentCtxTokens,
       referenceActivityMs,
       priorMediaInWindow,
+      ...(lastCompletedTurn ? { lastCompletedTurn } : {}),
+      ...(pendingSteps ? { pendingSteps } : {}),
       ...(nextCheckpointScan !== undefined ? { checkpointScan: nextCheckpointScan } : {}),
       ...(checkpointScanBytes !== undefined ? { checkpointScanBytes } : {}),
     };

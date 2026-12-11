@@ -54,6 +54,7 @@ export interface EvaluateDeps {
   configOverrides?: Partial<CacheGuardConfig>;
   claudeMemSettingsPath?: string;
   fetchImpl?: typeof fetch;
+  gitTimeoutMs?: number;
 }
 
 function checkpointScanEquals(
@@ -492,20 +493,27 @@ export async function evaluatePreInvocation(
       return {};
     }
 
+    const model = tail.lastPlanner.model || (typeof payload.modelName === 'string' ? payload.modelName : '');
     const handoff = await buildAndWriteHandoff({
       handoffsDir,
       conversationId: convId,
       workspacePaths: payload.workspacePaths,
       cwd: payload.cwd,
+      transcriptPath: tail.sourcePath || transcriptPath,
+      artifactDirectoryPath: payload.artifactDirectoryPath,
+      model,
+      referenceActivityMs: tail.referenceActivityMs,
+      lastCompletedTurn: tail.lastCompletedTurn,
+      pendingSteps: tail.pendingSteps,
       lastUserInput,
       mediaCount: tail.currentUserMediaCount,
       now,
       claudeMemTimeoutMs: config.claudeMemTimeoutMs,
       claudeMemSettingsPath: deps.claudeMemSettingsPath,
       fetchImpl: deps.fetchImpl,
+      gitTimeoutMs: deps.gitTimeoutMs,
     });
 
-    const model = tail.lastPlanner.model || (typeof payload.modelName === 'string' ? payload.modelName : '');
     const budgetTokens = resolveCompactionBudget(model, env, deps.pluginDataDir);
     const userMessage = buildColdBlockMessage({
       idleMs,

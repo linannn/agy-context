@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -25,6 +26,7 @@ import {
 import { evaluateHookEvent, evaluatePostInvocation, evaluatePreInvocation } from '../src/hook/cacheGuard.ts';
 import { isCliTranscriptPath, isSlashCommand } from '../src/hook/config.ts';
 import { buildAndWriteHandoff, fetchClaudeMemSessionData, readClaudeMemEndpoint } from '../src/hook/handoff.ts';
+import { detectActiveWorktreesInTranscript, parseGitStatusPorcelainV2, parseWorktreeListPorcelain } from '../src/hook/gitContext.ts';
 import { ensureSecureHandoffsDir, loadSessionState, maybePruneGuardDir, resolveGuardRootDir, saveSessionState } from '../src/hook/state.ts';
 import { readTranscriptTail } from '../src/hook/tailReader.ts';
 
@@ -1892,6 +1894,473 @@ test('Phase 2.2: Hook checkpoint prefix scan cache avoids full backward rescan, 
       'utf-8',
     );
     assert.equal(loadSessionState(guardRootDir, badConvId, now).checkpointScan, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function gitExec(cwd: string, args: string[]): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf-8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+      LC_ALL: 'C',
+    },
+  });
+}
+
+test('Handoff enrichment: detects session-active worktree & feature commits via transcript, filters unrelated worktrees/artifacts, and includes unfinished steps & uncaptured turn', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-handoff-git-'));
+  try {
+    const repoDir = join(root, 'demo-repo');
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, ['init', '-b', 'main']);
+    writeFileSync(join(repoDir, 'README.md'), '# demo\n', 'utf-8');
+    gitExec(repoDir, ['add', 'README.md']);
+    gitExec(repoDir, ['commit', '-m', 'chore: initial commit']);
+
+    // Active linked worktree used earlier in this session
+    const activeWt = join(repoDir, '.worktrees', 'feature_active_task');
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feature_active_task', activeWt, 'main']);
+    mkdirSync(join(activeWt, 'src'), { recursive: true });
+    writeFileSync(join(activeWt, 'src', 'a.ts'), 'export const a = 1;\n', 'utf-8');
+    gitExec(activeWt, ['add', 'src/a.ts']);
+    gitExec(activeWt, ['commit', '-m', 'feat: add minute grounding logic']);
+    writeFileSync(join(activeWt, 'src', 'b.ts'), 'export const b = 2;\n', 'utf-8');
+    gitExec(activeWt, ['add', 'src/b.ts']);
+    gitExec(activeWt, ['commit', '-m', 'fix: handle edge clock rounding']);
+    writeFileSync(join(activeWt, 'notes.tmp'), 'untracked draft\n', 'utf-8');
+
+    // Unrelated linked worktree that only appears once in `git worktree list` output
+    const unrelatedWt = join(repoDir, '.worktrees', 'feature_unrelated_other');
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feature_unrelated_other', unrelatedWt, 'main']);
+    writeFileSync(join(unrelatedWt, 'other.txt'), 'other feature\n', 'utf-8');
+    gitExec(unrelatedWt, ['add', 'other.txt']);
+    gitExec(unrelatedWt, ['commit', '-m', 'feat: unrelated drama feature']);
+
+    const convId = 'eeeeeeee-1111-4000-8000-000000000001';
+    const pluginDataDir = join(root, 'plugin_data');
+    const handoffsDir = join(root, 'agy-handoffs');
+    const memSettings = join(root, 'claude-mem-settings.json');
+    writeFileSync(memSettings, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: '127.0.0.1', CLAUDE_MEM_WORKER_PORT: 37709 }));
+
+    const artifactDir = join(root, 'artifacts');
+    mkdirSync(join(artifactDir, 'scratch'), { recursive: true });
+    mkdirSync(join(artifactDir, '.system_generated'), { recursive: true });
+    writeFileSync(join(artifactDir, 'implementation_plan.md'), '# Plan\n', 'utf-8');
+    writeFileSync(join(artifactDir, 'report.html'), '<h1>Report</h1>\n', 'utf-8');
+    writeFileSync(join(artifactDir, 'implementation_plan.md.metadata.json'), '{}', 'utf-8');
+    writeFileSync(join(artifactDir, 'task.md.resolved.0'), 'old snapshot', 'utf-8');
+    writeFileSync(join(artifactDir, '.hidden.md'), 'secret', 'utf-8');
+    writeFileSync(join(artifactDir, 'transcript_backup.txt'), 'must skip', 'utf-8');
+    writeFileSync(join(artifactDir, 'preview.png'), 'png', 'utf-8');
+    writeFileSync(join(artifactDir, 'scratch', 'debug.md'), 'temp scratch', 'utf-8');
+
+    const now = Date.parse('2026-12-11T04:00:00Z');
+    const earlierSummaryAt = new Date(now - 90 * 60_000).toISOString();
+    const lastTurnAt = new Date(now - 50 * 60_000).toISOString(); // Newer than latest summary -> triggers uncaptured turn section
+    const nowIso = new Date(now).toISOString();
+
+    const transcriptRows: Array<Record<string, unknown>> = [
+      {
+        step_index: 0,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: earlierSummaryAt,
+        // Use realpathSync so this tests real non-symlink absolute paths (catches absolute+relative double-hit regression)
+        content: `Command output:\n${realpathSync(repoDir)} abc1234 [main]\n${realpathSync(unrelatedWt)} def5678 [feature_unrelated_other]\n`,
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: earlierSummaryAt,
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 100_000,
+        output_tokens: 300,
+        tool_calls: [{ name: 'edit_file', args: { Path: '.worktrees/feature_active_task/src/a.ts' } }],
+      },
+      {
+        step_index: 2,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: lastTurnAt,
+        content: '<USER_REQUEST>\n先验证下边界条件，不要创建定时任务\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nfoo\n</ADDITIONAL_METADATA>',
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: lastTurnAt,
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 260_000,
+        output_tokens: 400,
+        tool_calls: [
+          {
+            name: 'update_steps',
+            // Stringified args payload matches real host transcript serialization
+            args: JSON.stringify({
+              steps: [
+                ...Array.from({ length: 12 }, (_, idx) => ({ title: `已完成准备步骤 ${idx + 1}`, status: 'DONE' })),
+                { title: '补充端到端回归验证', status: 'in_progress' },
+                { title: '提交分支并创建 MR', status: 'pending' },
+              ],
+            }),
+          },
+        ],
+      },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        status: 'DONE',
+        created_at: lastTurnAt,
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 265_000,
+        output_tokens: 250,
+        content: '边界条件已核实通过，未创建任何定时任务，随时可以提交 MR。\n```ts\nconst longFence = "' + 'x'.repeat(500) + '";\n```',
+      },
+      {
+        step_index: 5,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '<USER_REQUEST>\n帮我创建mr吧\n</USER_REQUEST>',
+      },
+    ];
+    const transcriptPath = makeConversationFixture(root, convId, transcriptRows, { compactRows: transcriptRows });
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('/api/summaries')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 1, session_id: convId, project: 'demo-repo', created_at: earlierSummaryAt, request: '最近摘要1', completed: '完成脚本检查' },
+              { id: 2, session_id: convId, project: 'demo-repo', created_at: earlierSummaryAt, request: '最近摘要2', completed: '完成赛事配置' },
+              { id: 3, session_id: convId, project: 'demo-repo', created_at: '2026-12-09T10:00:00Z', request: '早期主线开发', completed: '实现分钟级高光定位' },
+              { id: 4, session_id: convId, project: 'demo-repo', created_at: '2026-12-09T08:00:00Z', request: '需求调研', learned: 'ESPN 分钟级缺少 wallclock' },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 10,
+              content_session_id: convId,
+              project: 'demo-repo',
+              type: 'change',
+              title: '更新仓外脚本',
+              files_modified: ['/tmp/ops-script.py'],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    const res = await evaluatePreInvocation(
+      {
+        conversationId: convId,
+        rootConversationId: convId,
+        transcriptPath,
+        workspacePaths: [repoDir],
+        artifactDirectoryPath: artifactDir,
+        lastUserInput: '帮我创建mr吧',
+        invocationNum: 0,
+      },
+      {
+        now,
+        pluginDataDir,
+        handoffsDir,
+        configFilePath: join(pluginDataDir, 'cache-guard.json'),
+        configOverrides: { enabled: true },
+        claudeMemSettingsPath: memSettings,
+        fetchImpl: mockFetch,
+        gitTimeoutMs: 2000,
+      },
+    );
+    assert.equal(res.terminationBehavior, 'terminate');
+
+    const handoffText = readFileSync(join(handoffsDir, 'eeeeeeee.md'), 'utf-8');
+    // Git & worktree: active linked worktree highlighted with commits & dirty state; unrelated excluded
+    assert.ok(handoffText.includes('## Git 与工作树状态'));
+    assert.ok(handoffText.includes('[本会话活跃 worktree]'));
+    assert.ok(handoffText.includes('feature_active_task'));
+    assert.ok(handoffText.includes('untracked 1'));
+    assert.ok(handoffText.includes('feat: add minute grounding logic'));
+    assert.ok(handoffText.includes('fix: handle edge clock rounding'));
+    assert.ok(handoffText.includes('[工作区主仓]'));
+    assert.ok(!handoffText.includes('feature_unrelated_other'), 'unrelated linked worktree must not pollute handoff');
+    assert.ok(!handoffText.includes('unrelated drama feature'), 'unrelated worktree commits must not appear');
+
+    // Model & activity metadata
+    assert.ok(handoffText.includes('- 原会话模型: `gemini-4-neon-high`'));
+    assert.ok(handoffText.includes('- 最近活动: '));
+
+    // Unfinished steps
+    assert.ok(handoffText.includes('## 未完成步骤'));
+    assert.ok(handoffText.includes('- [进行中] 补充端到端回归验证'));
+    assert.ok(handoffText.includes('- [待办] 提交分支并创建 MR'));
+
+    // Uncaptured latest turn (because lastTurnAt > earlierSummaryAt + 5s)
+    assert.ok(handoffText.includes('## 未入摘要的最近对话'));
+    assert.ok(handoffText.includes('先验证下边界条件，不要创建定时任务'));
+    assert.ok(handoffText.includes('边界条件已核实通过，未创建任何定时任务'));
+    assert.ok(!handoffText.includes('```'), 'truncated assistant reply must not leave unclosed markdown code fence');
+    assert.ok(!handoffText.includes('<USER_REQUEST>'), 'raw XML wrapper tags must be stripped');
+
+    // Compact earlier summaries preserve main storyline
+    assert.ok(handoffText.includes('### 更早阶段摘要'));
+    assert.ok(handoffText.includes('早期主线开发 -> 实现分钟级高光定位'));
+    assert.ok(handoffText.includes('需求调研 -> ESPN 分钟级缺少 wallclock'));
+
+    // Artifacts filtered cleanly without internal metadata/scratch/transcripts
+    assert.ok(handoffText.includes('## 会话产物'));
+    const planIdx = handoffText.indexOf('implementation_plan.md');
+    const reportIdx = handoffText.indexOf('report.html');
+    assert.ok(planIdx > 0 && reportIdx > planIdx, 'implementation_plan.md must be listed before generic html artifacts');
+    assert.ok(!handoffText.includes('.metadata.json'));
+    assert.ok(!handoffText.includes('.resolved'));
+    assert.ok(!handoffText.includes('.hidden.md'));
+    assert.ok(!handoffText.includes('transcript_backup.txt'));
+    assert.ok(!handoffText.includes('preview.png'));
+    assert.ok(!handoffText.includes('scratch/debug.md'));
+    assert.ok(!handoffText.includes('transcript.jsonl'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Handoff noise guards: omits redundant sections when caught up/done/non-git, handles linked-worktree workspace, and guards prefix worktree names', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cg-handoff-clean-'));
+  try {
+    // 1. Prefix-similar worktree names must not falsely match in transcript scan
+    const repoDir = join(root, 'prefix-repo');
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, ['init', '-b', 'main']);
+    writeFileSync(join(repoDir, 'a.txt'), 'init\n', 'utf-8');
+    gitExec(repoDir, ['add', 'a.txt']);
+    gitExec(repoDir, ['commit', '-m', 'init']);
+
+    const wtShort = join(repoDir, '.worktrees', 'feat_x');
+    const wtLong = join(repoDir, '.worktrees', 'feat_x_extra');
+    const wtUtfShort = join(repoDir, '.worktrees', '功能');
+    const wtUtfLong = join(repoDir, '.worktrees', '功能二');
+    const wtExternalShort = join(root, 'wt'); // intentionally shorter path than repoDir
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feat_x', wtShort, 'main']);
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feat_x_extra', wtLong, 'main']);
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feat_utf_short', wtUtfShort, 'main']);
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feat_utf_long', wtUtfLong, 'main']);
+    gitExec(repoDir, ['worktree', 'add', '-b', 'feat_ext_short', wtExternalShort, 'main']);
+
+    const scanLog = join(root, 'logs', 'transcript.jsonl');
+    writeJsonl(scanLog, [
+      // One-off realpath listing (without trailing slash) must not falsely match
+      { step_index: 0, type: 'GENERIC', content: `listed ${realpathSync(wtShort)} [feat_x]\n` },
+      // Suffix inside a longer ASCII path must not falsely match wtExternalShort
+      { step_index: 1, type: 'GENERIC', content: `read /prefix${realpathSync(wtExternalShort)}/fake.ts` },
+      { step_index: 2, type: 'GENERIC', content: `edited ${realpathSync(wtLong)}/src/index.ts and .worktrees/功能二/main.ts` },
+    ]);
+    const parsedList = parseWorktreeListPorcelain(gitExec(repoDir, ['worktree', 'list', '--porcelain']));
+    const detected = detectActiveWorktreesInTranscript(scanLog, parsedList.repoRoot, parsedList.entries.slice(1));
+    const shortEntry = parsedList.entries.find((e) => e.branch === 'feat_x')!;
+    const longEntry = parsedList.entries.find((e) => e.branch === 'feat_x_extra')!;
+    const utfShortEntry = parsedList.entries.find((e) => e.branch === 'feat_utf_short')!;
+    const utfLongEntry = parsedList.entries.find((e) => e.branch === 'feat_utf_long')!;
+    const extShortEntry = parsedList.entries.find((e) => e.branch === 'feat_ext_short')!;
+    assert.equal(detected.has(longEntry.realPath), true);
+    assert.equal(detected.has(shortEntry.realPath), false, 'feat_x must not prefix-match feat_x_extra or realpath listing');
+    assert.equal(detected.has(utfLongEntry.realPath), true);
+    assert.equal(detected.has(utfShortEntry.realPath), false, 'UTF-8 worktree prefix must not false-match');
+    assert.equal(detected.has(extShortEntry.realPath), false, 'absolute path suffix inside longer ASCII path must not false-match');
+
+    // 2. Parser unit check for porcelain v2 status (including unmerged conflicts) & bare worktree parsing
+    const st = parseGitStatusPorcelainV2(
+      [
+        '# branch.oid 1234567890abcdef',
+        '# branch.head feature_abc',
+        '# branch.upstream origin/feature_abc',
+        '# branch.ab +3 -1',
+        '1 M. N... 100644 100644 100644 a b src/a.ts',
+        '1 .M N... 100644 100644 100644 a b src/b.ts',
+        '1 MM N... 100644 100644 100644 a b src/c.ts',
+        'u UU N... 100644 100644 100644 100644 a b c src/conflict.ts',
+        '? untracked.txt',
+      ].join('\n'),
+    );
+    assert.equal(st.branch, 'feature_abc');
+    assert.equal(st.headSha, '12345678');
+    assert.equal(st.upstream, 'origin/feature_abc');
+    assert.equal(st.ahead, 3);
+    assert.equal(st.behind, 1);
+    assert.equal(st.staged, 2);
+    assert.equal(st.unstaged, 2);
+    assert.equal(st.conflicted, 1);
+    assert.equal(st.untracked, 1);
+    assert.equal(st.statusKnown, true);
+
+    const bareParsed = parseWorktreeListPorcelain(
+      [
+        `worktree ${join(root, 'bare.git')}`,
+        'bare',
+        '',
+        `worktree ${wtExternalShort}`,
+        'HEAD 0000000000000000000000000000000000000000',
+        'branch refs/heads/feat_ext_short',
+      ].join('\n'),
+    );
+    assert.equal(bareParsed.hasBareRoot, true);
+    assert.equal(bareParsed.repoRoot, join(root, 'bare.git'));
+    assert.equal(bareParsed.entries.length, 1);
+    assert.equal(bareParsed.entries[0].isMain, false, 'linked worktree under bare repo must not be marked isMain');
+    assert.equal(bareParsed.entries[0].headSha, '', 'unborn all-zero HEAD OID must be treated as empty');
+
+    // Empty-text/image-only previous USER_EXPLICIT must not cross-pair with N-2 user prompt; empty update_steps clears earlier list
+    const emptyTurnLog = makeConversationFixture(root, 'eeeeeeee-3333-4000-8000-000000000003', [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-11T04:00:00Z', content: '<USER_REQUEST>\n更早一轮提问\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-11T04:00:05Z', model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 50_000, output_tokens: 50, tool_calls: [{ name: 'update_steps', args: { steps: [{ title: '旧未完成步骤', status: 'in_progress' }] } }] },
+      { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-11T04:01:00Z', content: '', media: [{ mime_type: 'image/png' }] },
+      { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-11T04:01:05Z', model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 100_000, output_tokens: 100, tool_calls: [{ name: 'update_steps', args: { steps: [] } }] },
+      { step_index: 4, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-11T04:01:10Z', model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 100_000, output_tokens: 100, content: '已看完截图' },
+      { step_index: 5, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-11T04:50:00Z', content: '<USER_REQUEST>\n新问题\n</USER_REQUEST>' },
+    ]);
+    const emptyTurnTail = readTranscriptTail(emptyTurnLog);
+    assert.equal(emptyTurnTail?.lastCompletedTurn?.assistantText, '已看完截图');
+    assert.equal(emptyTurnTail?.lastCompletedTurn?.userText, '', 'empty-text previous explicit turn must not pull N-2 prompt');
+    assert.equal(emptyTurnTail?.pendingSteps, undefined, 'explicit empty update_steps must clear earlier unfinished checklist');
+
+    // Non-explicit USER_INPUT between previous explicit turn and current turn must block cross-turn pairing
+    const nonExplicitLog = makeConversationFixture(root, 'eeeeeeee-2222-4000-8000-000000000002', [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-11T04:00:00Z', content: '<USER_REQUEST>\n早期提问\n</USER_REQUEST>' },
+      { step_index: 1, type: 'USER_INPUT', source: 'SYSTEM_WAKEUP', status: 'DONE', created_at: '2026-12-11T04:01:00Z', content: 'wakeup' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: '2026-12-11T04:01:05Z', model: 'gemini-3-pro', input_tokens: 10_000, cache_read_tokens: 100_000, output_tokens: 100, content: '唤醒回复' },
+      { step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-11T04:50:00Z', content: '<USER_REQUEST>\n新问题\n</USER_REQUEST>' },
+    ]);
+    const nonExplicitTail = readTranscriptTail(nonExplicitLog);
+    assert.equal(nonExplicitTail?.lastCompletedTurn?.assistantText, '唤醒回复');
+    assert.equal(nonExplicitTail?.lastCompletedTurn?.userText, '', 'must not bridge explicit user text across non-explicit input');
+
+    // 3. Non-git dir + caught-up summary + all-done steps + scratch-only artifacts -> zero noise sections
+    const nonGitDir = join(root, 'plain-folder');
+    const noisyArtifactDir = join(root, 'noisy-artifacts');
+    mkdirSync(nonGitDir, { recursive: true });
+    mkdirSync(join(noisyArtifactDir, 'scratch'), { recursive: true });
+    writeFileSync(join(noisyArtifactDir, 'img.png'), 'png', 'utf-8');
+    writeFileSync(join(noisyArtifactDir, 'x.metadata.json'), '{}', 'utf-8');
+    writeFileSync(join(noisyArtifactDir, 'scratch', 'a.md'), 'tmp', 'utf-8');
+
+    const memSettings = join(root, 'mem.json');
+    writeFileSync(memSettings, JSON.stringify({ CLAUDE_MEM_WORKER_HOST: '127.0.0.1', CLAUDE_MEM_WORKER_PORT: 37710 }));
+    const handoffsDir = join(root, 'handoffs');
+    const now = Date.parse('2026-12-11T05:00:00Z');
+    const convClean = 'ffffffff-1111-4000-8000-000000000002';
+
+    const cleanRes = await buildAndWriteHandoff({
+      handoffsDir,
+      conversationId: convClean,
+      workspacePaths: [nonGitDir],
+      artifactDirectoryPath: noisyArtifactDir,
+      lastCompletedTurn: {
+        userText: '已总结过的提问',
+        assistantText: '已总结过的回复',
+        completedAtMs: Date.parse('2026-12-11T04:00:00Z'),
+      },
+      pendingSteps: [{ title: '全部完成步骤', status: 'done' }],
+      lastUserInput: '继续',
+      now,
+      claudeMemTimeoutMs: 1000,
+      claudeMemSettingsPath: memSettings,
+      fetchImpl: async (input) => {
+        if (String(input).includes('/api/summaries')) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 1,
+                  session_id: convClean,
+                  project: 'plain-folder',
+                  created_at: '2026-12-11T04:00:10Z', // newer than lastCompletedTurn -> already covered
+                  request: '总结任务',
+                  completed: '已完成',
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      },
+    });
+    assert.equal(cleanRes.written, true);
+    const cleanText = readFileSync(cleanRes.filePath, 'utf-8');
+    assert.ok(!cleanText.includes('## Git 与工作树状态'), 'non-git workspace must omit Git section');
+    assert.ok(!cleanText.includes('## 未完成步骤'), 'all-done checklist must be omitted');
+    assert.ok(!cleanText.includes('## 未入摘要的最近对话'), 'caught-up summary must not duplicate last turn');
+    assert.ok(!cleanText.includes('## 会话产物'), 'scratch/png/metadata-only artifact dir must omit artifact section');
+
+    // 4. Opening workspace directly inside a 4th active linked worktree (shorter path) must still prioritize and keep it
+    const convLinked = 'ffffffff-1111-4000-8000-000000000003';
+    const manyActiveLog = join(root, 'logs-many', 'transcript.jsonl');
+    writeJsonl(manyActiveLog, [
+      {
+        step_index: 0,
+        type: 'GENERIC',
+        content: [
+          `edited ${realpathSync(wtShort)}/a.ts`,
+          `edited ${realpathSync(wtLong)}/b.ts`,
+          `edited ${realpathSync(wtUtfShort)}/c.ts`,
+          `edited ${realpathSync(wtUtfLong)}/d.ts`,
+        ].join('\n'),
+      },
+    ]);
+    const linkedRes = await buildAndWriteHandoff({
+      handoffsDir,
+      conversationId: convLinked,
+      workspacePaths: [wtExternalShort],
+      transcriptPath: manyActiveLog,
+      pendingSteps: [
+        ...Array.from({ length: 12 }, (_, idx) => ({ title: `待办项 ${idx + 1}`, status: 'pending' as const })),
+        { title: '正在执行的关键步骤', status: 'in_progress' as const },
+      ],
+      lastUserInput: '提 MR',
+      now,
+      claudeMemTimeoutMs: 1000,
+      claudeMemSettingsPath: memSettings,
+      gitTimeoutMs: 2000,
+      fetchImpl: async (input) => {
+        if (String(input).includes('/api/summaries')) {
+          return new Response(
+            JSON.stringify({ items: [{ id: 2, session_id: convLinked, project: 'prefix-repo', request: 'worktree 开发' }] }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
+      },
+    });
+    assert.equal(linkedRes.written, true);
+    const linkedText = readFileSync(linkedRes.filePath, 'utf-8');
+    assert.ok(linkedText.includes('主仓库:'));
+    assert.ok(linkedText.includes('[当前 worktree]'), 'current workspace worktree must survive active worktree cap');
+    assert.ok(linkedText.includes('feat_ext_short'));
+    assert.ok(linkedText.includes('- [进行中] 正在执行的关键步骤'), 'in_progress step beyond index 12 must be prioritized over pending');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,6 +1,6 @@
 // src/hook/cacheGuard.ts
-import { readFileSync as readFileSync5, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFileSync as readFileSync5, realpathSync as realpathSync2 } from "node:fs";
+import { resolve as resolve2 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/shared/cacheSurvival.ts
@@ -436,32 +436,487 @@ function readCompactionThresholdFromDiskSync(model, contextWindow, maxOutputToke
 }
 
 // src/hook/handoff.ts
-import { existsSync as existsSync4, readFileSync as readFileSync4 } from "node:fs";
+import { existsSync as existsSync5, readdirSync as readdirSync2, readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename2, join as join4 } from "node:path";
+import { basename as basename2, extname, join as join5 } from "node:path";
+
+// src/hook/gitContext.ts
+import { execFile } from "node:child_process";
+import { closeSync, existsSync as existsSync3, fstatSync, openSync, readSync, realpathSync, statSync as statSync3 } from "node:fs";
+import { dirname as dirname3, isAbsolute, join as join3, relative, resolve } from "node:path";
+var DEFAULT_GIT_TIMEOUT_MS = 450;
+var DEFAULT_TOTAL_BUDGET_MS = 1200;
+var MIN_REMAINING_MS = 50;
+var MAX_REPOS = 3;
+var MAX_ACTIVE_WORKTREES_PER_REPO = 3;
+var MAX_RECENT_COMMITS = 6;
+var TRANSCRIPT_SCAN_CHUNK_BYTES = 1024 * 1024;
+var TRANSCRIPT_SCAN_MAX_BYTES = 16 * 1024 * 1024;
+function stripTrailingSlash(p) {
+  return p.length > 1 ? p.replace(/\/+$/, "") : p;
+}
+function safeRealpath(p) {
+  const clean = stripTrailingSlash(resolve(p));
+  try {
+    return stripTrailingSlash(realpathSync(clean));
+  } catch {
+    return clean;
+  }
+}
+function isDirectorySafe(p) {
+  try {
+    return statSync3(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function isPathUnder(childPath, parentPath) {
+  const child = stripTrailingSlash(childPath);
+  const parent = stripTrailingSlash(parentPath);
+  return Boolean(child && parent && (child === parent || child.startsWith(`${parent}/`)));
+}
+function runGit(cwd, args, timeoutMs, deadlineMs) {
+  const effectiveTimeout = Math.min(timeoutMs, deadlineMs - Date.now());
+  if (effectiveTimeout < MIN_REMAINING_MS) return Promise.resolve(null);
+  return new Promise((resolvePromise) => {
+    execFile(
+      "git",
+      [...args],
+      {
+        cwd,
+        timeout: effectiveTimeout,
+        maxBuffer: 256 * 1024,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" }
+      },
+      (err, stdout) => {
+        resolvePromise(err ? null : typeof stdout === "string" ? stdout : "");
+      }
+    );
+  });
+}
+function parseWorktreeListPorcelain(output) {
+  const entries = [];
+  let bareRoot = "";
+  for (const block of output.replace(/\r\n/g, "\n").split(/\n\n+/)) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) continue;
+    let wtPath = "";
+    let headSha = "";
+    let branch = "";
+    let detached = false;
+    let bare = false;
+    let prunable = false;
+    for (const line of lines) {
+      if (line.startsWith("worktree ")) wtPath = stripTrailingSlash(line.slice(9).trim());
+      else if (line.startsWith("HEAD ")) {
+        const rawSha = line.slice(5).trim();
+        headSha = /^0+$/.test(rawSha) ? "" : rawSha.slice(0, 8);
+      } else if (line.startsWith("branch ")) {
+        const ref = line.slice(7).trim();
+        branch = ref.startsWith("refs/heads/") ? ref.slice(11) : ref;
+      } else if (line === "detached") detached = true;
+      else if (line === "bare") bare = true;
+      else if (line === "prunable" || line.startsWith("prunable ")) prunable = true;
+    }
+    if (!wtPath || prunable) continue;
+    if (bare) {
+      if (!bareRoot) bareRoot = wtPath;
+      continue;
+    }
+    if (!existsSync3(wtPath)) continue;
+    entries.push({
+      path: wtPath,
+      realPath: safeRealpath(wtPath),
+      headSha,
+      branch: detached ? "HEAD (detached)" : branch || "HEAD",
+      detached,
+      isMain: !bareRoot && entries.length === 0
+    });
+  }
+  return {
+    repoRoot: bareRoot || entries[0]?.path || "",
+    hasBareRoot: Boolean(bareRoot),
+    entries
+  };
+}
+function parseGitStatusPorcelainV2(output) {
+  let headSha = "";
+  let branch = "HEAD";
+  let detached = false;
+  let upstream;
+  let ahead = 0;
+  let behind = 0;
+  let staged = 0;
+  let unstaged = 0;
+  let untracked = 0;
+  let conflicted = 0;
+  for (const line of output.replace(/\r\n/g, "\n").split("\n")) {
+    if (!line) continue;
+    if (line.startsWith("# branch.oid ")) {
+      const oid = line.slice(13).trim();
+      if (oid && oid !== "(initial)") headSha = oid.slice(0, 8);
+    } else if (line.startsWith("# branch.head ")) {
+      const head = line.slice(14).trim();
+      if (head === "(detached)") {
+        detached = true;
+        branch = "HEAD (detached)";
+      } else if (head) {
+        branch = head;
+      }
+    } else if (line.startsWith("# branch.upstream ")) {
+      const up = line.slice(18).trim();
+      if (up) upstream = up;
+    } else if (line.startsWith("# branch.ab ")) {
+      const m = /\+(\d+)\s+-(\d+)/.exec(line);
+      if (m) {
+        ahead = Number(m[1]) || 0;
+        behind = Number(m[2]) || 0;
+      }
+    } else if (line.startsWith("1 ") || line.startsWith("2 ")) {
+      if (line[2] && line[2] !== ".") staged++;
+      if (line[3] && line[3] !== ".") unstaged++;
+    } else if (line.startsWith("u ")) {
+      conflicted++;
+    } else if (line.startsWith("? ")) {
+      untracked++;
+    }
+  }
+  return {
+    branch,
+    detached,
+    headSha,
+    ...upstream ? { upstream } : {},
+    ahead,
+    behind,
+    staged,
+    unstaged,
+    untracked,
+    conflicted,
+    statusKnown: true
+  };
+}
+function isAsciiPathWordByte(byte) {
+  if (byte === void 0) return false;
+  return byte >= 48 && byte <= 57 || byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122 || byte === 45 || byte === 46 || byte === 95;
+}
+function isPathWordByte(byte) {
+  return byte !== void 0 && (byte >= 128 || isAsciiPathWordByte(byte));
+}
+function detectActiveWorktreesInTranscript(transcriptPath, repoRoot, linkedWorktrees, deadlineMs) {
+  const matched = /* @__PURE__ */ new Set();
+  if (!transcriptPath || linkedWorktrees.length === 0) return matched;
+  const compactPath = join3(dirname3(transcriptPath), "transcript.jsonl");
+  const scanPath = existsSync3(compactPath) ? compactPath : existsSync3(transcriptPath) ? transcriptPath : "";
+  if (!scanPath) return matched;
+  const repoRealRoot = safeRealpath(repoRoot);
+  const candidates = [];
+  let maxNeedleLen = 0;
+  for (const wt of linkedWorktrees) {
+    const rawSet = /* @__PURE__ */ new Set();
+    if (wt.path) rawSet.add(`${wt.path}/`);
+    if (wt.realPath && wt.realPath !== wt.path) rawSet.add(`${wt.realPath}/`);
+    if (isPathUnder(wt.realPath, repoRealRoot) && wt.realPath !== repoRealRoot) {
+      const rel = relative(repoRealRoot, wt.realPath).replace(/\\/g, "/");
+      if (rel.includes("/") && rel.length >= 6) rawSet.add(`${rel}/`);
+    }
+    const needles = [...rawSet].map((s) => Buffer.from(s, "utf-8"));
+    if (needles.length === 0) continue;
+    for (const n of needles) maxNeedleLen = Math.max(maxNeedleLen, n.length);
+    candidates.push({ key: wt.realPath, needles });
+  }
+  if (candidates.length === 0) return matched;
+  let fd;
+  try {
+    fd = openSync(scanPath, "r");
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0) return matched;
+    let end = st.size;
+    let scannedBytes = 0;
+    while (end > 0 && scannedBytes < TRANSCRIPT_SCAN_MAX_BYTES && matched.size < candidates.length) {
+      if (deadlineMs !== void 0 && Date.now() >= deadlineMs) break;
+      const start = Math.max(0, end - TRANSCRIPT_SCAN_CHUNK_BYTES);
+      const readStart = Math.max(0, start - 1);
+      const readEnd = Math.min(st.size, end + maxNeedleLen);
+      const buf = Buffer.allocUnsafe(readEnd - readStart);
+      const n = readSync(fd, buf, 0, buf.length, readStart);
+      if (n <= 0) break;
+      scannedBytes += end - start;
+      const slice = buf.subarray(0, n);
+      const contentOffset = start - readStart;
+      const validEnd = contentOffset + (end - start);
+      for (const cand of candidates) {
+        if (matched.has(cand.key)) continue;
+        for (const needle of cand.needles) {
+          let pos = contentOffset;
+          while (pos < validEnd) {
+            const idx = slice.indexOf(needle, pos);
+            if (idx === -1 || idx >= validEnd) break;
+            pos = idx + 1;
+            const prevByte = idx > 0 ? slice[idx - 1] : void 0;
+            if (needle[0] === 47) {
+              if (isAsciiPathWordByte(prevByte)) continue;
+            } else if (isPathWordByte(prevByte)) {
+              continue;
+            }
+            matched.add(cand.key);
+            break;
+          }
+          if (matched.has(cand.key)) break;
+        }
+      }
+      end = start;
+    }
+  } catch {
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+  return matched;
+}
+async function resolveDefaultBaseRefs(repoDir, timeoutMs, deadlineMs) {
+  const out = await runGit(
+    repoDir,
+    [
+      "for-each-ref",
+      "--format=%(refname)%09%(symref)",
+      "refs/remotes/origin/HEAD",
+      "refs/remotes/origin/main",
+      "refs/remotes/origin/master",
+      "refs/heads/main",
+      "refs/heads/master"
+    ],
+    timeoutMs,
+    deadlineMs
+  );
+  if (!out) return { primary: null, fallback: null };
+  const present = /* @__PURE__ */ new Set();
+  let originHeadTarget = null;
+  for (const line of out.replace(/\r\n/g, "\n").split("\n")) {
+    if (!line) continue;
+    const [ref, symref] = line.split("	");
+    if (ref === "refs/remotes/origin/HEAD" && symref?.trim()) {
+      const target = symref.trim();
+      originHeadTarget = target.startsWith("refs/remotes/") ? target.slice("refs/remotes/".length) : target.startsWith("refs/heads/") ? target.slice("refs/heads/".length) : target;
+    }
+    if (ref) present.add(ref);
+  }
+  const priority = [
+    ["refs/remotes/origin/main", "origin/main"],
+    ["refs/remotes/origin/master", "origin/master"],
+    ["refs/heads/main", "main"],
+    ["refs/heads/master", "master"]
+  ];
+  let fallback = null;
+  for (const [fullRef, shortRef] of priority) {
+    if (present.has(fullRef)) {
+      fallback = shortRef;
+      break;
+    }
+  }
+  if (originHeadTarget) {
+    return { primary: originHeadTarget, fallback: fallback !== originHeadTarget ? fallback : null };
+  }
+  return { primary: fallback, fallback: null };
+}
+async function fetchRecentCommitsForWorktree(wtPath, status, baseRefs, timeoutMs, deadlineMs) {
+  const candidates = [];
+  const pushBaseIfBranchDiffers = (ref) => {
+    if (!ref || status.detached) return;
+    const short = ref.slice(ref.indexOf("/") + 1);
+    if (status.branch !== short && !candidates.includes(ref)) candidates.push(ref);
+  };
+  pushBaseIfBranchDiffers(baseRefs.primary);
+  pushBaseIfBranchDiffers(baseRefs.fallback);
+  if (status.upstream && status.ahead > 0 && !candidates.includes(status.upstream)) {
+    candidates.push(status.upstream);
+  }
+  for (const compareBase of candidates) {
+    const out = await runGit(
+      wtPath,
+      ["log", "--format=%h %s", "--no-decorate", "-n", String(MAX_RECENT_COMMITS), `${compareBase}..HEAD`],
+      timeoutMs,
+      deadlineMs
+    );
+    if (out === null) continue;
+    const commits = out.replace(/\r\n/g, "\n").split("\n").map((l) => {
+      const t = l.trim();
+      return t.length > 96 ? `${t.slice(0, 95).trimEnd()}\u2026` : t;
+    }).filter(Boolean);
+    return commits.length > 0 ? { baseRef: compareBase, commits } : null;
+  }
+  return null;
+}
+async function collectGitHandoffContexts(opts) {
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
+  const totalBudgetMs = opts.totalBudgetMs ?? (opts.timeoutMs !== void 0 ? Math.max(DEFAULT_TOTAL_BUDGET_MS, opts.timeoutMs * 3) : DEFAULT_TOTAL_BUDGET_MS);
+  const deadlineMs = Date.now() + totalBudgetMs;
+  const rawDirs = [...opts.workspacePaths || [], opts.cwd || ""];
+  const uniqueDirs = [];
+  const seenReal = /* @__PURE__ */ new Set();
+  for (const d of rawDirs) {
+    if (typeof d !== "string" || !d.trim()) continue;
+    const clean = stripTrailingSlash(d.trim());
+    if (!isDirectorySafe(clean)) continue;
+    const real = safeRealpath(clean);
+    if (seenReal.has(real)) continue;
+    seenReal.add(real);
+    uniqueDirs.push({ raw: clean, real });
+    if (uniqueDirs.length >= MAX_REPOS) break;
+  }
+  if (uniqueDirs.length === 0) return [];
+  const probes = await Promise.all(
+    uniqueDirs.map(async (dir) => {
+      const raw = await runGit(dir.raw, ["worktree", "list", "--porcelain"], timeoutMs, deadlineMs);
+      return raw ? { dir, parsed: parseWorktreeListPorcelain(raw) } : null;
+    })
+  );
+  const reposByKey = /* @__PURE__ */ new Map();
+  for (const probe of probes) {
+    if (!probe || probe.parsed.entries.length === 0) continue;
+    const { dir, parsed } = probe;
+    const repoKey = safeRealpath(parsed.repoRoot);
+    let matchedWt = null;
+    for (const entry of parsed.entries) {
+      if (isPathUnder(dir.real, entry.realPath) && (!matchedWt || entry.realPath.length > matchedWt.realPath.length)) {
+        matchedWt = entry;
+      }
+    }
+    const target = matchedWt || parsed.entries[0];
+    const existing = reposByKey.get(repoKey);
+    if (existing) {
+      existing.workspaceReals.add(target.realPath);
+    } else {
+      reposByKey.set(repoKey, {
+        parsed,
+        primaryReal: target.realPath,
+        workspaceReals: /* @__PURE__ */ new Set([target.realPath])
+      });
+    }
+  }
+  if (reposByKey.size === 0) return [];
+  const rawModified = (opts.modifiedFiles || []).filter(
+    (f) => typeof f === "string" && f.trim().length > 0
+  );
+  return Promise.all(
+    [...reposByKey.values()].map(async (repo) => {
+      const { parsed, primaryReal, workspaceReals } = repo;
+      const mainEntry = parsed.entries.find((e) => e.isMain) || null;
+      const linkedEntries = parsed.entries.filter((e) => !e.isMain);
+      const primaryEntry = parsed.entries.find((e) => e.realPath === primaryReal) || parsed.entries[0];
+      const relativeBaseDir = parsed.hasBareRoot ? primaryEntry.path : parsed.repoRoot;
+      const resolvedModified = rawModified.map((f) => {
+        const clean = stripTrailingSlash(f.trim());
+        const abs = isAbsolute(clean) ? clean : resolve(relativeBaseDir, clean);
+        return { raw: abs, real: existsSync3(abs) ? safeRealpath(abs) : abs };
+      });
+      const activeLinkedReals = /* @__PURE__ */ new Set();
+      const remainingForTranscript = [];
+      for (const wt of linkedEntries) {
+        const hitWorkspace = workspaceReals.has(wt.realPath);
+        const hitModified = resolvedModified.some(
+          (f) => isPathUnder(f.raw, wt.path) || isPathUnder(f.real, wt.realPath)
+        );
+        if (hitWorkspace || hitModified) activeLinkedReals.add(wt.realPath);
+        else remainingForTranscript.push(wt);
+      }
+      if (remainingForTranscript.length > 0 && opts.transcriptPath && Date.now() < deadlineMs) {
+        for (const real of detectActiveWorktreesInTranscript(
+          opts.transcriptPath,
+          parsed.repoRoot,
+          remainingForTranscript,
+          deadlineMs
+        )) {
+          activeLinkedReals.add(real);
+        }
+      }
+      const selectedEntries = [];
+      for (const wt of linkedEntries) {
+        if (workspaceReals.has(wt.realPath)) {
+          selectedEntries.push(wt);
+          if (selectedEntries.length >= MAX_ACTIVE_WORKTREES_PER_REPO) break;
+        }
+      }
+      for (const wt of linkedEntries) {
+        if (selectedEntries.length >= MAX_ACTIVE_WORKTREES_PER_REPO) break;
+        if (!workspaceReals.has(wt.realPath) && activeLinkedReals.has(wt.realPath)) {
+          selectedEntries.push(wt);
+        }
+      }
+      if (mainEntry && (workspaceReals.has(mainEntry.realPath) || selectedEntries.length === 0)) {
+        selectedEntries.push(mainEntry);
+      }
+      if (selectedEntries.length === 0) {
+        selectedEntries.push(primaryEntry);
+      }
+      const [defaultBaseRefs, rawStatuses] = await Promise.all([
+        resolveDefaultBaseRefs(selectedEntries[0].path, timeoutMs, deadlineMs),
+        Promise.all(
+          selectedEntries.map((wt) => runGit(wt.path, ["status", "--porcelain=v2", "--branch"], timeoutMs, deadlineMs))
+        )
+      ]);
+      const worktrees = await Promise.all(
+        selectedEntries.map(async (wt, idx) => {
+          const statusRaw = rawStatuses[idx];
+          const status = statusRaw ? parseGitStatusPorcelainV2(statusRaw) : {
+            branch: wt.branch,
+            detached: wt.detached,
+            headSha: wt.headSha,
+            ahead: 0,
+            behind: 0,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            statusKnown: false
+          };
+          if (!status.headSha && wt.headSha) status.headSha = wt.headSha;
+          const recent = await fetchRecentCommitsForWorktree(wt.path, status, defaultBaseRefs, timeoutMs, deadlineMs);
+          return {
+            path: wt.path,
+            isMain: wt.isMain,
+            isWorkspace: workspaceReals.has(wt.realPath),
+            sessionActive: !wt.isMain && activeLinkedReals.has(wt.realPath),
+            status,
+            ...recent ? { recentCommitsBase: recent.baseRef, recentCommits: recent.commits } : {}
+          };
+        })
+      );
+      return {
+        repoRoot: parsed.repoRoot,
+        primaryWorktreePath: primaryEntry.path,
+        primaryIsLinkedWorktree: !primaryEntry.isMain,
+        worktrees
+      };
+    })
+  );
+}
 
 // src/hook/state.ts
 import {
   chmodSync,
-  existsSync as existsSync3,
+  existsSync as existsSync4,
   lstatSync,
   mkdirSync as mkdirSync3,
   readdirSync,
   readFileSync as readFileSync3,
   renameSync,
-  statSync as statSync3,
+  statSync as statSync4,
   unlinkSync,
   writeFileSync
 } from "node:fs";
-import { join as join3 } from "node:path";
+import { join as join4 } from "node:path";
 var SAFE_CONV_ID_RE = /^[0-9a-zA-Z_-]{6,128}$/;
 var DEFAULT_HANDOFFS_DIR = "/tmp/agy-handoffs";
 function resolveGuardRootDir(env = process.env, explicitDir) {
-  if (explicitDir) return join3(explicitDir, "cache-guard");
-  return join3(resolveSharedPluginDataDir(env), "cache-guard");
+  if (explicitDir) return join4(explicitDir, "cache-guard");
+  return join4(resolveSharedPluginDataDir(env), "cache-guard");
 }
 function sessionStatePath(guardRootDir, convId) {
-  return join3(guardRootDir, "sessions", `${convId}.json`);
+  return join4(guardRootDir, "sessions", `${convId}.json`);
 }
 function shortConversationId(convId) {
   return convId.slice(0, 8);
@@ -478,7 +933,7 @@ function isOwnedPrivateDir(dirPath) {
 }
 function ensureSecureHandoffsDir(handoffsDir = DEFAULT_HANDOFFS_DIR) {
   try {
-    if (!existsSync3(handoffsDir)) {
+    if (!existsSync4(handoffsDir)) {
       mkdirSync3(handoffsDir, { recursive: true, mode: 448 });
     }
     if (!isOwnedPrivateDir(handoffsDir)) return null;
@@ -489,7 +944,7 @@ function ensureSecureHandoffsDir(handoffsDir = DEFAULT_HANDOFFS_DIR) {
   }
 }
 function handoffFilePath(handoffsDir, convId) {
-  return join3(handoffsDir, `${shortConversationId(convId)}.md`);
+  return join4(handoffsDir, `${shortConversationId(convId)}.md`);
 }
 function emptyState(now) {
   return { version: 1, updatedAt: now };
@@ -497,7 +952,7 @@ function emptyState(now) {
 function loadSessionState(guardRootDir, convId, now = Date.now()) {
   if (!SAFE_CONV_ID_RE.test(convId)) return emptyState(now);
   const p = sessionStatePath(guardRootDir, convId);
-  if (!existsSync3(p)) return emptyState(now);
+  if (!existsSync4(p)) return emptyState(now);
   try {
     const raw = JSON.parse(readFileSync3(p, "utf-8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || raw.version !== 1) {
@@ -586,7 +1041,7 @@ function loadSessionState(guardRootDir, convId, now = Date.now()) {
   }
 }
 function writeFileAtomicallySync(filePath, content, mode) {
-  const dir = join3(filePath, "..");
+  const dir = join4(filePath, "..");
   mkdirSync3(dir, { recursive: true, ...mode !== void 0 ? { mode: 448 } : {} });
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
@@ -601,7 +1056,7 @@ function writeFileAtomicallySync(filePath, content, mode) {
   }
 }
 function pruneOldFilesInDir(dirPath, cutoffMs) {
-  if (!existsSync3(dirPath)) return;
+  if (!existsSync4(dirPath)) return;
   let names;
   try {
     names = readdirSync(dirPath);
@@ -610,7 +1065,7 @@ function pruneOldFilesInDir(dirPath, cutoffMs) {
   }
   for (const name of names) {
     if (name.startsWith(".")) continue;
-    const full = join3(dirPath, name);
+    const full = join4(dirPath, name);
     try {
       const st = lstatSync(full);
       if (!st.isSymbolicLink() && st.isFile() && st.mtimeMs < cutoffMs) {
@@ -621,17 +1076,17 @@ function pruneOldFilesInDir(dirPath, cutoffMs) {
   }
 }
 function maybePruneGuardDir(guardRootDir, now, stateTtlMs, gcIntervalMs, handoffsDir = DEFAULT_HANDOFFS_DIR) {
-  const marker = join3(guardRootDir, ".last-gc");
+  const marker = join4(guardRootDir, ".last-gc");
   try {
-    if (existsSync3(marker)) {
-      const st = statSync3(marker);
+    if (existsSync4(marker)) {
+      const st = statSync4(marker);
       if (now - st.mtimeMs < gcIntervalMs) return;
     }
     mkdirSync3(guardRootDir, { recursive: true });
     writeFileSync(marker, String(now), "utf-8");
     const cutoff = now - stateTtlMs;
-    pruneOldFilesInDir(join3(guardRootDir, "sessions"), cutoff);
-    pruneOldFilesInDir(join3(guardRootDir, "handoffs"), cutoff);
+    pruneOldFilesInDir(join4(guardRootDir, "sessions"), cutoff);
+    pruneOldFilesInDir(join4(guardRootDir, "handoffs"), cutoff);
     if (isOwnedPrivateDir(handoffsDir)) {
       pruneOldFilesInDir(handoffsDir, cutoff);
     }
@@ -653,8 +1108,8 @@ function saveSessionState(guardRootDir, convId, state, now = Date.now(), stateTt
 // src/hook/handoff.ts
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1"]);
 function readClaudeMemEndpoint(settingsPath) {
-  const p = settingsPath || join4(homedir2(), ".claude-mem", "settings.json");
-  if (!existsSync4(p)) return null;
+  const p = settingsPath || join5(homedir2(), ".claude-mem", "settings.json");
+  if (!existsSync5(p)) return null;
   const fallback = { host: "127.0.0.1", port: 37777 };
   try {
     const parsed = JSON.parse(readFileSync4(p, "utf-8"));
@@ -688,7 +1143,7 @@ async function fetchClaudeMemSessionData(convId, endpoint, timeoutMs, fetchImpl 
   const base = `http://${normalizeHostForUrl(endpoint.host)}:${endpoint.port}`;
   const encoded = encodeURIComponent(convId);
   const [sumRes, obsRes] = await Promise.allSettled([
-    fetchJsonWithTimeout(`${base}/api/summaries?contentSessionId=${encoded}&limit=3`, timeoutMs, fetchImpl),
+    fetchJsonWithTimeout(`${base}/api/summaries?contentSessionId=${encoded}&limit=6`, timeoutMs, fetchImpl),
     fetchJsonWithTimeout(`${base}/api/observations?contentSessionId=${encoded}&limit=8`, timeoutMs, fetchImpl)
   ]);
   const rawSummaries = sumRes.status === "fulfilled" && sumRes.value && Array.isArray(sumRes.value.items) ? sumRes.value.items : [];
@@ -732,20 +1187,154 @@ function cleanBlock(raw, maxLen = 600) {
   if (!trimmed) return "";
   return Number.isFinite(maxLen) && trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 1).trimEnd()}\u2026` : trimmed;
 }
+function cleanSingleLine(raw, maxLen = 140) {
+  if (typeof raw !== "string") return "";
+  const collapsed = raw.replace(/`{3,}/g, "'''").replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 1).trimEnd()}\u2026` : collapsed;
+}
+function parseIsoMs(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+function stripTrailingSlash2(p) {
+  return p.length > 1 ? p.replace(/\/+$/, "") : p;
+}
+var ARTIFACT_ALLOWED_EXTS = /* @__PURE__ */ new Set([
+  ".md",
+  ".markdown",
+  ".txt",
+  ".html",
+  ".htm",
+  ".json",
+  ".yaml",
+  ".yml",
+  ".toml"
+]);
+var PRIORITY_ARTIFACTS = /* @__PURE__ */ new Map([
+  ["implementation_plan.md", 0],
+  ["task.md", 1],
+  ["walkthrough.md", 2]
+]);
+function collectArtifactFiles(artifactDir) {
+  if (!artifactDir || !artifactDir.trim()) return [];
+  const root = stripTrailingSlash2(artifactDir.trim());
+  try {
+    if (!statSync5(root).isDirectory()) return [];
+    const entries = readdirSync2(root, { withFileTypes: true });
+    const items = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const name = entry.name;
+      if (!name || name.startsWith(".")) continue;
+      const lower = name.toLowerCase();
+      if (lower.endsWith(".metadata.json") || lower.includes(".resolved") || lower.includes("transcript")) continue;
+      if (!ARTIFACT_ALLOWED_EXTS.has(extname(lower))) continue;
+      const fullPath = join5(root, name);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync5(fullPath).mtimeMs;
+      } catch {
+        continue;
+      }
+      items.push({
+        path: fullPath,
+        priority: PRIORITY_ARTIFACTS.get(lower) ?? 10,
+        mtimeMs
+      });
+    }
+    items.sort((a, b) => a.priority - b.priority || b.mtimeMs - a.mtimeMs);
+    return items.slice(0, 8).map((i) => i.path);
+  } catch {
+    return [];
+  }
+}
+function formatGitDirtySummary(st) {
+  if (!st.statusKnown) return "";
+  const parts = [];
+  if (st.conflicted > 0) parts.push(`conflicted ${st.conflicted}`);
+  if (st.staged > 0) parts.push(`staged ${st.staged}`);
+  if (st.unstaged > 0) parts.push(`unstaged ${st.unstaged}`);
+  if (st.untracked > 0) parts.push(`untracked ${st.untracked}`);
+  return parts.length > 0 ? `\u672A\u63D0\u4EA4: ${parts.join(", ")}` : "\u5DE5\u4F5C\u533A\u5E72\u51C0";
+}
+function formatGitUpstreamSummary(st) {
+  if (!st.upstream) return "";
+  if (st.ahead === 0 && st.behind === 0) return `upstream \`${st.upstream}\` (\u5DF2\u540C\u6B65)`;
+  return `upstream \`${st.upstream}\` (+${st.ahead}/-${st.behind})`;
+}
+function appendGitSection(lines, repos) {
+  if (repos.length === 0) return;
+  lines.push("");
+  lines.push("## Git \u4E0E\u5DE5\u4F5C\u6811\u72B6\u6001");
+  const multiRepo = repos.length > 1;
+  for (const repo of repos) {
+    if (multiRepo) {
+      lines.push(`- **\u4ED3\u5E93**: \`${repo.repoRoot}\``);
+    } else if (repo.primaryIsLinkedWorktree) {
+      lines.push(`- \u4E3B\u4ED3\u5E93: \`${repo.repoRoot}\``);
+    }
+    const indent = multiRepo ? "  " : "";
+    for (const wt of repo.worktrees) {
+      const tag = !wt.isMain ? wt.isWorkspace ? "[\u5F53\u524D worktree]" : "[\u672C\u4F1A\u8BDD\u6D3B\u8DC3 worktree]" : repo.worktrees.length > 1 ? "[\u5DE5\u4F5C\u533A\u4E3B\u4ED3]" : "[\u5DE5\u4F5C\u533A]";
+      const shaText = wt.status.headSha ? ` (${wt.status.headSha})` : "";
+      const metaParts = [`\u5206\u652F \`${wt.status.branch}\`${shaText}`];
+      const upText = formatGitUpstreamSummary(wt.status);
+      if (upText) metaParts.push(upText);
+      const dirtyText = formatGitDirtySummary(wt.status);
+      if (dirtyText) metaParts.push(dirtyText);
+      lines.push(`${indent}- **${tag}** \`${wt.path}\` | ${metaParts.join(" | ")}`);
+      if (wt.recentCommits && wt.recentCommits.length > 0) {
+        const baseLabel = wt.recentCommitsBase ? `\uFF08\u76F8\u5BF9 \`${wt.recentCommitsBase}\`\uFF09` : "";
+        lines.push(`${indent}  - \u8FD1\u671F\u63D0\u4EA4${baseLabel}:`);
+        for (const c of wt.recentCommits) {
+          const sp = c.indexOf(" ");
+          if (sp > 0) {
+            lines.push(`${indent}    - \`${c.slice(0, sp)}\` ${c.slice(sp + 1)}`);
+          } else {
+            lines.push(`${indent}    - ${c}`);
+          }
+        }
+      }
+    }
+  }
+}
+var STEP_STATUS_LABELS = {
+  in_progress: "\u8FDB\u884C\u4E2D",
+  pending: "\u5F85\u529E",
+  failed: "\u5931\u8D25",
+  done: "\u5DF2\u5B8C\u6210",
+  skipped: "\u5DF2\u8DF3\u8FC7"
+};
 async function buildAndWriteHandoff(opts) {
   const {
     handoffsDir = DEFAULT_HANDOFFS_DIR,
     conversationId,
     workspacePaths,
     cwd,
+    transcriptPath,
+    artifactDirectoryPath,
+    model,
+    referenceActivityMs,
+    lastCompletedTurn,
+    pendingSteps,
     lastUserInput,
     mediaCount = 0,
     now,
     claudeMemTimeoutMs,
     claudeMemSettingsPath,
-    fetchImpl = fetch
+    fetchImpl = fetch,
+    gitTimeoutMs
   } = opts;
-  const workspace = workspacePaths && workspacePaths[0] || cwd || "";
+  const uniqueWorkspaces = [];
+  for (const raw of workspacePaths || []) {
+    if (typeof raw !== "string") continue;
+    const clean = stripTrailingSlash2(raw.trim());
+    if (clean && !uniqueWorkspaces.includes(clean)) uniqueWorkspaces.push(clean);
+  }
+  const cleanCwd = typeof cwd === "string" && cwd.trim() ? stripTrailingSlash2(cwd.trim()) : "";
+  const workspace = uniqueWorkspaces[0] || cleanCwd;
   let projectName = workspace ? basename2(workspace) : "";
   if (!SAFE_CONV_ID_RE.test(conversationId)) {
     return { filePath: "", projectName, written: false };
@@ -764,15 +1353,83 @@ async function buildAndWriteHandoff(opts) {
   }
   const firstProj = memData.summaries[0]?.project || memData.observations[0]?.project || "";
   if (firstProj) projectName = firstProj;
+  const allModifiedFiles = /* @__PURE__ */ new Set();
+  for (const obs of memData.observations) {
+    for (const f of parseFilesModified(obs.files_modified)) {
+      allModifiedFiles.add(f);
+    }
+  }
+  const gitContexts = await collectGitHandoffContexts({
+    workspacePaths: uniqueWorkspaces,
+    cwd: cleanCwd,
+    modifiedFiles: [...allModifiedFiles],
+    transcriptPath,
+    timeoutMs: gitTimeoutMs
+  });
+  const artifactFiles = collectArtifactFiles(artifactDirectoryPath);
   const lines = [
     "# \u4F1A\u8BDD\u4EA4\u63A5\u6458\u8981",
     "",
     `- \u539F\u4F1A\u8BDD ID: \`${conversationId}\``
   ];
   if (projectName) lines.push(`- \u9879\u76EE: ${projectName}`);
-  if (workspace) lines.push(`- \u5DE5\u4F5C\u533A: \`${workspace}\``);
+  if (uniqueWorkspaces.length > 0) {
+    lines.push(`- \u5DE5\u4F5C\u533A: ${uniqueWorkspaces.map((w) => `\`${w}\``).join(", ")}`);
+  } else if (cleanCwd) {
+    lines.push(`- \u5DE5\u4F5C\u533A: \`${cleanCwd}\``);
+  }
+  if (cleanCwd && uniqueWorkspaces.length > 0 && !uniqueWorkspaces.includes(cleanCwd)) {
+    lines.push(`- \u5F53\u524D\u76EE\u5F55: \`${cleanCwd}\``);
+  }
+  if (model && model.trim()) lines.push(`- \u539F\u4F1A\u8BDD\u6A21\u578B: \`${model.trim()}\``);
+  if (typeof referenceActivityMs === "number" && Number.isFinite(referenceActivityMs) && referenceActivityMs > 0) {
+    lines.push(`- \u6700\u8FD1\u6D3B\u52A8: ${new Date(referenceActivityMs).toISOString()}`);
+  }
   lines.push(`- \u751F\u6210\u65F6\u95F4: ${new Date(now).toISOString()}`);
+  appendGitSection(lines, gitContexts);
+  if (pendingSteps && pendingSteps.length > 0) {
+    const isUnfinished = (s) => s.status === "in_progress" || s.status === "pending" || s.status === "failed";
+    const unfinishedCount = pendingSteps.filter(isUnfinished).length;
+    if (unfinishedCount > 0) {
+      let displaySteps;
+      if (pendingSteps.length <= 12) {
+        displaySteps = [...pendingSteps];
+      } else {
+        const keepIndices = /* @__PURE__ */ new Set();
+        for (let i = 0; i < pendingSteps.length && keepIndices.size < 12; i++) {
+          if (pendingSteps[i].status === "in_progress" || pendingSteps[i].status === "failed") keepIndices.add(i);
+        }
+        for (let i = 0; i < pendingSteps.length && keepIndices.size < 12; i++) {
+          if (pendingSteps[i].status === "pending") keepIndices.add(i);
+        }
+        for (let i = pendingSteps.length - 1; i >= 0 && keepIndices.size < 12; i--) {
+          keepIndices.add(i);
+        }
+        displaySteps = [...keepIndices].sort((a, b) => a - b).map((idx) => pendingSteps[idx]);
+      }
+      lines.push("");
+      lines.push("## \u672A\u5B8C\u6210\u6B65\u9AA4");
+      for (const step of displaySteps) {
+        const title = cleanSingleLine(step.title, 120);
+        if (!title) continue;
+        lines.push(`- [${STEP_STATUS_LABELS[step.status]}] ${title}`);
+      }
+    }
+  }
+  const latestSummaryMs = parseIsoMs(memData.summaries[0]?.created_at);
+  const turnNewerThanSummary = Boolean(lastCompletedTurn) && (memData.summaries.length === 0 || lastCompletedTurn.completedAtMs > 0 && latestSummaryMs > 0 && lastCompletedTurn.completedAtMs > latestSummaryMs + 5e3);
+  if (turnNewerThanSummary && lastCompletedTurn) {
+    const prevUser = cleanSingleLine(lastCompletedTurn.userText, 240);
+    const prevAssistant = cleanSingleLine(lastCompletedTurn.assistantText, 420);
+    if (prevUser || prevAssistant) {
+      lines.push("");
+      lines.push("## \u672A\u5165\u6458\u8981\u7684\u6700\u8FD1\u5BF9\u8BDD");
+      if (prevUser) lines.push(`- **\u4E0A\u4E00\u8F6E\u8BF7\u6C42**: ${prevUser}`);
+      if (prevAssistant) lines.push(`- **\u4E0A\u4E00\u8F6E\u56DE\u590D\u8981\u70B9**: ${prevAssistant}`);
+    }
+  }
   const latestSummaries = memData.summaries.slice(0, 2);
+  const earlierSummaries = memData.summaries.slice(2, 5);
   if (latestSummaries.length > 0) {
     lines.push("");
     lines.push("## \u6700\u8FD1\u9636\u6BB5\u8FDB\u5C55");
@@ -795,28 +1452,47 @@ async function buildAndWriteHandoff(opts) {
         if (text) lines.push(`- **${label}**: ${text}`);
       }
     }
+    if (earlierSummaries.length > 0) {
+      const compactLines = [];
+      for (const s of earlierSummaries) {
+        const req = cleanSingleLine(s.request, 80);
+        const outcome = cleanSingleLine(s.completed || s.learned, 110);
+        if (!req && !outcome) continue;
+        const ts = typeof s.created_at === "string" && s.created_at.trim() ? `(${s.created_at.trim()}) ` : "";
+        const body = req && outcome ? `${req} -> ${outcome}` : req || outcome;
+        compactLines.push(`- ${ts}${body}`);
+      }
+      if (compactLines.length > 0) {
+        lines.push("");
+        lines.push("### \u66F4\u65E9\u9636\u6BB5\u6458\u8981");
+        lines.push(...compactLines);
+      }
+    }
   }
   const obsList = memData.observations.slice(0, 6);
   if (obsList.length > 0) {
     lines.push("");
     lines.push("## \u8FD1\u671F\u5173\u952E\u8BB0\u5F55");
-    const modifiedFiles = /* @__PURE__ */ new Set();
     for (const obs of obsList) {
       const title = cleanBlock(obs.title, 140);
       const sub = cleanBlock(obs.subtitle, 220);
       if (title) {
         lines.push(`- ${obs.type ? `[${obs.type}] ` : ""}${title}${sub ? `: ${sub}` : ""}`);
       }
-      for (const f of parseFilesModified(obs.files_modified)) {
-        modifiedFiles.add(f);
-      }
     }
-    if (modifiedFiles.size > 0) {
-      lines.push("");
-      lines.push("## \u8FD1\u671F\u4FEE\u6539\u6587\u4EF6");
-      for (const f of [...modifiedFiles].slice(0, 15)) {
-        lines.push(`- \`${f}\``);
-      }
+  }
+  if (allModifiedFiles.size > 0) {
+    lines.push("");
+    lines.push("## \u8FD1\u671F\u4FEE\u6539\u6587\u4EF6");
+    for (const f of [...allModifiedFiles].slice(0, 15)) {
+      lines.push(`- \`${f}\``);
+    }
+  }
+  if (artifactFiles.length > 0) {
+    lines.push("");
+    lines.push("## \u4F1A\u8BDD\u4EA7\u7269");
+    for (const f of artifactFiles) {
+      lines.push(`- \`${f}\``);
     }
   }
   lines.push("");
@@ -849,8 +1525,8 @@ async function buildAndWriteHandoff(opts) {
 
 // src/hook/tailReader.ts
 import { createHash } from "node:crypto";
-import { closeSync, existsSync as existsSync5, fstatSync, openSync, readSync } from "node:fs";
-import { dirname as dirname3, join as join5 } from "node:path";
+import { closeSync as closeSync2, existsSync as existsSync6, fstatSync as fstatSync2, openSync as openSync2, readSync as readSync2 } from "node:fs";
+import { dirname as dirname4, join as join6 } from "node:path";
 var POST_COMPACT_BASE_TOKENS = 25e3;
 var INITIAL_TAIL_BYTES = 262144;
 var MAX_TAIL_BYTES = 4 * 1024 * 1024;
@@ -880,6 +1556,82 @@ function hasNonEmptyToolCalls(raw) {
   }
   return false;
 }
+var VALID_STEP_STATUSES = /* @__PURE__ */ new Set([
+  "pending",
+  "in_progress",
+  "done",
+  "skipped",
+  "failed"
+]);
+function parseToolCallsArray(raw) {
+  if (Array.isArray(raw)) {
+    return raw.filter((item) => Boolean(item && typeof item === "object" && !Array.isArray(item)));
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("[")) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item) => Boolean(item && typeof item === "object" && !Array.isArray(item)));
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+function extractUpdateStepsFromToolCalls(raw) {
+  if (typeof raw === "string" && !raw.includes("update_steps")) return null;
+  const calls = parseToolCallsArray(raw);
+  for (let i = calls.length - 1; i >= 0; i--) {
+    const call = calls[i];
+    if (call.name !== "update_steps") continue;
+    let args = call.args;
+    if (typeof args === "string") {
+      try {
+        args = JSON.parse(args);
+      } catch {
+        continue;
+      }
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) continue;
+    let rawSteps = args.steps;
+    if (typeof rawSteps === "string") {
+      try {
+        rawSteps = JSON.parse(rawSteps);
+      } catch {
+        continue;
+      }
+    }
+    if (!Array.isArray(rawSteps)) continue;
+    if (rawSteps.length === 0) return [];
+    const parsed = [];
+    for (const item of rawSteps) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item;
+      const title = typeof rec.title === "string" ? rec.title.trim() : "";
+      const status = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+      if (!title || !VALID_STEP_STATUSES.has(status)) continue;
+      parsed.push({ title, status });
+    }
+    if (parsed.length > 0) return parsed;
+  }
+  return null;
+}
+function extractUserRequestText(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(trimmed);
+  const body = reqMatch ? reqMatch[1] : trimmed.replace(/<ADDITIONAL_METADATA>[\s\S]*$/i, "");
+  return body.replace(/\r\n/g, "\n").trim();
+}
+function clipTailSnippet(text, maxLen = 800) {
+  const clean = text.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!clean) return "";
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1).trimEnd()}\u2026` : clean;
+}
 var NON_SUCCESS_STATUSES = /* @__PURE__ */ new Set(["ERROR", "FAILED", "CANCELED", "CANCELLED", "ABORTED"]);
 function isNonSuccessStatus(status) {
   return typeof status === "string" && NON_SUCCESS_STATUSES.has(status.toUpperCase());
@@ -903,10 +1655,10 @@ function parseCheckpointAnchor(obj, fallbackIdx) {
 }
 function resolveFullTranscriptPath(transcriptPath) {
   if (!transcriptPath) return "";
-  const dir = dirname3(transcriptPath);
-  const fullPath = join5(dir, "transcript_full.jsonl");
-  if (existsSync5(fullPath)) return fullPath;
-  if (existsSync5(transcriptPath)) return transcriptPath;
+  const dir = dirname4(transcriptPath);
+  const fullPath = join6(dir, "transcript_full.jsonl");
+  if (existsSync6(fullPath)) return fullPath;
+  if (existsSync6(transcriptPath)) return transcriptPath;
   return "";
 }
 function readJsonLineAt(fd, fileSize, hitOffset) {
@@ -916,7 +1668,7 @@ function readJsonLineAt(fd, fileSize, hitOffset) {
   const totalLen = backWindow + forwardWindow;
   if (totalLen <= 0) return null;
   const buf = Buffer.allocUnsafe(totalLen);
-  const n = readSync(fd, buf, 0, totalLen, startRead);
+  const n = readSync2(fd, buf, 0, totalLen, startRead);
   if (n <= 0) return null;
   const relHit = hitOffset - startRead;
   if (relHit >= n) return null;
@@ -949,7 +1701,7 @@ function hashSliceAt(fd, offset, length) {
   const buf = Buffer.allocUnsafe(length);
   let total = 0;
   while (total < length) {
-    const n = readSync(fd, buf, total, length - total, offset + total);
+    const n = readSync2(fd, buf, total, length - total, offset + total);
     if (n <= 0) break;
     total += n;
   }
@@ -966,7 +1718,7 @@ function findLatestCheckpointBefore(fd, fileSize, beforeByteOffset, minByteOffse
     const len = Math.min(fileSize, end + overlap) - start;
     if (len <= 0) break;
     const buf = Buffer.allocUnsafe(len);
-    const n = readSync(fd, buf, 0, len, start);
+    const n = readSync2(fd, buf, 0, len, start);
     if (n <= 0) break;
     bytesScanned += n;
     const slice = buf.subarray(0, n);
@@ -997,8 +1749,8 @@ function readTranscriptTail(transcriptPath, options = {}) {
   if (!sourcePath) return null;
   let fd;
   try {
-    fd = openSync(sourcePath, "r");
-    const st = fstatSync(fd);
+    fd = openSync2(sourcePath, "r");
+    const st = fstatSync2(fd);
     if (!st.isFile() || st.size <= 0) return null;
     let windowBytes = Math.min(st.size, INITIAL_TAIL_BYTES);
     let isNewUserTurn = false;
@@ -1012,13 +1764,18 @@ function readTranscriptTail(transcriptPath, options = {}) {
     let lastPlanner = null;
     let lastCheckpoint = null;
     let priorMediaInWindow = false;
+    let lastTurnAssistantText = "";
+    let lastTurnAssistantAtMs = 0;
+    let lastTurnUserText = "";
+    let blockedLastTurnUser = false;
+    let latestUpdateSteps = null;
     let tailStartOffset = st.size;
     let checkpointScanEndOffset = st.size;
     while (true) {
       tailStartOffset = Math.max(0, st.size - windowBytes);
       const readLen = st.size - tailStartOffset;
       const buf = Buffer.allocUnsafe(readLen);
-      const n = readSync(fd, buf, 0, readLen, tailStartOffset);
+      const n = readSync2(fd, buf, 0, readLen, tailStartOffset);
       if (n <= 0) break;
       const slice = buf.subarray(0, n);
       const rawText = slice.toString("utf-8");
@@ -1044,6 +1801,11 @@ function readTranscriptTail(transcriptPath, options = {}) {
       lastPlanner = null;
       lastCheckpoint = null;
       priorMediaInWindow = false;
+      lastTurnAssistantText = "";
+      lastTurnAssistantAtMs = 0;
+      lastTurnUserText = "";
+      blockedLastTurnUser = false;
+      latestUpdateSteps = null;
       for (let i = lines.length - 1; i >= startLineIdx; i--) {
         const line = lines[i].trim();
         if (!line) continue;
@@ -1099,6 +1861,23 @@ function readTranscriptTail(transcriptPath, options = {}) {
           lastCheckpoint = parseCheckpointAnchor(obj, stepIdx);
           continue;
         }
+        if (isNewUserTurn && !lastCheckpoint && type === "USER_INPUT" && source !== "USER_EXPLICIT") {
+          blockedLastTurnUser = true;
+          continue;
+        }
+        if (isNewUserTurn && !lastCheckpoint && type === "PLANNER_RESPONSE") {
+          if (!latestUpdateSteps) {
+            const steps = extractUpdateStepsFromToolCalls(obj.tool_calls);
+            if (steps) latestUpdateSteps = steps;
+          }
+          if (!lastTurnAssistantText && !lastTurnUserText && !blockedLastTurnUser && !isNonSuccessStatus(status)) {
+            const content = typeof obj.content === "string" ? clipTailSnippet(obj.content, 800) : "";
+            if (content && !hasNonEmptyToolCalls(obj.tool_calls)) {
+              lastTurnAssistantText = content;
+              lastTurnAssistantAtMs = parseTimestampMs(obj.created_at);
+            }
+          }
+        }
         if (trailingPlannerNoTools && currentUserStepIndex < 0 && !lastCheckpoint && type === "USER_INPUT" && source !== "USER_EXPLICIT") {
           hitNonExplicitUser = true;
           break;
@@ -1138,6 +1917,10 @@ function readTranscriptTail(transcriptPath, options = {}) {
           if (!lastCheckpoint && stepIdx !== currentUserStepIndex) {
             if (mediaLen > 0) {
               priorMediaInWindow = true;
+            }
+            if (isNewUserTurn && !lastTurnUserText && !blockedLastTurnUser) {
+              lastTurnUserText = clipTailSnippet(extractUserRequestText(obj.content), 400);
+              blockedLastTurnUser = true;
             }
           }
           continue;
@@ -1230,6 +2013,15 @@ function readTranscriptTail(transcriptPath, options = {}) {
     );
     const currentCtxTokens = postCompactPending ? (lastCheckpoint?.summaryTokens ?? 0) + POST_COMPACT_BASE_TOKENS : lastPlanner?.promptTokens ?? 0;
     const referenceActivityMs = postCompactPending ? lastCheckpoint?.createdAtMs || lastPlanner?.createdAtMs || 0 : lastPlanner?.createdAtMs || 0;
+    const lastCompletedTurn = isNewUserTurn && !postCompactPending && (lastTurnAssistantText || lastTurnUserText) ? {
+      userText: lastTurnUserText,
+      assistantText: lastTurnAssistantText,
+      completedAtMs: lastTurnAssistantAtMs || lastPlanner?.createdAtMs || 0
+    } : void 0;
+    const hasUnfinishedSteps = Boolean(
+      latestUpdateSteps?.some((s) => s.status === "in_progress" || s.status === "pending" || s.status === "failed")
+    );
+    const pendingSteps = hasUnfinishedSteps && latestUpdateSteps ? latestUpdateSteps : void 0;
     return {
       sourcePath,
       isNewUserTurn,
@@ -1244,6 +2036,8 @@ function readTranscriptTail(transcriptPath, options = {}) {
       currentCtxTokens,
       referenceActivityMs,
       priorMediaInWindow,
+      ...lastCompletedTurn ? { lastCompletedTurn } : {},
+      ...pendingSteps ? { pendingSteps } : {},
       ...nextCheckpointScan !== void 0 ? { checkpointScan: nextCheckpointScan } : {},
       ...checkpointScanBytes !== void 0 ? { checkpointScanBytes } : {}
     };
@@ -1252,7 +2046,7 @@ function readTranscriptTail(transcriptPath, options = {}) {
   } finally {
     if (fd !== void 0) {
       try {
-        closeSync(fd);
+        closeSync2(fd);
       } catch {
       }
     }
@@ -1564,19 +2358,26 @@ async function evaluatePreInvocation(payload, deps = {}) {
     if (!passPersisted) {
       return {};
     }
+    const model = tail.lastPlanner.model || (typeof payload.modelName === "string" ? payload.modelName : "");
     const handoff = await buildAndWriteHandoff({
       handoffsDir,
       conversationId: convId,
       workspacePaths: payload.workspacePaths,
       cwd: payload.cwd,
+      transcriptPath: tail.sourcePath || transcriptPath,
+      artifactDirectoryPath: payload.artifactDirectoryPath,
+      model,
+      referenceActivityMs: tail.referenceActivityMs,
+      lastCompletedTurn: tail.lastCompletedTurn,
+      pendingSteps: tail.pendingSteps,
       lastUserInput,
       mediaCount: tail.currentUserMediaCount,
       now,
       claudeMemTimeoutMs: config.claudeMemTimeoutMs,
       claudeMemSettingsPath: deps.claudeMemSettingsPath,
-      fetchImpl: deps.fetchImpl
+      fetchImpl: deps.fetchImpl,
+      gitTimeoutMs: deps.gitTimeoutMs
     });
-    const model = tail.lastPlanner.model || (typeof payload.modelName === "string" ? payload.modelName : "");
     const budgetTokens = resolveCompactionBudget(model, env, deps.pluginDataDir);
     const userMessage = buildColdBlockMessage({
       idleMs,
@@ -1633,9 +2434,9 @@ async function runCli() {
 }
 function canonicalPath(p) {
   try {
-    return realpathSync(p);
+    return realpathSync2(p);
   } catch {
-    return resolve(p);
+    return resolve2(p);
   }
 }
 var isMainModule = typeof process !== "undefined" && typeof process.argv?.[1] === "string" && canonicalPath(process.argv[1]) === canonicalPath(fileURLToPath(import.meta.url));
